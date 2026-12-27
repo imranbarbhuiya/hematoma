@@ -35,7 +35,17 @@ To let others reach it, set a password, choose an address, and put a proxy with 
 HEMATOMA_PASSWORD='at least twelve characters' ./hematoma --address 0.0.0.0 --port 7718 --data /var/lib/hematoma.db
 ```
 
-The proxy should add the visitor's address to `X-Forwarded-For`. Caddy does, and nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. Hematoma uses it to stop whoever guesses passwords without locking you out.
+Caddy needs no settings. nginx needs these two, or you can't log in:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:7718;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+The second one lets Hematoma stop whoever guesses passwords without locking you out. Always set a password when there is a proxy, also for a server that only listens on 127.0.0.1: without one, everybody who reaches the proxy is let in.
 
 ## Alerts
 
@@ -47,7 +57,7 @@ Messages go out over TLS 1.3 from Blood, which nobody has audited yet. They hold
 
 ## Deleting
 
-You can delete an issue or a project in the dashboard. To delete old errors by themselves, start with `--keep 90` for 90 days. An error then goes up to a quarter of that time later, because errors are stored in groups. An issue goes with its last error.
+You can delete an issue or a project in the dashboard. To delete old errors by themselves, start with `--keep 90` for 90 days. An error then goes up to a quarter of that time later, or up to a day with less than four, because errors are stored in groups. An issue goes with its last error.
 
 The file doesn't get smaller by itself, but new errors use the space again, and until then parts of deleted errors can still be in it. To clear them out, stop the server and run `./hematoma --compact --data FILE`.
 

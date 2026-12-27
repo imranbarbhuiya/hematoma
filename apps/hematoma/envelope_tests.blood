@@ -16,7 +16,7 @@ test "takes the errors out of an envelope" {
 }
 
 test "refuses a broken envelope" {
-    for bad in ["{}\nnot json\n{}", "{}\n{\"type\":\"event\",\"length\":99}\n{}", "{}\n{\"type\":\"event\",\"length\":18446744073709551615}\n{}", "{}\n{\"type\":\"event\",\"length\":-1}\n{}"] {
+    for bad in ["{}\nnot json\n{}", "{}\n{\"type\":\"event\",\"length\":99}\n{}", "{}\n{\"type\":\"event\",\"length\":18446744073709551615}\n{}", "{}\n{\"type\":\"event\",\"length\":-1}\n{}", "{}\n${"{\"type\":\"event\"}\n{}\n".repeat(11)}"] {
         assert (try errors_in(bad)).is_err()
     }
 }

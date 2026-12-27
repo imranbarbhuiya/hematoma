@@ -115,3 +115,15 @@ test "what is damaged can still be deleted" {
         assert_empty(ALL)?
     }
 }
+
+test "what is still being deleted doesn't hide a person's other errors" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..5 { let _ = save(mut w, sample(n, "Kept").replace("\"id\":$n", "\"id\":7"))? }
+        for n in 100..200 { let _ = save(mut w, sample(n, "Gone").replace("\"id\":$n", "\"id\":7"))? }
+        assert find_errors("7", 0)?.more
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 2)? })?
+        assert find_errors("7", 0)?.errors.len() == 5
+    }
+}

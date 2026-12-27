@@ -176,7 +176,8 @@ fn chat_text(message: hematoma.core.Message, bold: str, slack: bool) -> str {
         let project = harmless(news.project, 60)
         let part = "${bold}$what $project${bold} ${link_to(message, news.issue)}\n```\n$code\n```\n"
         if slack { part = part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
-        if out.len() + part.len() > LONGEST_TEXT { break }
+        // One issue always fits, whatever its letters.
+        if named > 0 && out.len() + part.len() > LONGEST_TEXT { break }
         out.push(part)
         named += 1
     }

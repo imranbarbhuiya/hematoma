@@ -1,7 +1,7 @@
 namespace hematoma.core
 
 /// The format of the database, in `user_version`.
-pub const FORMAT: i64 = 2
+pub const FORMAT: i64 = 3
 /// Loose errors of one issue are packed together once there are this many.
 pub const PACK: u64 = 32
 pub const MAX_ERROR: u64 = 1_048_576
@@ -31,6 +31,7 @@ const SCHEMA: str = """
     CREATE TABLE packs(id INTEGER PRIMARY KEY, body BLOB NOT NULL);
     CREATE TABLE people(name TEXT NOT NULL, error INTEGER NOT NULL, PRIMARY KEY(name, error)) WITHOUT ROWID;
     CREATE TABLE hours(issue INTEGER NOT NULL, hour INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(issue, hour)) WITHOUT ROWID;
+    CREATE TABLE secret(id INTEGER PRIMARY KEY CHECK (id = 1), value BLOB NOT NULL);
     CREATE TABLE gone(issue INTEGER PRIMARY KEY);
     CREATE TABLE alerts(
         id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, url TEXT NOT NULL, home TEXT NOT NULL, created INTEGER NOT NULL,
@@ -56,6 +57,14 @@ pub fn initialize() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, Wrong
     if found == FORMAT { return }
     if found != 0 { fail WrongFormat { found } }
     sql.exec_script("BEGIN;$SCHEMA;PRAGMA user_version = $FORMAT;COMMIT")?
+}
+
+/// What sessions are signed with, besides the password. The first call decides it.
+pub fn keep_secret(new: Vec<u8>) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO secret(id, value) VALUES(1, $new)")?
+        tx.query_one<Body>(sql"SELECT value AS body FROM secret")?.body
+    }?
 }
 
 /// The chapter that an issue's next error goes to.

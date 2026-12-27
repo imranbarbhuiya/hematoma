@@ -48,3 +48,19 @@ test "alerts can't go to the addresses where clouds keep their keys" {
         assert http.HostLookup.resolve("hook.test")? == ["10.0.0.1"]
     }
 }
+
+fn letters(text: str) -> u64 {
+    let count = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+test "the first issue is always named, whatever its letters" {
+    for letter in ["\u{1f600}", "\u{6f22}", "&"] {
+        for url in ["https://discord.com/x", "https://hooks.slack.com/x"] {
+            let text = chat_text(message_to(url, move [news(letter.repeat(400), letter.repeat(400))]), "**", url.contains("slack"))
+            assert text.contains("New in shop") && text.split("```").len() == 3
+            assert text.contains("slack") || letters(text) < 2_000 || letter == "&"
+        }
+    }
+}

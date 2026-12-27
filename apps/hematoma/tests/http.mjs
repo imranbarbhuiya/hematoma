@@ -298,3 +298,40 @@ test('options', () => {
   assert.match(run('--help')[1], /--keep DAYS/)
   for (const args of [['--keep', '0'], ['--keep', 'x'], ['--keep'], ['--port', '99999'], ['--what']]) assert.equal(run(...args)[0], 1, args.join(' '))
 })
+
+test('small requests stay small in memory and on disk', async () => {
+  const server = await start(binary, join(newFolder(), 'a.db'))
+  const project = await addProject(server, 'shop')
+  const memory = () => Number(spawnSync('ps', ['-o', 'rss=', '-p', server.child.pid]).stdout) / 1024
+  const gzip = (text) => [zlib.gzipSync(text), { 'content-encoding': 'gzip' }]
+  let most = 0
+  const watch = setInterval(() => (most = Math.max(most, memory())), 50)
+  // Each of the 40,000 used to copy the stack.
+  const copies = event({ fingerprint: Array(40_000).fill('{{default}}') })
+  copies.exception.values[0].stacktrace.frames[0].context_line = 'x'.repeat(400_000)
+  assert.equal((await send(server, project, envelope(copies))).status, 200)
+  assert.equal((await send(server, project, ...gzip(`{}\n${'{"type":"event"}\n{}\n'.repeat(400_000)}`))).status, 400)
+  // A megabyte each, from about one kilobyte.
+  const statuses = await Promise.all(Array.from({ length: 300 }, () => send(server, project, ...gzip(envelope(event({ note: 'x'.repeat(1_000_000) })))).then((response) => response.status)))
+  clearInterval(watch)
+  assert.ok(statuses.every((status) => status === 200 || status === 503), [...new Set(statuses)].join())
+  assert.ok(most < 400, `used ${most} MB`)
+  console.log(`at most ${Math.round(most)} MB of memory, ${statuses.filter((status) => status === 503).length} of 300 were sent away`)
+  assert.equal((await send(server, project, envelope(event()))).status, 200)
+  await server.stop()
+})
+
+test('a session needs more than the password', async () => {
+  const data = join(newFolder(), 'a.db')
+  let server = await start(binary, data)
+  const session = (await fetch(`${server.url}/v1/login`, { method: 'POST', body: JSON.stringify({ password: PASSWORD }) })).headers.get('set-cookie').split(';')[0]
+  const get = (cookie) => fetch(`${server.url}/v1/issues`, { headers: { cookie } }).then((response) => response.status)
+  await server.stop()
+  server = await start(binary, data)
+  assert.equal(await get(session), 200)
+  await server.stop()
+  // The same password with another database.
+  server = await start(binary, join(newFolder(), 'b.db'))
+  assert.equal(await get(session), 401)
+  await server.stop()
+})

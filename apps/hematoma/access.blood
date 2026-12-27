@@ -8,23 +8,26 @@ pub struct Access {
     /// Empty: only this computer can connect, and needs no password.
     password: str
     port: u16
+    /// Random, and kept in the database.
+    secret: Vec<u8>
 }
 
-/// A session is its end and a signature, so nothing has to be stored. A new password ends all of them.
-fn new_session(password: str, now: i64) -> str {
+/// A session is its end and a signature, so it doesn't have to be stored. A new password ends all of them.
+fn new_session(access: Access, now: i64) -> str {
     let end = now + SESSION_MS
-    "$end.${signature(password, end)}"
+    "$end.${signature(access, end)}"
 }
 
-fn signature(password: str, end: i64) -> str {
-    let key = std.crypto.hmac_sha256(password, "hematoma session")
+/// With the password alone, every made-up session would be a guess at it that nothing counts.
+fn signature(access: Access, end: i64) -> str {
+    let key = std.crypto.hmac_sha256(access.secret, access.password)
     std.enc.hex_str(std.crypto.hmac_sha256(key, "$end"))
 }
 
-fn is_session(password: str, session: str, now: i64) -> bool {
+fn is_session(access: Access, session: str, now: i64) -> bool {
     let dot = session.find(".") ?? return false
     let end = std.num.parse_i64(session[..dot]) ?? return false
-    std.crypto.ct_eq(session[dot + 1..], signature(password, end)) && end > now
+    std.crypto.ct_eq(session[dot + 1..], signature(access, end)) && end > now
 }
 
 fn is_password(password: str, given: str) -> bool {
@@ -41,16 +44,18 @@ enum Entry {
 }
 
 /// Whether this request may read or change what the dashboard shows.
-fn may_enter(access: Access, door: std.sync.Mutex<Door>, req: http.Request, now: i64) -> Entry {
+fn may_enter(access: Access, door: std.sync.Mutex<Door>, req: http.Request, now: i64) -> Entry needs { std.sys.Clock } {
     if !from_own_page(access, req) { return .Refused }
     if access.password.is_empty() { return .Open }
-    if bearer(req) is .Some(given) { return try_password(access, door, req, given, now) }
-    if is_session(access.password, cookie(req.header("cookie") ?? "", "hematoma"), now) { .Open } else { .Refused }
+    if bearer(req) is .Some(given) { return try_password(access, door, req, given) }
+    if is_session(access, cookie(req.header("cookie") ?? "", "hematoma"), now) { .Open } else { .Refused }
 }
 
-fn try_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, given: str, now: i64) -> Entry {
+fn try_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, given: str) -> Entry needs { std.sys.Clock } {
     let right = is_password(access.password, given)
     let from = caller(req)
+    // Not the time of day, which can be set back.
+    let now = (std.sys.Clock.now() / 1_000_000).to_i64()
     std.sync.Mutex.with(door, |mut d: Door| -> Entry { d.knock(from, right, now) })
 }
 
@@ -92,11 +97,27 @@ fn Door.knock(mut d: Door, from: str, right: bool, now: i64) -> Entry {
 /// Whom the nearest proxy got the request from. Without a proxy everybody is one caller, and could make
 /// this up, which is why there is a limit for all of them as well.
 fn caller(req: http.Request) -> str {
+    let headers = req.head.headers
+    let from = headers.off.to_u64()
+    last_caller(std.text.from_utf8_lossy(req.rx.view_of()[from..from + headers.len.to_u64()]))
+}
+
+/// Some proxies add to the header, and others send a second one, so the last of all counts.
+fn last_caller(headers: str) -> str {
     let last = ""
-    for address in (req.header("x-forwarded-for") ?? "").split(",") { last = address.trim().clone() }
-    // One home or server has a whole /64 of these.
-    if http.parse_ip(last) is .Some(.V6 { hi, .. }) { return "$hi" }
+    for line in headers.split("\n") {
+        let colon = line.find(":") ?? continue
+        if !std.text.eq_ignore_ascii_case(line[..colon].trim(), "x-forwarded-for") { continue }
+        last = after_last_comma(line[colon + 1..])
+    }
+    // One home or server has a whole /64 of these. An IPv4 address can be written as one too.
+    if http.parse_ip(last) is .Some(.V6 { hi, .. }) && hi != 0 { return "$hi" }
     if last.len() > 64 { "" } else { last }
+}
+
+fn after_last_comma(list: str) -> str {
+    let from = std.text.rfind(list, ",") ?? return list.trim().clone()
+    list[from + 1..].trim().clone()
 }
 
 /// A page of another site must not reach the dashboard through the visitor's browser.

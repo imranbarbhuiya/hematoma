@@ -3,6 +3,9 @@ namespace hematoma.app
 /// The most that one request can unpack to.
 const MAX_UNPACKED: u64 = 8_388_608
 
+/// The SDKs send one. Without a limit, a few kilobytes could unpack to 400,000 errors.
+const MOST_ERRORS: u64 = 10
+
 pub enum Refusal {
     BadBody { why: str }
     TooLarge
@@ -41,6 +44,7 @@ fn errors_in(envelope: [u8]) -> Vec<(u64, u64)> fails { Refusal } {
             from + n
         } else { line_end(envelope, from) }
         if kind == "event" { found.push((from, to)) }
+        if found.len() > MOST_ERRORS { fail Refusal.BadBody { why: "An envelope can hold at most $MOST_ERRORS errors" } }
         at = to + 1
     }
     found

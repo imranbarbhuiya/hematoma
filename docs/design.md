@@ -13,7 +13,9 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 
 A worker unpacks the request, finds the project by its key, and reads what the lists need. A part with an odd shape is left out, and the error is still kept. Only what is not one JSON object, or is over 1 MiB, is refused.
 
-One task writes. It commits everything that waits for it in one transaction, up to 256 requests, flushed to the disk, and only then answers. So an error that got a 200 survives a crash. An SDK that sends an error twice, with the same id, gets a 200 both times and it is stored once. If a group can't be saved, each of its requests is tried alone.
+One task writes. It commits everything that waits for it in one transaction, up to 256 requests, flushed to the disk, and only then answers. So an error that got a 200 survives a crash. A small request can unpack to a big one, so an envelope can hold at most 10 errors, and at most 64 MiB of errors wait for the disk. Then the server answers 503.
+
+An SDK that sends an error twice, with the same id, gets a 200 both times and it is stored once. If a group can't be saved, each of its requests is tried alone.
 
 ## Issues
 
@@ -47,7 +49,7 @@ Two more tables cost space on purpose. `people` finds the errors of a person by 
 The dictionary is a real error with somebody's data in it, so it can't stay when that error should be gone. That is why a chapter is only ever deleted as a whole.
 
 - Deleting an issue or a project takes its rows out of `issues` at once, which hides everything. Its chapters follow one by one, each in its own transaction, with waiting errors saved in between. The list of what is left is in the database, so it goes on after a crash.
-- With `--keep`, a chapter goes when its newest error is too old. It is closed after a quarter of that time, so no error stays longer than one and a quarter. Without `--keep`, only the number of errors ends a chapter.
+- With `--keep`, a chapter goes when its newest error is too old. It is closed after a quarter of that time, but not before a day, so an error stays for at most one and a quarter of it, or a day more. Old chapters are looked for once an hour. Without `--keep`, only the number of errors ends a chapter.
 - `people` has no index by error, which would make every error bigger. Deleting unpacks the errors and asks them who is in them.
 - Ids are never used twice, so an old link can't open somebody else's error.
 - Freed pages are used again. `--compact` writes the file anew, which also removes what is left in them.
@@ -68,9 +70,9 @@ An alert is an address and a project, or all projects. It hears about two things
 
 ## Access
 
-The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read, so a new password ends every session. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser.
+The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read. The signature takes the password, so a new one ends every session, and a random secret from the database, so that a made-up cookie is no way to try passwords. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser.
 
-Wrong passwords are counted, also those sent as a token: ten in ten minutes for one address, and 30 in a minute for all. Then even the right one is refused, or guessing would go on. Who is logged in stays in. The address is the last one in `X-Forwarded-For`, which the nearest proxy wrote. Without a proxy it can be made up, and then only the total counts, so somebody could keep you from logging in, but not guess faster.
+Wrong passwords are counted, also those sent as a token: ten in ten minutes for one address, and 30 in a minute for all. Then even the right one is refused, or guessing would go on. Who is logged in stays in. The address is the last one in the last `X-Forwarded-For`, which the nearest proxy wrote. Without a proxy it can be made up, and then only the total counts, so somebody could keep you from logging in, but not guess faster.
 
 A project's key can only send errors. It is not a secret, because browsers have it.
 

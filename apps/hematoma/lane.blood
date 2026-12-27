@@ -62,7 +62,7 @@ fn turn_away(move asked: Asked) {
 
 fn busy() -> http.Response { refused(503, "The server is busy").with_header("Retry-After", "1") }
 
-fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, access: Access, door: std.sync.Mutex<Door>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, access: Access, door: std.sync.Mutex<Door>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     while true {
         let asked = line.recv() catch { std.sync.ChannelClosed {} => return }
         let Asked { route, req, job } = move asked
@@ -75,9 +75,20 @@ fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, acc
         }
         match move next {
             .Reply(response) => job.answer(move response),
-            .Change(change) => match move writes.try_send(Write { change, job }) {
-                .Ok(_) => (),
-                .Err(back) => match move back { .Full(write) | .Closed(write) => turn_back(move write) },
+            .Change(change) => {
+                let size = size_of(change)
+                if held.fetch_add(size, .AcqRel) + size > MOST_HELD {
+                    let _ = held.fetch_sub(size, .AcqRel)
+                    job.answer(busy())
+                    continue
+                }
+                match move writes.try_send(Write { change, job }) {
+                    .Ok(_) => (),
+                    .Err(back) => {
+                        let _ = held.fetch_sub(size, .AcqRel)
+                        match move back { .Full(write) | .Closed(write) => turn_back(move write) }
+                    },
+                }
             },
         }
     }

@@ -68,6 +68,7 @@ pub layer Routes: http.Exchange {
     fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(missing()) }
     /// Browsers send errors from any site, and must be able to read every answer to that.
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
         let kind = meta.route_id % 100
         if kind < ENVELOPE || kind > PREFLIGHT { return }
         for (name, value) in [
@@ -194,13 +195,13 @@ fn take_errors(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Ra
 
 fn login(access: Access, door: std.sync.Mutex<Door>, req: http.Request) -> http.Response needs { std.sys.Clock } {
     if !from_own_page(access, req) { return refused(403, "Another site sent this") }
-    match try_password(access, door, req, field(req, "password"), now_ms()) {
+    match try_password(access, door, req, field(req, "password")) {
         .Open => (),
         .Refused => return refused(401, "That is not the password"),
         .Later => return too_often(),
     }
     let secure = if (req.header("x-forwarded-proto") ?? "") == "https" { "; Secure" } else { "" }
-    let session = new_session(access.password, now_ms())
+    let session = new_session(access, now_ms())
     http.Response.no_content().with_header("Set-Cookie", "hematoma=$session; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; SameSite=Strict$secure")
 }
 
@@ -216,7 +217,6 @@ fn asset(text: str, kind: str) -> http.Response {
     http.Response.text(200, text.clone())
         .with_content_type(kind)
         .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-        .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Referrer-Policy", "no-referrer")
         .with_header("Cache-Control", "no-cache")
 }

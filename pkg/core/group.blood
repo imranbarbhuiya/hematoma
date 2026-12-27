@@ -26,11 +26,18 @@ fn chosen_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) -> b
     let .Some(parts) = list(root, "fingerprint") else { return false }
     let all = parts
     let found = false
+    let filled = false
     while next(mut all) is .Some(part) {
         let name = part.as_str() ?? continue
         if !found { add(mut key, "chosen") }
         found = true
-        if name.replace(" ", "") == "{{default}}" { default_key(root, plain, mut key) } else { add(mut key, name) }
+        if name.replace(" ", "") != "{{default}}" {
+            add(mut key, name)
+            continue
+        }
+        // Only once. Thousands of these would fill the memory with copies of the stack.
+        if !filled { default_key(root, plain, mut key) }
+        filled = true
     }
     found
 }

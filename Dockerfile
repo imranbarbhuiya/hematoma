@@ -1,5 +1,5 @@
 # Expects dist/linux-amd64/hematoma and dist/linux-arm64/hematoma, which the release workflow builds.
-FROM alpine:3.24 AS files
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS files
 RUN apk add --no-cache ca-certificates && mkdir /data
 ARG TARGETARCH
 COPY dist/linux-${TARGETARCH}/hematoma /hematoma

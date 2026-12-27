@@ -1,13 +1,26 @@
 namespace hematoma.app
 
+fn access(password: str, secret: str = "secret") -> Access { Access { password: password.clone(), port: 7718, secret: std.bytes.of_str(secret) } }
+
 test "a session ends, and does not outlive its password" {
-    let session = new_session("correct horse battery", 1_000)
-    assert is_session("correct horse battery", session, 1_001)
-    assert !is_session("correct horse battery", session, 1_000 + SESSION_MS)
-    assert !is_session("another password", session, 1_001)
+    let session = new_session(access("correct horse battery"), 1_000)
+    assert is_session(access("correct horse battery"), session, 1_001)
+    assert !is_session(access("correct horse battery"), session, 1_000 + SESSION_MS)
+    assert !is_session(access("another password"), session, 1_001)
+    // Who knows or guesses the password can't make one.
+    assert !is_session(access("correct horse battery", "another secret"), session, 1_001)
     let longer = "9${session}"
-    assert !is_session("correct horse battery", longer, 1_001)
-    for bad in ["", ".", "5", "x.y", "99999999999999999999.aa"] { assert !is_session("correct horse battery", bad, 0) }
+    assert !is_session(access("correct horse battery"), longer, 1_001)
+    for bad in ["", ".", "5", "x.y", "99999999999999999999.aa"] { assert !is_session(access("correct horse battery"), bad, 0) }
+}
+
+test "the caller is whom the nearest proxy names" {
+    assert last_caller("Host: a\r\nX-Forwarded-For: made up, 1.2.3.4\r\nAccept: b") == "1.2.3.4"
+    assert last_caller("x-forwarded-for: made up\r\nX-Forwarded-For: 1.2.3.4\r\n") == "1.2.3.4"
+    assert last_caller("Host: a") == "" && last_caller("") == "" && last_caller("X-Forwarded-For: ${"x".repeat(100)}") == ""
+    assert last_caller("X-Forwarded-For: 2001:db8:1:2::3") == last_caller("X-Forwarded-For: 2001:db8:1:2:9::4")
+    assert last_caller("X-Forwarded-For: 2001:db8:1:2::3") != last_caller("X-Forwarded-For: 2001:db8:1:3::3")
+    assert last_caller("X-Forwarded-For: ::ffff:1.2.3.4") != last_caller("X-Forwarded-For: ::ffff:1.2.3.5")
 }
 
 test "no password never matches" {

@@ -84,4 +84,5 @@ test "a list shows too little of an address to use it" {
     assert hint("https://chat.example/hooks/0123456789abcdef") == "chat.example/…cdef"
     assert hint("http://localhost:99/short") == "localhost:99/…"
     assert hint("http://localhost") == "localhost/…"
+    for url in ["https://a.example?token=0123456789abcdefghij", "https://a.example?token=/0123456789abcdefghij"] { assert !hint(url).contains("token") }
 }

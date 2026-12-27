@@ -121,14 +121,26 @@ pub struct HitPage {
     more: bool
 }
 
+@derive(sql.Row)
+struct Step { error: i64 }
+
 /// The errors of a person, by their exact id or email address, or the one with this id of its SDK.
 pub fn find_errors(what: str, before: i64) -> HitPage needs { sql.Db } fails { sql.Error } {
     let name = what.trim()
     let under = if before == 0 { std.i64.MAX } else { before }
     let limit = PAGE + 1
-    let uuid = uuid_of(name) ?? []
-    let errors = sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id IN (SELECT error FROM people WHERE name = $name AND error < $under ORDER BY error DESC LIMIT $limit) OR e.uuid = $uuid ORDER BY e.id DESC"
-        .query_as<Hit>()?
+    let errors: Vec<Hit> = []
+    if before == 0 && uuid_of(name) is .Some(uuid) {
+        errors = sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.uuid = $uuid".query_as<Hit>()?
+    }
+    // Step by step, because errors of an issue that is still being deleted don't count.
+    while errors.len() < limit.to_u64() {
+        let ids = sql"SELECT error FROM people WHERE name = $name AND error < $under ORDER BY error DESC LIMIT $limit".query_as<Step>()?
+        if ids.is_empty() { break }
+        let last = ids[ids.len() - 1].error
+        for hit in sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id IN (SELECT error FROM people WHERE name = $name AND error < $under AND error >= $last) ORDER BY e.id DESC".query_as<Hit>()? { errors.push(hit.clone()) }
+        under = last
+    }
     let more = errors.len() > PAGE.to_u64()
     if more { errors.truncate(PAGE.to_u64()) }
     HitPage { errors, more }

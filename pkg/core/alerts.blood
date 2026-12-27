@@ -43,7 +43,8 @@ pub fn list_alerts() -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
 fn hint(url: str) -> str {
     let start = (url.find("://") ?? 0) + 3
     let rest = url[start..]
-    let host = rest[..rest.find("/") ?? rest.len()]
+    let host = rest
+    for mark in ["/", "?", "#"] { host = host[..host.find(mark) ?? host.len()] }
     let path = rest[host.len()..]
     if path.len() < 20 { return "$host/…" }
     "$host/…${path[path.floor_char_boundary(path.len() - 4)..]}"

@@ -83,3 +83,10 @@ test "long text is cut between characters" {
     assert cut.len() <= 404
     assert cut.ends_with("é…")
 }
+
+test "asking for the default group many times costs no more than once" {
+    let once = r#"{"fingerprint":["{{default}}","a"],"exception":[{"type":"E"}]}"#
+    let often = once.replace("\"a\"", "${"\"{{ default }}\",".repeat(1_000)}\"a\"")
+    assert read_report(once)?.fingerprint == read_report(often)?.fingerprint
+    assert read_report(once)?.fingerprint != read_report(once.replace("\"a\"", "\"b\""))?.fingerprint
+}

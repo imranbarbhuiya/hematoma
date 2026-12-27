@@ -107,7 +107,8 @@ fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks 
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
         if std.os.target() is .MacOs { sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")? }
         hematoma.core.initialize()?
-        if serves { serve(Access { password: password.clone(), port: options.port }, address.bits(), options.keep)? } else { sql.exec_script("VACUUM")? }
+        let random = std.sys.Random.bytes(32) ?? fail Stop { why: "This computer gives no random numbers" }
+        if serves { serve(Access { password: password.clone(), port: options.port, secret: hematoma.core.keep_secret(random)? }, address.bits(), options.keep)? } else { sql.exec_script("VACUUM")? }
         let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
     }
 }
@@ -122,6 +123,7 @@ fn serve(access: Access, address: u32, keep: i64) needs { sql.Db, std.sys.Host, 
     defer bell.release()
     let door = std.sync.Mutex.new(Door.new()?)
     defer { let _ = door.into_inner() }
+    let held = std.sync.Atomic.new<u64>(0)
     let line = std.sync.Channel.new<Asked>(WAITING)
     defer { line.close_drain { move asked => turn_away(move asked) } }
     let jobs = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: WAITING, retry_after_secs: .Some(1) })
@@ -133,11 +135,11 @@ fn serve(access: Access, address: u32, keep: i64) needs { sql.Db, std.sys.Host, 
     defer handle.release()
     std.sys.Stdio.eprintln("Hematoma is on http://${std.sys.Ipv4Addr.from_bits(address).text()}:${access.port}")
     scope {
-        let writer = fork { write_loop(writes, bell, keep) }
+        let writer = fork { write_loop(writes, held, bell, keep) }
         let courier = fork { courier_loop(bell) }
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..READERS {
-            let worker = fork { work_loop(line, writes, access, door) }
+            let worker = fork { work_loop(line, writes, held, access, door) }
             workers.push_linear(move worker)
         }
         // In this order when it stops: the server has drained, then the workers, then the last commit.
