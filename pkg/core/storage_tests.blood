@@ -70,9 +70,12 @@ test "an error that is sent twice is stored once" {
         let w = Writer.new()
         assert save(mut w, sample(1))? == .New
         assert save(mut w, sample(1))? == .Known
+        // Another project of the same app keeps its own.
+        assert save(mut w, sample(1), 1_000, 2)? == .New
+        assert save(mut w, sample(1), 1_000, 2)? == .Known
         assert save(mut w, sample(2))? == .Again
-        assert count("errors")? == 2
-        assert sql"SELECT count FROM issues".scalar<i64>()? == 2
+        assert count("errors")? == 3
+        assert sql"SELECT count FROM issues WHERE project = 1".scalar<i64>()? == 2
     }
 }
 
@@ -109,6 +112,20 @@ test "a chapter ends when it is full, and its errors still come back" {
         assert count("chapters")? == 2
         assert count("loose")? == 3
         for n in [0u64, 31, 32, CHAPTER - 1, CHAPTER, CHAPTER + 2] { assert std.text.from_utf8(read_error(n.to_i64() + 1)? ?? [])? == sample(n) }
+    }
+}
+
+test "first errors in memory are limited, also after a restart" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let long = "x".repeat(1_000_000)
+        for round in 0..2 {
+            for n in 0..20 { let _ = save(mut w, "{\"event_id\":\"${"${1_000 + round * 100 + n}".repeat(8)}\",\"fingerprint\":[\"$n\"],\"message\":\"$long\"}")? }
+            assert w.size <= MAX_OPEN_BYTES && w.size >= 1_000_000 && w.open.len() <= 16
+            w.forget()
+        }
+        assert count("errors")? == 40 && count("chapters")? == 20
     }
 }
 

@@ -11,11 +11,11 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 
 ## Taking an error in
 
-A worker unpacks the request, finds the project by its key, and reads what the lists need. A part with an odd shape is left out, and the error is still kept. Only what is not one JSON object, or is over 1 MiB, is refused.
+A worker unpacks the request, finds the project by its key, and reads what the lists need. A part with an odd shape is left out, and the error is still kept. Only what is not one JSON object, is nested deeper than 127 levels, or is over 1 MiB, is refused.
 
 One task writes. It commits everything that waits for it in one transaction, up to 256 requests, flushed to the disk, and only then answers. So an error that got a 200 survives a crash. A small request can unpack to a big one, so an envelope can hold at most 10 errors, and at most 64 MiB of errors wait for the disk. Then the server answers 503.
 
-An SDK that sends an error twice, with the same id, gets a 200 both times and it is stored once. If a group can't be saved, each of its requests is tried alone.
+An SDK that sends an error twice to a project, with the same id, gets a 200 both times and it is stored once. If a group can't be saved, each of its requests is tried alone.
 
 ## Issues
 
@@ -70,15 +70,15 @@ An alert is an address and a project, or all projects. It hears about two things
 
 ## Access
 
-The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read. The signature takes the password, so a new one ends every session, and a random secret from the database, so that a made-up cookie is no way to try passwords. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser.
+The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read. The signature takes the password, so a new one ends every session, and a random secret from the database, so that a made-up cookie is no way to try passwords. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser. A request that says it came through a proxy is refused then.
 
-Wrong passwords are counted, also those sent as a token: ten in ten minutes for one address, and 30 in a minute for all. Then even the right one is refused, or guessing would go on. Who is logged in stays in. The address is the last one in the last `X-Forwarded-For`, which the nearest proxy wrote. Without a proxy it can be made up, and then only the total counts, so somebody could keep you from logging in, but not guess faster.
+Wrong passwords are counted, also those sent as a token: ten in ten minutes for one address, and 30 in a minute for all. Then even the right one is refused, or guessing would go on. Who is logged in stays in. The address is the last one in the last `X-Forwarded-For`, which the nearest proxy wrote. For IPv6 it is the first 48 bits, because one customer can have all of the rest. Whoever has many addresses, or no proxy to name them, meets only the total, so they could keep you from logging in, but not guess faster.
 
 A project's key can only send errors. It is not a secret, because browsers have it.
 
-Errors hold text that strangers wrote. The dashboard shows it only as text, and its Content Security Policy allows no other scripts.
+Errors hold text that strangers wrote. The dashboard shows it only as text, whatever its shape is, and its Content Security Policy allows no other scripts.
 
-There is no TLS. Put a proxy in front of it.
+There is no TLS. Put a proxy in front of it. A request has 20 seconds to arrive, or slow ones could hold all 1,024 connections. Whoever opens new ones all the time still can, and only the proxy sees who that is.
 
 ## Steps
 

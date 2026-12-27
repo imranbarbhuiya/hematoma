@@ -58,6 +58,14 @@ test "Hematoma's own format" {
     assert read_report(r#"{"message":"disk full"}"#)?.title == "disk full"
 }
 
+test "a message is found wherever an SDK puts it" {
+    let entry = r#"{"logentry":{"message":"no %s","formatted":"no plan"}}"#
+    let object = entry.replace("logentry", "message")
+    for body in [entry.clone(), object.clone(), r#"{"exception":{"values":[]},"message":"no plan"}"#] { assert read_report(body)?.title == "no plan" }
+    assert same(entry, object)? && same(object, object.replace("no plan", "no cart"))?
+    assert !same(object, object.replace("no %s", "bad %s"))?
+}
+
 test "odd parts are left out and the error is kept" {
     for body in [
         "{}",

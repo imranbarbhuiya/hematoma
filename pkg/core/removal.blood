@@ -17,7 +17,7 @@ pub fn Writer.delete_issue(mut w: Writer, tx: sql.Tx, issue: i64) -> bool needs 
     if tx.exec(sql"DELETE FROM issues WHERE id = $issue")? == 0 { return false }
     let _ = tx.exec(sql"INSERT INTO gone(issue) VALUES($issue)")?
     forget_issue(tx, issue)?
-    let _ = w.open.remove(issue)
+    let _ = w.take(issue)
     w.sweep.due = true
     true
 }
@@ -30,7 +30,7 @@ pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> bool ne
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM issues WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM alerts WHERE project = $project")?
-    w.open.clear()
+    w.forget()
     w.sweep.due = true
     true
 }
@@ -83,7 +83,7 @@ pub fn Writer.sweep_once(mut w: Writer, tx: sql.Tx, now: i64) needs { sql.Db } f
         let end = chapter_end(tx, chapter)?
         let newest = tx.scalar_opt<i64>(sql"SELECT at FROM errors WHERE issue = $issue AND id < $end ORDER BY id DESC LIMIT 1")? ?? 0
         if newest >= oldest { continue }
-        let _ = w.open.remove(issue)
+        let _ = w.take(issue)
         remove_chapter(tx, chapter, end)?
         if tx.scalar_opt<i64>(sql"SELECT id FROM errors WHERE issue = $issue LIMIT 1")?.is_none() {
             let _ = tx.exec(sql"DELETE FROM issues WHERE id = $issue")?

@@ -37,17 +37,21 @@ function h(tag, attributes = {}, ...children) {
     if (name.startsWith('on')) node.addEventListener(name.slice(2), value)
     else node.setAttribute(name, value === true ? '' : value)
   }
-  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false))
+  // One by one: an error can have more parts than a function can have arguments.
+  for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) node.append(child)
   return node
 }
 
 class LoggedOut extends Error {}
 
+/** Ids can have more digits than a number in JavaScript holds, and people search for what they see. */
+const exact = (_, value, context) => (Number.isInteger(value) && !Number.isSafeInteger(value) && context?.source && JSON.rawJSON ? JSON.rawJSON(context.source) : value)
+
 async function api(path, options) {
-  const response = await fetch(`/v1/${path}`, options)
+  const response = await fetch(`/v1/${path}`, options).catch(() => { throw new Error('The server can’t be reached. Is it running?') })
   if (response.status === 401 && path !== 'login') throw new LoggedOut()
   if (response.status === 204) return null
-  const answer = await response.json()
+  const answer = JSON.parse(await response.text(), exact)
   if (!response.ok) throw new Error(answer.error)
   return answer
 }
@@ -100,7 +104,7 @@ function issueRow(issue) {
 
 function drawList() {
   const { hits, issues } = state
-  const tab = (label, resolved) => h('a', { href: '#/', 'aria-current': state.resolved === resolved && 'true', onclick: () => { state.resolved = resolved; refresh() } }, label)
+  const tab = (label, resolved) => h('a', { href: '#/', 'aria-current': state.resolved === resolved && 'true', onclick: () => { state.resolved = resolved; state.kept = false; refresh() } }, label)
   $('.list').replaceChildren(
     h('div', { class: 'tabs' }, tab('Open', false), tab('Resolved', true)),
     ...(hits?.errors.length ? [h('section', { class: 'hits' }, h('p', { class: 'small' }, `Errors of “${state.words}”`),
@@ -121,7 +125,8 @@ async function refresh() {
   if (turn !== latest) return
   // Older pages stay open while the first one changes.
   const seen = new Set(page.issues.map((issue) => issue.id))
-  const rest = page.more && state.kept ? state.issues.slice(page.issues.length).filter((issue) => !seen.has(issue.id)) : []
+  const end = page.issues.at(-1)
+  const rest = page.more && state.kept ? state.issues.filter((issue) => !seen.has(issue.id) && issue.last_seen <= end.last_seen) : []
   Object.assign(state, { hits, issues: [...page.issues, ...rest], more: rest.length ? state.more : page.more })
   drawList()
 }
@@ -157,19 +162,29 @@ function days(hours, last) {
     h('figcaption', { class: 'soft small' }, h('span', {}, day.format(from * HOUR)), h('span', {}, `${number.format(total)} in 14 days`), h('span', {}, 'now')))
 }
 
+/** The next refresh reads only the first page, so an issue from a later one has to leave the list here. */
+const leave = (id) => { state.issues = state.issues.filter((issue) => issue.id !== id) }
+
 async function deleteIssue(id) {
   await remove(`issues/${id}`)
+  leave(id)
   await refresh()
   location.hash = '#/'
 }
 
 async function showIssue(id, errorId) {
   const { issue, hours, newest } = await api(`issues/${id}`)
-  const { info, error } = await api(`errors/${errorId || newest}`)
+  // Whatever is wrong with one error, its issue can still be read, resolved and deleted.
+  const { info, error } = await api(`errors/${errorId || newest}`).catch((problem) => {
+    if (problem instanceof LoggedOut) throw problem
+    return { info: { at: issue.last_seen }, error: { message: problem.message } }
+  })
+  if (info.issue !== undefined && info.issue !== id) throw new Error('This error belongs to another issue.')
   if (state.issue !== id) return
   const setResolved = async (event) => {
     event.target.disabled = true
     await post(`issues/${id}/${issue.resolved ? 'reopen' : 'resolve'}`)
+    leave(id)
     await Promise.all([refresh(), showIssue(id, errorId)])
   }
   const step = (label, to) => (to ? h('a', { class: 'button', href: address(id, to) }, label) : h('button', { disabled: true }, label))
@@ -187,7 +202,7 @@ async function showIssue(id, errorId) {
     days(hours, issue.last_seen),
     h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
       step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, error)) }, 'Copy as text')),
-    ...errorParts(error),
+    ...readable(error),
     removal('Delete issue', issue.count === 1 ? 'This deletes the issue and its error for good.' : `This deletes the issue and its ${number.format(issue.count)} errors for good. The next one like them starts a new issue.`, () => deleteIssue(id)))
 }
 
@@ -198,24 +213,27 @@ async function copy(button, text) {
   setTimeout(() => (button.textContent = label), 1500)
 }
 
-// One error. Its shape is up to the app, so nothing here may expect a part to be there.
+// One error. Its shape is up to whoever sent it: nothing here may expect a part to be there, to be text, or to be short.
 
-const list = (value) => (Array.isArray(value) ? value : Array.isArray(value?.values) ? value.values : []).filter((item) => item && typeof item === 'object')
+const MOST = 200
+/** The last ones first, because that is where it happened. */
+const list = (value) => (Array.isArray(value) ? value : Array.isArray(value?.values) ? value.values : []).filter((item) => item && typeof item === 'object').reverse()
+const andMore = (all) => (all.length > MOST ? h('p', { class: 'note soft small' }, `And ${number.format(all.length - MOST)} more, in the error as it was sent.`) : null)
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-const show = (value) => (typeof value === 'string' ? value : JSON.stringify(value))
-const framesOf = (exception) => list(exception.stacktrace?.frames).reverse()
-const whereOf = (frame) => `${frame.filename ?? frame.module ?? ''}${frame.lineno ? `:${frame.lineno}` : ''}`
+const show = (value) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '')
+const framesOf = (exception) => list(exception.stacktrace?.frames)
+const whereOf = (frame) => `${show(frame.filename ?? frame.module ?? '')}${frame.lineno ? `:${show(frame.lineno)}` : ''}`
 
 function pairs(object) {
   const entries = (Array.isArray(object) ? object.filter(Array.isArray) : Object.entries(object)).filter(([, value]) => value !== null && value !== undefined && value !== '')
-  return entries.length ? h('dl', { class: 'pairs' }, entries.flatMap(([name, value]) => [h('dt', {}, show(name)), h('dd', {}, show(value))])) : null
+  return entries.length ? h('dl', { class: 'pairs' }, entries.slice(0, MOST).flatMap(([name, value]) => [h('dt', {}, show(name)), h('dd', {}, show(value))]), entries.length > MOST ? [h('dt', {}, '…'), h('dd', {}, `And ${number.format(entries.length - MOST)} more, in the error as it was sent.`)] : null) : null
 }
 
 function frameNode(frame, open) {
-  const name = [h('b', {}, frame.function ?? '?'), ' ', whereOf(frame)]
-  const line = frame.lineno ?? 0
-  const before = Array.isArray(frame.pre_context) ? frame.pre_context : []
-  const after = Array.isArray(frame.post_context) ? frame.post_context : []
+  const name = [h('b', {}, show(frame.function ?? '?')), ' ', whereOf(frame)]
+  const line = Number(typeof frame.lineno === 'object' ? 0 : frame.lineno) || 0
+  const before = Array.isArray(frame.pre_context) ? frame.pre_context.slice(-20) : []
+  const after = Array.isArray(frame.post_context) ? frame.post_context.slice(0, 20) : []
   const code = frame.context_line === undefined || frame.context_line === null ? null : h('pre', { class: 'lines' },
     [...before, frame.context_line, ...after].map((text, i) => h('span', { 'data-line': line ? line - before.length + i : '', class: i === before.length ? 'here' : '' }, show(text) || ' ')))
   const vars = isObject(frame.vars) ? pairs(frame.vars) : null
@@ -228,25 +246,35 @@ function causeNode(exception, first) {
   const own = frames.filter((frame) => frame.in_app)
   const shown = own.length ? own : frames
   const others = frames.length - shown.length
-  const node = h('section', { class: 'cause' }, first ? null : h('h3', {}, `Caused by ${show(exception.type ?? 'an error')}: ${show(exception.value ?? '')}`), shown.map((frame, i) => frameNode(frame, first && i === 0)))
+  const node = h('section', { class: 'cause' }, first ? null : h('h3', {}, `Caused by ${show(exception.type ?? 'an error')}: ${show(exception.value ?? '')}`), shown.slice(0, MOST).map((frame, i) => frameNode(frame, first && i === 0)), andMore(shown))
   if (others) {
-    const button = h('button', { class: 'link small', onclick: () => { button.replaceWith(); node.replaceChildren(...[...node.querySelectorAll('h3')], ...frames.map((frame, i) => frameNode(frame, i === 0))) } }, `Show ${others} more ${others === 1 ? 'frame' : 'frames'} from libraries`)
+    const button = h('button', { class: 'link small', onclick: () => { button.replaceWith(); node.replaceChildren(...[...node.querySelectorAll('h3')], ...frames.slice(0, MOST).map((frame, i) => frameNode(frame, i === 0)), andMore(frames) ?? '') } }, `Show ${number.format(others)} more ${others === 1 ? 'frame' : 'frames'} from libraries`)
     node.append(h('p', { class: 'note' }, button))
   }
   return node
 }
 
 function clock(value) {
-  const at = new Date(typeof value === 'number' ? value * 1000 : value)
+  const at = new Date(typeof value === 'number' ? value * 1000 : show(value))
   return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString()
 }
 
 function section(title, content) { return content ? [h('h2', {}, title), content] : [] }
 
+const asSent = (error) => h('details', { class: 'frame cause' }, h('summary', {}, 'The error as it was sent'), h('pre', { class: 'raw' }, JSON.stringify(error, null, 2)))
+
+/** A stranger who finds a shape that `errorParts` can't draw must not take the whole issue away. */
+function readable(error) {
+  try { return errorParts(error) } catch (problem) {
+    console.error(problem)
+    return [h('p', { class: 'wrong' }, 'This error has a shape that can’t be shown here.'), asSent(error)]
+  }
+}
+
 function errorParts(error) {
   // The one that was thrown comes last, and is what people want to see first.
-  const causes = list(error.exception).reverse()
-  const crumbs = list(error.breadcrumbs).reverse()
+  const causes = list(error.exception)
+  const crumbs = list(error.breadcrumbs)
   const request = isObject(error.request) ? error.request : {}
   const { headers, url, method, ...body } = request
   const known = new Set(['exception', 'breadcrumbs', 'request', 'user', 'tags', 'contexts', 'extra', 'stack', 'type', 'message', 'event_id', 'timestamp', 'release', 'environment', 'server_name', 'level', 'transaction', 'platform', 'sdk', 'modules', 'debug_meta', 'logentry', 'fingerprint'])
@@ -254,15 +282,15 @@ function errorParts(error) {
   const contexts = Object.entries(isObject(error.contexts) ? error.contexts : {}).filter(([name, value]) => name !== 'trace' && isObject(value))
   return [
     ...(typeof error.stack === 'string' ? [h('pre', { class: 'raw cause' }, error.stack)] : []),
-    ...causes.map((exception, i) => causeNode(exception, i === 0)),
+    ...causes.slice(0, 20).map((exception, i) => causeNode(exception, i === 0)),
     ...section('Who', isObject(error.user) ? pairs(error.user) : error.user ? pairs({ user: error.user }) : null),
     ...section('Where', pairs({ Release: error.release, Environment: error.environment, Server: error.server_name, Route: error.transaction })),
     ...section('Request', url || method ? h('div', {}, h('p', {}, h('strong', {}, `${show(method ?? '')} ${show(url ?? '')}`)), pairs(body), isObject(headers) || Array.isArray(headers) ? h('details', { class: 'frame' }, h('summary', {}, 'Headers'), pairs(headers)) : null) : null),
-    ...section('Just before', crumbs.length ? h('ol', { class: 'trail' }, crumbs.map((crumb) => h('li', {}, h('time', { class: 'small' }, clock(crumb.timestamp)), h('span', {}, show(crumb.message ?? crumb.category ?? ''), crumb.data ? h('span', { class: 'soft small' }, ` ${show(crumb.data)}`) : null)))) : null),
+    ...section('Just before', crumbs.length ? h('div', {}, h('ol', { class: 'trail' }, crumbs.slice(0, MOST).map((crumb) => h('li', {}, h('time', { class: 'small' }, clock(crumb.timestamp)), h('span', {}, show(crumb.message ?? crumb.category ?? ''), crumb.data ? h('span', { class: 'soft small' }, ` ${show(crumb.data)}`) : null)))), andMore(crumbs)) : null),
     ...section('Tags', isObject(error.tags) || Array.isArray(error.tags) ? pairs(error.tags) : null),
     ...section('More', pairs({ ...(isObject(error.extra) ? error.extra : {}), ...rest })),
-    ...section('Machine', contexts.length ? pairs(Object.fromEntries(contexts.map(([name, value]) => [name, [value.name, value.version].filter(Boolean).join(' ') || show(value)]))) : null),
-    h('details', { class: 'frame cause' }, h('summary', {}, 'The error as it was sent'), h('pre', { class: 'raw' }, JSON.stringify(error, null, 2))),
+    ...section('Machine', contexts.length ? pairs(Object.fromEntries(contexts.map(([name, value]) => [name, [value.name, value.version].filter(Boolean).map(show).join(' ') || show(value)]))) : null),
+    asSent(error),
   ]
 }
 
@@ -272,10 +300,10 @@ function asText(issue, error) {
   if (error.release) lines.push(`Release: ${show(error.release)}`)
   if (error.request?.url) lines.push(`Request: ${show(error.request.method ?? '')} ${show(error.request.url)}`)
   if (typeof error.stack === 'string') lines.push('', error.stack)
-  for (const exception of list(error.exception).reverse()) {
+  for (const exception of list(error.exception).slice(0, 20)) {
     lines.push('', `${show(exception.type ?? 'Error')}: ${show(exception.value ?? '')}`)
-    for (const frame of framesOf(exception)) {
-      lines.push(`  at ${frame.function ?? '?'} (${whereOf(frame)})`)
+    for (const frame of framesOf(exception).slice(0, MOST)) {
+      lines.push(`  at ${show(frame.function ?? '?')} (${whereOf(frame)})`)
       if (frame.in_app && frame.context_line) lines.push(`      ${show(frame.context_line).trim()}`)
     }
   }
@@ -417,7 +445,7 @@ async function route() {
 async function run(task) {
   try { await task() } catch (error) {
     if (error instanceof LoggedOut) return drawLogin()
-    $('.detail')?.replaceChildren(h('a', { class: 'button close', href: '#/' }, 'All issues'), h('p', { class: 'wrong', role: 'alert' }, error instanceof TypeError ? 'The server can’t be reached. Is it running?' : error.message))
+    $('.detail')?.replaceChildren(h('a', { class: 'button close', href: '#/' }, 'All issues'), h('p', { class: 'wrong', role: 'alert' }, error.message))
     console.error(error)
   }
 }

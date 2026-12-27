@@ -63,7 +63,8 @@ fn exception_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
     add(mut key, "message")
     add(mut key, text(root, "logger"))
     // The template before its values were filled in, if the app logs that way.
-    if part(root, "logentry") is .Some(entry) { add(mut key, steady(or(text(entry, "message"), text(entry, "formatted")))) }
+    let template = if said(root) is .Some(entry) { or(text(entry, "message"), text(entry, "formatted")) } else { text(root, "message") }
+    add(mut key, steady(template))
 }
 
 /// The app's own frames, or all of them if none is marked as its own.

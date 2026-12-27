@@ -24,7 +24,7 @@ pub fn read_report(body: [u8]) -> Report fails { std.json.Bad } {
     let end = root
     end.skip_value()?
     if !end.at_end() || !(root.kind()? is .Object) { fail std.json.Bad { at: end.offset(), expected: "one JSON object", found: .Other } }
-    let plain = part(root, "exception") is .None && part(root, "logentry") is .None
+    let plain = part(root, "exception") is .None && said(root) is .None
     let (title, message, place) = if plain { plain_heading(root) } else { heading(root) }
     Report {
         uuid: uuid_of(text(root, "event_id")) ?? [],
@@ -74,6 +74,13 @@ fn frames(exception: std.json.Cursor) -> Option<std.json.Cursor> {
 
 fn is_own(frame: std.json.Cursor) -> bool { frame.bool_or("in_app", false) ?? false }
 
+/// What was logged and its template, if it isn't plain text. Some SDKs send it as `logentry`, and others as `message`.
+fn said(root: std.json.Cursor) -> Option<std.json.Cursor> {
+    if part(root, "logentry") is .Some(entry) { return .Some(entry) }
+    let .Some(entry) = part(root, "message") else { return .None }
+    if (entry.kind() ?? .Null) is .Object { .Some(entry) } else { .None }
+}
+
 /// The last exception is the one that was thrown, and its last frame is where.
 fn heading(root: std.json.Cursor) -> (str, str, str) {
     if list(root, "exception") is .Some(found) {
@@ -88,8 +95,8 @@ fn heading(root: std.json.Cursor) -> (str, str, str) {
         }
         if !title.is_empty() { return (title, message, or(place, text(root, "transaction"))) }
     }
-    let said = if part(root, "logentry") is .Some(entry) { or(text(entry, "formatted"), text(entry, "message")) } else { "" }
-    (or(said, "Error"), "", or(text(root, "transaction"), text(root, "logger")))
+    let message = if said(root) is .Some(entry) { or(text(entry, "formatted"), text(entry, "message")) } else { text(root, "message") }
+    (or(message, "Error"), "", or(text(root, "transaction"), text(root, "logger")))
 }
 
 fn place_of(exception: std.json.Cursor) -> str {

@@ -13,10 +13,10 @@ curl -fsSL https://github.com/imranbarbhuiya/hematoma/releases/latest/download/h
 ./hematoma
 ```
 
-On Linux, take `hematoma-linux-amd64` or `hematoma-linux-arm64` instead. Or use Docker, which always needs a password:
+On Linux, take `hematoma-linux-amd64` or `hematoma-linux-arm64` instead. Or use Docker, which always needs a password. Put your own in place of `change-me`, which is too short to work:
 
 ```sh
-docker run -p 7718:7718 -v hematoma:/data -e HEMATOMA_PASSWORD='at least twelve characters' ghcr.io/imranbarbhuiya/hematoma
+docker run -p 127.0.0.1:7718:7718 -v hematoma:/data -e HEMATOMA_PASSWORD='change-me' ghcr.io/imranbarbhuiya/hematoma
 ```
 
 Open http://127.0.0.1:7718 and add a project. Then either:
@@ -29,10 +29,10 @@ Open http://127.0.0.1:7718 and add a project. Then either:
     -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com","release":"1.4.2"}'
   ```
 
-To let others reach it, set a password, choose an address, and put a proxy with TLS in front of it:
+To let others reach it, set a password of at least twelve characters, choose an address, and put a proxy with TLS in front of it:
 
 ```sh
-HEMATOMA_PASSWORD='at least twelve characters' ./hematoma --address 0.0.0.0 --port 7718 --data /var/lib/hematoma.db
+HEMATOMA_PASSWORD='change-me' ./hematoma --address 0.0.0.0 --port 7718 --data /var/lib/hematoma.db
 ```
 
 Caddy needs no settings. nginx needs these two, or you can't log in:
@@ -45,7 +45,7 @@ location / {
 }
 ```
 
-The second one lets Hematoma stop whoever guesses passwords without locking you out. Always set a password when there is a proxy, also for a server that only listens on 127.0.0.1: without one, everybody who reaches the proxy is let in.
+The second one lets Hematoma tell apart who guesses passwords and who doesn't. Always set a password when there is a proxy, also for a server that only listens on 127.0.0.1: without one, whoever reaches the proxy may be let in. Hematoma holds 1,024 connections at once, so let the proxy limit how many one address can have.
 
 ## Alerts
 

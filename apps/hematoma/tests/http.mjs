@@ -98,6 +98,14 @@ test('the dashboard needs the password', async () => {
   assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { cookie: session } })).status, 200)
   assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { cookie: session, origin: 'https://evil.example' } })).status, 401)
   assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { cookie: `${session}0` } })).status, 401)
+  const own = server.url.replace('http:', 'https:')
+  assert.match((await fetch(`${server.url}/v1/login`, { method: 'POST', body: JSON.stringify({ password: PASSWORD }), headers: { origin: own } })).headers.get('set-cookie'), /; Secure/)
+  for (const [origin, status] of [['https://evil.example', 403], [server.url, 204]]) {
+    const out = await fetch(`${server.url}/v1/logout`, { method: 'POST', headers: { origin } })
+    assert.equal(out.status, status)
+    assert.equal(out.headers.has('set-cookie'), status === 204)
+    assert.equal(out.headers.get('cache-control'), 'no-store')
+  }
   const page = await fetch(server.url)
   assert.match(page.headers.get('content-security-policy'), /script-src 'self'/)
   await server.stop()
@@ -109,6 +117,7 @@ test('without a password only this computer gets in', async () => {
   await assert.rejects(start(binary, data, { password: 'short' }), /at least 12/)
   const server = await start(binary, data, { password: '' })
   assert.equal((await fetch(`${server.url}/v1/issues`)).status, 200)
+  assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { 'x-forwarded-for': '203.0.113.9' } })).status, 401)
   // A site that points its own name at this computer. fetch can't set the Host header.
   const answer = await new Promise((done) => {
     const socket = connect(new URL(server.url).port, '127.0.0.1', () => socket.write('GET /v1/issues HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n'))

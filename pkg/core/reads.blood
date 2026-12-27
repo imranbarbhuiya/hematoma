@@ -121,7 +121,7 @@ pub struct HitPage {
     more: bool
 }
 
-@derive(sql.Row)
+@derive(sql.Row, Copy)
 struct Step { error: i64 }
 
 /// The errors of a person, by their exact id or email address, or the one with this id of its SDK.

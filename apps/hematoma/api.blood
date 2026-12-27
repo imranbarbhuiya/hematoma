@@ -69,6 +69,7 @@ pub layer Routes: http.Exchange {
     /// Browsers send errors from any site, and must be able to read every answer to that.
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let _ = head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        if meta.route_id != PAGE && meta.route_id != SCRIPT && meta.route_id != STYLE { let _ = head.headers.set("Cache-Control", "no-store") ?? () }
         let kind = meta.route_id % 100
         if kind < ENVELOPE || kind > PREFLIGHT { return }
         for (name, value) in [
@@ -99,7 +100,7 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, route: u32, req: http.Requ
             .Reply(http.Response.text(200, "ok"))
         },
         LOGIN => .Reply(login(access, door, req)),
-        LOGOUT => .Reply(http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")),
+        LOGOUT => .Reply(if !from_own_page(access, req) { refused(403, "Another site sent this") } else { http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") }),
         _ => match may_enter(access, door, req, now_ms()) {
             .Open => manage(route, req)?,
             .Refused => .Reply(refused(401, "Log in first")),
@@ -200,7 +201,8 @@ fn login(access: Access, door: std.sync.Mutex<Door>, req: http.Request) -> http.
         .Refused => return refused(401, "That is not the password"),
         .Later => return too_often(),
     }
-    let secure = if (req.header("x-forwarded-proto") ?? "") == "https" { "; Secure" } else { "" }
+    // Only the browser knows whether the proxy in front speaks TLS.
+    let secure = if (req.header("origin") ?? "").starts_with("https://") { "; Secure" } else { "" }
     let session = new_session(access, now_ms())
     http.Response.no_content().with_header("Set-Cookie", "hematoma=$session; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; SameSite=Strict$secure")
 }

@@ -130,10 +130,12 @@ fn serve(access: Access, address: u32, keep: i64) needs { sql.Db, std.sys.Host, 
     defer jobs.release()
     let (server, handle) = http.BoundServer.bind(.{
         addr: address, port: access.port, max_conns: 1024,
-        config: .{ max_body: hematoma.core.MAX_ERROR, read_progress_ms: 15_000, queue_at_cap: true },
+        // A request that comes in slowly holds one of the connections, so it has to end soon.
+        config: .{ max_body: hematoma.core.MAX_ERROR, idle_ms: 20_000, read_progress_ms: 10_000, queue_at_cap: true },
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("Hematoma is on http://${std.sys.Ipv4Addr.from_bits(address).text()}:${access.port}")
+    if access.password.is_empty() { std.sys.Stdio.eprintln("There is no password. Set HEMATOMA_PASSWORD before you put a proxy in front of it") }
     scope {
         let writer = fork { write_loop(writes, held, bell, keep) }
         let courier = fork { courier_loop(bell) }

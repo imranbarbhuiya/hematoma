@@ -110,8 +110,8 @@ fn last_caller(headers: str) -> str {
         if !std.text.eq_ignore_ascii_case(line[..colon].trim(), "x-forwarded-for") { continue }
         last = after_last_comma(line[colon + 1..])
     }
-    // One home or server has a whole /64 of these. An IPv4 address can be written as one too.
-    if http.parse_ip(last) is .Some(.V6 { hi, .. }) && hi != 0 { return "$hi" }
+    // One customer can have a whole /48 of these. An IPv4 address can be written as one too.
+    if http.parse_ip(last) is .Some(.V6 { hi, .. }) && hi != 0 { return "${hi >> 16}" }
     if last.len() > 64 { "" } else { last }
 }
 
@@ -123,7 +123,11 @@ fn after_last_comma(list: str) -> str {
 /// A page of another site must not reach the dashboard through the visitor's browser.
 fn from_own_page(access: Access, req: http.Request) -> bool {
     let host = req.header("host") ?? ""
-    if access.password.is_empty() && host != "127.0.0.1:${access.port}" && host != "localhost:${access.port}" { return false }
+    if access.password.is_empty() {
+        if host != "127.0.0.1:${access.port}" && host != "localhost:${access.port}" { return false }
+        // Not every proxy adds one of these, so the documents ask for a password too.
+        for header in ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded", "via"] { if req.header(header).is_some() { return false } }
+    }
     if req.header("origin") is .Some(origin) { return origin == "http://$host" || origin == "https://$host" }
     true
 }

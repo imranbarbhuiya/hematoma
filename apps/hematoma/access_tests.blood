@@ -18,8 +18,8 @@ test "the caller is whom the nearest proxy names" {
     assert last_caller("Host: a\r\nX-Forwarded-For: made up, 1.2.3.4\r\nAccept: b") == "1.2.3.4"
     assert last_caller("x-forwarded-for: made up\r\nX-Forwarded-For: 1.2.3.4\r\n") == "1.2.3.4"
     assert last_caller("Host: a") == "" && last_caller("") == "" && last_caller("X-Forwarded-For: ${"x".repeat(100)}") == ""
-    assert last_caller("X-Forwarded-For: 2001:db8:1:2::3") == last_caller("X-Forwarded-For: 2001:db8:1:2:9::4")
-    assert last_caller("X-Forwarded-For: 2001:db8:1:2::3") != last_caller("X-Forwarded-For: 2001:db8:1:3::3")
+    assert last_caller("X-Forwarded-For: 2001:db8:1:2::3") == last_caller("X-Forwarded-For: 2001:db8:1:ffff:9::4")
+    assert last_caller("X-Forwarded-For: 2001:db8:1:2::3") != last_caller("X-Forwarded-For: 2001:db8:2:2::3")
     assert last_caller("X-Forwarded-For: ::ffff:1.2.3.4") != last_caller("X-Forwarded-For: ::ffff:1.2.3.5")
 }
 
