@@ -1,6 +1,6 @@
 # Hematoma
 
-An error tracker that keeps every error. It is one program of 7 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
+An error tracker that keeps every error. It is one program of 7 to 8 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
 
 **Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you about new ones. It has no source maps yet, and one password for everybody. [docs/design.md](docs/design.md) has the plan.
 
