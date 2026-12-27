@@ -76,12 +76,12 @@ Errors of one kind are nearly the same text, so each is stored as its difference
 
 | Errors | Sent by the SDK | In the file | Smaller | Stored per second |
 |---|---:|---:|---:|---:|
-| Node, 3,000 | 8,941 B each | 994 B each | 9.0× | 3,563 |
-| Node, 30,000 | 8,983 B each | 622 B each | 14.5× | 3,291 |
-| Python, 3,000 | 7,705 B each | 457 B each | 16.8× | 4,917 |
-| Python, 30,000 | 7,697 B each | 410 B each | 18.8× | 3,776 |
+| Node, 3,000 | 8,989 B each | 1,005 B each | 8.9× | 3,833 |
+| Node, 30,000 | 9,033 B each | 581 B each | 15.5× | 3,443 |
+| Python, 3,000 | 7,739 B each | 467 B each | 16.6× | 4,830 |
+| Python, 30,000 | 7,738 B each | 413 B each | 18.7× | 3,765 |
 
-"In the file" is the whole file divided by the number of errors, indexes included. Every error is read back and compared byte for byte. With few errors of a kind there is less to save: 300 Node errors became 3.9 times smaller. The apps and their visitors are made up, so expect other numbers from yours. To repeat it, with Node 24 and Python 3:
+"In the file" is the whole file divided by the number of errors, indexes included. Every error is read back and compared byte for byte. With few errors of a kind there is less to save: 300 Node errors became 3.8 times smaller. The server used at most 44 MB of memory. Each row is the middle one of three runs. The apps and their visitors are made up, so expect other numbers from yours. To repeat it, with Node 24 and Python 3:
 
 ```sh
 bench/errors/make.sh 30000
