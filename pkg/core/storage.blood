@@ -151,8 +151,8 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     let report = arrival.report
     let uuid = report.uuid
     let project = arrival.project
-    // An app can send the same error to two projects.
-    if tx.scalar_opt<i64>(sql"SELECT e.id FROM errors e JOIN issues i ON i.id = e.issue WHERE e.uuid = $uuid AND i.project = $project LIMIT 1")?.is_some() { return .Known }
+    // An app can send the same error to two projects. As a join this would read every error there is.
+    if tx.scalar_opt<i64>(sql"SELECT id FROM errors e WHERE uuid = $uuid AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue AND i.project = $project) LIMIT 1")?.is_some() { return .Known }
     let fingerprint = report.fingerprint
     let found = tx.query_opt<Found>(sql"SELECT id, resolved FROM issues WHERE project = $project AND fingerprint = $fingerprint")?
     let saved = Saved.Again
