@@ -1,0 +1,151 @@
+namespace hematoma.core
+
+// Deleting. A chapter goes as a whole, because its first error is the dictionary for the others. What a
+// person deletes is out of sight at once, and its chapters follow one by one, so that errors still get in.
+
+/// How far looking for old errors has come.
+@derive(Copy)
+struct Sweep {
+    /// Something may be left to delete. At the start it is not known.
+    due: bool = true
+    started: i64 = std.i64.MIN
+    chapter: i64 = 0
+}
+
+/// Whether there is such an issue.
+pub fn Writer.delete_issue(mut w: Writer, tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if tx.exec(sql"DELETE FROM issues WHERE id = $issue")? == 0 { return false }
+    let _ = tx.exec(sql"INSERT INTO gone(issue) VALUES($issue)")?
+    forget_issue(tx, issue)?
+    let _ = w.open.remove(issue)
+    w.sweep.due = true
+    true
+}
+
+/// Whether there is such a project.
+pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if tx.exec(sql"DELETE FROM projects WHERE id = $project")? == 0 { return false }
+    let _ = tx.exec(sql"INSERT INTO gone(issue) SELECT id FROM issues WHERE project = $project")?
+    let _ = tx.exec(sql"DELETE FROM hours WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM notices WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM issues WHERE project = $project")?
+    let _ = tx.exec(sql"DELETE FROM alerts WHERE project = $project")?
+    w.open.clear()
+    w.sweep.due = true
+    true
+}
+
+fn forget_issue(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM hours WHERE issue = $issue")?
+    let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $issue")?
+}
+
+/// Looks for old errors again, from the start.
+pub fn Writer.begin_sweep(mut w: Writer) { w.sweep = Sweep {} }
+
+pub fn Writer.is_sweeping(w: Writer) -> bool { w.sweep.due }
+
+/// After an error, so that it is not tried again and again.
+pub fn Writer.stop_sweep(mut w: Writer) { w.sweep.due = false }
+
+@derive(sql.Row, Copy)
+struct Chapter {
+    id: i64
+    issue: i64
+    started: i64
+    first_error: i64
+}
+
+/// Chapters that one step may look at.
+const LOOK: i64 = 200
+
+/// Deletes at most one chapter.
+pub fn Writer.sweep_once(mut w: Writer, tx: sql.Tx, now: i64) needs { sql.Db } fails { sql.Error } {
+    if tx.scalar_opt<i64>(sql"SELECT issue FROM gone LIMIT 1")? is .Some(issue) {
+        let next = tx.query_opt<Chapter>(sql"SELECT id, issue, started, first_error FROM chapters WHERE issue = $issue ORDER BY first_error LIMIT 1")?
+        if next is .Some(chapter) { remove_chapter(tx, chapter, chapter_end(tx, chapter)?)? } else {
+            let _ = tx.exec(sql"DELETE FROM gone WHERE issue = $issue")?
+        }
+        return
+    }
+    if w.keep == 0 {
+        w.sweep.due = false
+        return
+    }
+    let oldest = now - w.keep
+    let started = w.sweep.started
+    let after = w.sweep.chapter
+    let chapters = tx.query_as<Chapter>(sql"SELECT id, issue, started, first_error FROM chapters WHERE started < $oldest AND (started > $started OR (started = $started AND id > $after)) ORDER BY started, id LIMIT $LOOK")?
+    for chapter in chapters {
+        w.sweep.started = chapter.started
+        w.sweep.chapter = chapter.id
+        let issue = chapter.issue
+        let end = chapter_end(tx, chapter)?
+        let newest = tx.scalar_opt<i64>(sql"SELECT at FROM errors WHERE issue = $issue AND id < $end ORDER BY id DESC LIMIT 1")? ?? 0
+        if newest >= oldest { continue }
+        let _ = w.open.remove(issue)
+        remove_chapter(tx, chapter, end)?
+        if tx.scalar_opt<i64>(sql"SELECT id FROM errors WHERE issue = $issue LIMIT 1")?.is_none() {
+            let _ = tx.exec(sql"DELETE FROM issues WHERE id = $issue")?
+            forget_issue(tx, issue)?
+        }
+        return
+    }
+    if chapters.len() < LOOK.to_u64() { w.sweep.due = false }
+}
+
+/// The error after its last one.
+fn chapter_end(tx: sql.Tx, chapter: Chapter) -> i64 needs { sql.Db } fails { sql.Error } {
+    let from = chapter.first_error
+    let issue = chapter.issue
+    tx.scalar_opt<i64>(sql"SELECT first_error FROM chapters WHERE issue = $issue AND first_error > $from ORDER BY first_error LIMIT 1")? ?? std.i64.MAX
+}
+
+fn remove_chapter(tx: sql.Tx, chapter: Chapter, end: i64) needs { sql.Db } fails { sql.Error } {
+    let id = chapter.id
+    let issue = chapter.issue
+    let from = chapter.first_error
+    try { remove_people(tx, chapter, end)? } catch {
+        // What can't be read can still be deleted, only slower.
+        Damaged {} => { let _ = tx.exec(sql"DELETE FROM people WHERE error IN (SELECT id FROM errors WHERE issue = $issue AND id >= $from AND id < $end)")? },
+        _ => ?
+    }
+    let _ = tx.exec(sql"DELETE FROM packs WHERE id IN (SELECT pack FROM errors WHERE issue = $issue AND id >= $from AND id < $end AND pack IS NOT NULL)")?
+    let _ = tx.exec(sql"DELETE FROM loose WHERE chapter = $id")?
+    let _ = tx.exec(sql"DELETE FROM errors WHERE issue = $issue AND id >= $from AND id < $end")?
+    let _ = tx.exec(sql"DELETE FROM chapters WHERE id = $id")?
+}
+
+@derive(sql.Row, Copy)
+struct Member {
+    id: i64
+    pack: i64
+    slot: i64
+}
+
+/// `people` has no index by error, which would make every error bigger. The errors say who is in them.
+fn remove_people(tx: sql.Tx, chapter: Chapter, end: i64) needs { sql.Db } fails { sql.Error, Damaged } {
+    let id = chapter.id
+    let issue = chapter.issue
+    let from = chapter.first_error
+    let row = tx.query_one<Body>(sql"SELECT first AS body FROM chapters WHERE id = $id")?
+    let first = dictionary(row.body)?
+    for loose in tx.query_as<LooseRow>(sql"SELECT error, body FROM loose WHERE chapter = $id")? { remove_people_of(tx, loose.error, expand(loose.body, first, MAX_ERROR)?)? }
+    let open: i64 = 0
+    let joined: Vec<u8> = []
+    let at: u64 = 0
+    for member in tx.query_as<Member>(sql"SELECT id, pack, slot FROM errors WHERE issue = $issue AND id >= $from AND id < $end AND pack IS NOT NULL ORDER BY pack, slot")? {
+        if member.pack != open {
+            open = member.pack
+            joined = expand(tx.query_one<Body>(sql"SELECT body FROM packs WHERE id = $open")?.body, first, MAX_PACK)?
+            at = 0
+        }
+        let .Some((start, stop)) = next_in_pack(joined, at) else { fail Damaged {} }
+        remove_people_of(tx, member.id, joined[start..stop])?
+        at = stop
+    }
+}
+
+fn remove_people_of(tx: sql.Tx, error: i64, body: [u8]) needs { sql.Db } fails { sql.Error } {
+    for name in people(std.json.Cursor.new(body)) { let _ = tx.exec(sql"DELETE FROM people WHERE name = $name AND error = $error")? }
+}

@@ -1,0 +1,50 @@
+namespace hematoma.app
+
+fn news(title: str, message: str = "", came_back: i64 = 0) -> hematoma.core.News {
+    hematoma.core.News { issue: 7, came_back, project: "shop", title: title.clone(), message: message.clone(), place: "pay in /app/pay.js", count: 1 }
+}
+
+fn message_to(url: str, move about: Vec<hematoma.core.News>, issues: i64 = 1) -> hematoma.core.Message {
+    hematoma.core.Message { alert: 1, url: url.clone(), home: "https://errors.example", trial: false, news: about, issues, last: 1 }
+}
+
+test "a chat message can't be steered by an error" {
+    let evil = message_to("https://hooks.slack.com/services/x", move [news("```\n<!channel> @everyone", "[x](http://evil)\u{202e}\u{2028}& more")])
+    let text = chat_text(evil, "*", true)
+    // Only the two code marks around it.
+    assert text.split("```").len() == 3
+    assert text.split("```")[1] == "\n''' &lt;!channel&gt; @everyone: [x](http://evil) &amp; more\npay in /app/pay.js\n"
+    assert text.starts_with("*New in shop* https://errors.example/#/issues/7\n")
+}
+
+test "each receiver gets its own shape" {
+    let slack = body_for(message_to("https://hooks.slack.com/services/x", move [news("Oops")]))
+    assert slack.starts_with("{\"text\":\"*New in shop*")
+    let discord = body_for(message_to("https://discord.com/api/webhooks/1/x", move [news("Oops", "", 1)]))
+    assert discord.starts_with("{\"content\":\"**It came back in shop**") && discord.contains("\"allowed_mentions\":{\"parse\":[]}")
+    let plain = body_for(message_to("http://localhost:9/discord.com", move [news("Oops")]))
+    assert plain.contains("\"total\":1") && plain.contains("\"kind\":\"new\"") && plain.contains("\"link\":\"https://errors.example/#/issues/7\"")
+}
+
+test "a long message is cut between issues, and says how many are missing" {
+    let many: Vec<hematoma.core.News> = []
+    for _ in 0..10 { many.push(news("é".repeat(400), "é".repeat(400))) }
+    let text = chat_text(message_to("https://discord.com/x", move many, 500), "**", false)
+    assert text.len() < 1_900
+    assert text.starts_with("**500 issues are new or came back**")
+    let shown = (text.split("```").len() - 1) / 2
+    assert shown >= 1 && text.ends_with("and ${500 - shown} more https://errors.example")
+}
+
+test "alerts can't go to the addresses where clouds keep their keys" {
+    for url in ["http://169.254.169.254/latest", "ftp://a/b", "nothing", "http://[::1]/x", "http://${"a".repeat(2_000)}"] { assert !refuse_address(url).is_empty() }
+    for url in ["https://discord.com/api/webhooks/1/x", "http://localhost:8080/x", "http://10.0.0.5/x"] { assert refuse_address(url).is_empty() }
+    for address in ["169.254.1.1", "fe80::1", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe"] { assert is_link_local(address) }
+    for address in ["127.0.0.1", "10.0.0.1", "2606:4700::1"] { assert !is_link_local(address) }
+    provide { std.sys.Dns.Memory, http.DnsLookup, SafeLookup } {
+        std.sys.DnsTable.set("hook.test", ["10.0.0.1", "169.254.169.254"])
+        assert (try http.HostLookup.resolve("hook.test")) is .Err(.PrivateAddress { .. })
+        std.sys.DnsTable.set("hook.test", ["10.0.0.1"])
+        assert http.HostLookup.resolve("hook.test")? == ["10.0.0.1"]
+    }
+}

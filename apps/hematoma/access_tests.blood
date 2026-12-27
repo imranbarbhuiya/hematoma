@@ -21,3 +21,22 @@ test "reads cookies" {
     assert cookie("nothematoma=5", "hematoma") == ""
     assert cookie("", "hematoma") == ""
 }
+
+test "too many wrong passwords close the door to one address, and then to all" {
+    provide { std.sys.Random.Fixed } {
+        let d = Door.new()?
+        for _ in 0..WRONG_EACH { assert d.knock("a", false, 1_000_000) is .Refused }
+        assert d.knock("a", true, 1_000_000) is .Later
+        assert d.knock("b", true, 1_000_000) is .Open
+        // Ten minutes after the first.
+        assert d.knock("a", true, 1_000_000 + 10 * MINUTE_MS - 1) is .Later
+        assert d.knock("a", true, 1_000_000 + 10 * MINUTE_MS) is .Open
+        let later: i64 = 5_000_000
+        for n in 0..WRONG_ALL { assert d.knock("x$n", false, later) is .Refused }
+        assert d.knock("new", true, later) is .Later
+        assert d.knock("new", true, later + MINUTE_MS) is .Open
+        // An attack from many addresses can't fill the memory.
+        for n in 0..5_000u64 { let _ = d.knock("y$n", false, later + n.to_i64() * 2_000) }
+        assert d.each.len() <= 400
+    }
+}

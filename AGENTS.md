@@ -8,7 +8,10 @@
 - A test must be able to fail: break the code once and see it.
 - Errors hold personal data. Commit generated ones only as scripts, never as files, and never commit samples from elsewhere.
 
-`pkg/core` reads, groups and stores errors. `apps/hematoma` is the server. After a change in `apps/hematoma/web`, run `node apps/hematoma/embed.mjs`.
+- A change of the tables, or of what `people` finds in an error, needs a new `FORMAT`.
+- To release: set the version in `main.blood` and both `package.blood`, write `CHANGELOG.md`, and push the tag. The release stays a draft until you publish it.
+
+`pkg/core` reads, groups, stores and deletes errors. `apps/hematoma` is the server. After a change in `apps/hematoma/web`, run `node apps/hematoma/embed.mjs`.
 
 ```sh
 blood check && blood lint && blood test pkg/ apps/

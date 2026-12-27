@@ -7,6 +7,11 @@ enum Change {
     Save { arrivals: Vec<hematoma.core.Arrival>, id: str }
     AddProject { name: str, key: str }
     Resolve { issue: i64, resolved: bool }
+    DeleteIssue(i64)
+    DeleteProject(i64)
+    AddAlert { project: i64, url: str, home: str }
+    TestAlert(i64)
+    DeleteAlert(i64)
 }
 
 struct Write {
@@ -22,41 +27,66 @@ fn turn_back(move write: Write) {
     job.answer(busy())
 }
 
-fn write_loop(writes: std.sync.Channel<Write>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    let writer = hematoma.core.Writer.new()
+const SWEEP_EVERY_MS: i64 = 3_600_000
+
+fn write_loop(writes: std.sync.Channel<Write>, bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let writer = hematoma.core.Writer.new(keep)
+    let next_sweep = now_ms() + SWEEP_EVERY_MS
     while true {
-        let changes: Vec<Change> = []
-        let jobs = Vec.new_linear<Job>()
-        let first = writes.recv() catch { std.sync.ChannelClosed {} => {
-            for job in move jobs { job.answer(busy()) }
-            return
-        } }
-        let Write { change, job } = move first
-        changes.push(move change)
-        jobs.push_linear(move job)
-        while changes.len() < GROUP {
-            match move writes.try_recv() {
-                .Ok(write) => {
-                    let Write { change, job } = move write
-                    changes.push(move change)
-                    jobs.push_linear(move job)
-                },
-                .Err(_) => break,
-            }
+        // Deleting is done in small steps, and what waits to be saved goes first.
+        let wait = if writer.is_sweeping() { 0 } else { std.num.clamp(next_sweep - now_ms(), 0, SWEEP_EVERY_MS) }
+        match move writes.recv_timeout(wait.to_u64() * 1_000_000) {
+            .Ok(first) => write_group(mut writer, writes, bell, move first),
+            .Err(.Closed) => return,
+            .Err(.Timeout) => (),
         }
-        let together = try commit(mut writer, changes)
-        let i: u64 = 0
-        for job in move jobs {
-            // If the group failed, one change may be to blame. The others still get in.
-            let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, changes[i]) }
-            job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
-            i += 1
+        if now_ms() >= next_sweep {
+            writer.begin_sweep()
+            next_sweep = now_ms() + SWEEP_EVERY_MS
         }
+        if writer.is_sweeping() { sweep(mut writer) }
     }
 }
 
-fn commit_one(mut writer: hematoma.core.Writer, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    match try commit(mut writer, [change.clone()]) {
+fn sweep(mut writer: hematoma.core.Writer) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let now = now_ms()
+    sql.tx_write { mut tx: sql.Tx => writer.sweep_once(tx, now)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("Could not delete old errors: $e")
+            writer.forget()
+            writer.stop_sweep()
+        },
+    }
+}
+
+fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, bell: std.sync.Channel<bool>, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let changes: Vec<Change> = []
+    let jobs = Vec.new_linear<Job>()
+    let Write { change, job } = move first
+    changes.push(move change)
+    jobs.push_linear(move job)
+    while changes.len() < GROUP {
+        match move writes.try_recv() {
+            .Ok(write) => {
+                let Write { change, job } = move write
+                changes.push(move change)
+                jobs.push_linear(move job)
+            },
+            .Err(_) => break,
+        }
+    }
+    let together = try commit(mut writer, bell, changes)
+    let i: u64 = 0
+    for job in move jobs {
+        // If the group failed, one change may be to blame. The others still get in.
+        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, bell, changes[i]) }
+        job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
+        i += 1
+    }
+}
+
+fn commit_one(mut writer: hematoma.core.Writer, bell: std.sync.Channel<bool>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match try commit(mut writer, bell, [change.clone()]) {
         .Ok(all) => all.get_cloned(0),
         .Err(e) => {
             std.sys.Stdio.eprintln("Could not write to the database: $e")
@@ -65,9 +95,10 @@ fn commit_one(mut writer: hematoma.core.Writer, change: Change) -> Option<http.R
     }
 }
 
-fn commit(mut writer: hematoma.core.Writer, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn commit(mut writer: hematoma.core.Writer, bell: std.sync.Channel<bool>, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let ok = false
+    let news = false
     defer { if !ok { writer.forget() } }
     let all = sql.tx_write { mut tx: sql.Tx =>
         let answers: Vec<http.Response> = []
@@ -75,18 +106,34 @@ fn commit(mut writer: hematoma.core.Writer, changes: Vec<Change>) -> Vec<http.Re
             answers.push(match change {
                 .Save { arrivals, id } => {
                     for arrival in arrivals {
-                        let _ = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
+                        let saved = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
+                        if saved == .New || saved == .CameBack { news = true }
                     }
                     http.Response.json(200, Taken { id: id.clone() })
                 },
                 .AddProject { name, key } => http.Response.json(201, hematoma.core.add_project(tx, name, key, now)?),
-                .Resolve { issue, resolved } => if hematoma.core.set_resolved(tx, issue, resolved, now)? { http.Response.no_content() } else { missing() },
+                .Resolve { issue, resolved } => done(hematoma.core.set_resolved(tx, issue, resolved, now)?),
+                .DeleteIssue(id) => done(writer.delete_issue(tx, id)?),
+                .DeleteProject(id) => done(writer.delete_project(tx, id)?),
+                .AddAlert { project, url, home } => {
+                    news = true
+                    done(hematoma.core.add_alert(tx, project, url, home, now)?)
+                },
+                .TestAlert(id) => {
+                    news = true
+                    done(hematoma.core.test_alert(tx, id)?)
+                },
+                .DeleteAlert(id) => done(hematoma.core.delete_alert(tx, id)?),
             })
         }
         answers
     }?
     ok = true
+    // If it is full, the courier will look anyway.
+    if news { let _ = bell.try_send(true) }
     all
 }
+
+fn done(found: bool) -> http.Response { if found { http.Response.no_content() } else { missing() } }
 
 fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

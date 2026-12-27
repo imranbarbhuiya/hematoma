@@ -34,6 +34,18 @@ async function api(path, options) {
   return answer
 }
 const post = (path, body = {}) => api(path, { method: 'POST', body: JSON.stringify(body) })
+const remove = (path) => api(path, { method: 'DELETE' })
+
+/** A button that asks once more, in its own place, before it does something that can't be undone. */
+function removal(label, question, task) {
+  const holder = h('div', { class: 'removal' })
+  const button = h('button', { class: 'quiet', onclick: () => { holder.replaceChildren(ask); yes.focus() } }, label)
+  const back = () => { holder.replaceChildren(button); button.focus() }
+  const yes = h('button', { class: 'danger', onclick: () => { yes.disabled = true; run(task) } }, label)
+  const ask = h('div', { class: 'ask', role: 'group', 'aria-label': label, onkeydown: (event) => event.key === 'Escape' && back() }, h('p', {}, question), yes, h('button', { onclick: back }, 'Keep'))
+  holder.append(button)
+  return holder
+}
 
 function ago(at) {
   const seconds = (at - Date.now()) / 1000
@@ -127,6 +139,12 @@ function days(hours, last) {
     h('figcaption', { class: 'soft small' }, h('span', {}, day.format(from * HOUR)), h('span', {}, `${number.format(total)} in 14 days`), h('span', {}, 'now')))
 }
 
+async function deleteIssue(id) {
+  await remove(`issues/${id}`)
+  await refresh()
+  location.hash = '#/'
+}
+
 async function showIssue(id, errorId) {
   const { issue, hours, newest } = await api(`issues/${id}`)
   const { info, error } = await api(`errors/${errorId || newest}`)
@@ -151,7 +169,8 @@ async function showIssue(id, errorId) {
     days(hours, issue.last_seen),
     h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
       step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, error)) }, 'Copy as text')),
-    ...errorParts(error))
+    ...errorParts(error),
+    removal('Delete issue', issue.count === 1 ? 'This deletes the issue and its error for good.' : `This deletes the issue and its ${number.format(issue.count)} errors for good. The next one like them starts a new issue.`, () => deleteIssue(id)))
 }
 
 async function copy(button, text) {
@@ -253,7 +272,14 @@ function setup(project) {
   return h('section', { class: 'setup' }, h('h2', {}, project.name),
     h('p', {}, 'If the app has a Sentry SDK, give it this DSN. Nothing else changes.'), line(dsn),
     h('p', {}, 'From anything else, send JSON:'),
-    line(`curl ${location.origin}/v1/errors -H 'Authorization: Bearer ${project.key}' \\\n  -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com"}'`))
+    line(`curl ${location.origin}/v1/errors -H 'Authorization: Bearer ${project.key}' \\\n  -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com"}'`),
+    removal('Delete project', `This deletes ${project.name} and all of its errors for good. Its key stops working.`, async () => {
+      await remove(`projects/${project.id}`)
+      if (state.project === project.id) state.project = 0
+      await loadProjects()
+      await refresh()
+      showProjects()
+    }))
 }
 
 function showProjects() {
@@ -273,6 +299,45 @@ function showProjects() {
     h('h1', {}, state.projects.length ? 'Projects' : 'Add your first app'),
     h('form', { class: 'row', onsubmit: add }, name, h('button', { class: 'main' }, 'Add project')), wrong,
     ...state.projects.map(setup))
+}
+
+// Alerts
+
+function alertRow(alert) {
+  const about = alert.project ? state.projects.find((project) => project.id === alert.project)?.name : 'All projects'
+  const how = alert.error ? h('p', { class: 'wrong' }, `The last message did not arrive: ${alert.error}. It is tried again.`)
+    : h('p', { class: 'soft small' }, alert.waiting ? 'A message is on its way.' : alert.sent ? `Last message ${ago(alert.sent)}.` : '')
+  return h('li', {}, h('div', {}, h('strong', {}, alert.to), h('p', {}, about), how),
+    h('button', { onclick: async (event) => { event.target.disabled = true; await post(`alerts/${alert.id}/test`); await showAlerts() } }, 'Send a test'),
+    removal('Delete alert', 'No more messages go there.', async () => { await remove(`alerts/${alert.id}`); await showAlerts() }))
+}
+
+async function showAlerts() {
+  const alerts = await api('alerts')
+  if (!location.hash.startsWith('#/alerts')) return
+  document.title = 'Alerts, Hematoma'
+  const url = h('input', { type: 'url', name: 'url', required: true, maxlength: 2000, placeholder: 'https://discord.com/api/webhooks/…', 'aria-label': 'Webhook address', autocomplete: 'off' })
+  const which = h('select', { name: 'project', 'aria-label': 'Project' }, h('option', { value: 0 }, 'All projects'), state.projects.map((project) => h('option', { value: project.id }, project.name)))
+  const wrong = h('p', { class: 'wrong', role: 'alert' })
+  const add = async (event) => {
+    event.preventDefault()
+    try {
+      await post('alerts', { url: url.value, project: Number(which.value) })
+      await showAlerts()
+    } catch (error) { wrong.textContent = error.message }
+  }
+  $('.detail').replaceChildren(
+    h('a', { class: 'button close', href: '#/' }, 'All issues'),
+    h('h1', {}, 'Alerts'),
+    h('p', { class: 'lead' }, 'Get a message when an issue is new, or comes back after you resolved it. Many at once are gathered into one message.'),
+    h('form', { class: 'row', onsubmit: add }, url, which, h('button', { class: 'main' }, 'Add alert')), wrong,
+    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.'),
+    h('ul', { class: 'alerts' }, alerts.map(alertRow)))
+  // Shows whether the message arrived.
+  clearTimeout(state.look)
+  if (alerts.some((alert) => alert.waiting && !alert.error)) {
+    state.look = setTimeout(() => { if (location.hash.startsWith('#/alerts') && !$('.ask') && !url.value) run(showAlerts) }, 1000)
+  }
 }
 
 async function loadProjects() {
@@ -309,7 +374,7 @@ function drawApp() {
   document.body.replaceChildren(h('div', { class: 'app', 'data-pane': 'list' },
     h('header', { class: 'bar' }, h('a', { class: 'brand', href: '#/' }, 'Hematoma'), search,
       h('select', { id: 'project', 'aria-label': 'Project', hidden: true, onchange: (event) => { state.project = Number(event.target.value); state.kept = false; run(refresh) } }),
-      h('a', { class: 'button', href: '#/projects' }, 'Projects')),
+      h('a', { class: 'button', href: '#/projects' }, 'Projects'), h('a', { class: 'button', href: '#/alerts' }, 'Alerts')),
     h('nav', { class: 'list', 'aria-label': 'Issues' }), h('main', { class: 'detail', tabindex: -1 })))
 }
 
@@ -319,6 +384,7 @@ async function route() {
   $('.app').dataset.pane = page ? 'detail' : 'list'
   drawList()
   if (page === 'issues') await showIssue(state.issue, Number(error))
+  else if (page === 'alerts') await showAlerts()
   else if (page === 'projects' || !state.projects.length) {
     $('.app').dataset.pane = 'detail'
     showProjects()

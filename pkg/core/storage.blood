@@ -1,31 +1,43 @@
 namespace hematoma.core
 
 /// The format of the database, in `user_version`.
-pub const FORMAT: i64 = 1
+pub const FORMAT: i64 = 2
 /// Loose errors of one issue are packed together once there are this many.
 pub const PACK: u64 = 32
 pub const MAX_ERROR: u64 = 1_048_576
 const MAX_PACK: u64 = (MAX_ERROR + 4) * PACK
+/// A chapter is closed after this many errors, a multiple of `PACK`. It is deleted in one go, while nothing else can be saved.
+pub const CHAPTER: u64 = 1_024
 /// Issues whose first error stays in memory, ready to compress against.
 const MAX_OPEN: u64 = 512
 const HOUR: i64 = 3_600_000
 
 const SCHEMA: str = """
-    CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
+    CREATE TABLE projects(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
     CREATE TABLE issues(
-        id INTEGER PRIMARY KEY, project INTEGER NOT NULL, fingerprint BLOB NOT NULL,
+        id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, fingerprint BLOB NOT NULL,
         title TEXT NOT NULL, message TEXT NOT NULL, place TEXT NOT NULL, level TEXT NOT NULL,
         first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, count INTEGER NOT NULL,
-        resolved INTEGER, came_back INTEGER, first BLOB NOT NULL);
+        resolved INTEGER, came_back INTEGER);
     CREATE UNIQUE INDEX issues_fingerprint ON issues(project, fingerprint);
     CREATE INDEX issues_seen ON issues(last_seen);
-    CREATE TABLE errors(id INTEGER PRIMARY KEY, uuid BLOB NOT NULL, issue INTEGER NOT NULL, at INTEGER NOT NULL, pack INTEGER, slot INTEGER);
+    CREATE TABLE chapters(id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, started INTEGER NOT NULL, first_error INTEGER NOT NULL, first BLOB NOT NULL);
+    CREATE UNIQUE INDEX chapters_issue ON chapters(issue, first_error);
+    CREATE INDEX chapters_started ON chapters(started, id);
+    CREATE TABLE errors(id INTEGER PRIMARY KEY AUTOINCREMENT, uuid BLOB NOT NULL, issue INTEGER NOT NULL, at INTEGER NOT NULL, pack INTEGER, slot INTEGER);
     CREATE UNIQUE INDEX errors_uuid ON errors(uuid);
     CREATE INDEX errors_issue ON errors(issue, id);
-    CREATE TABLE loose(issue INTEGER NOT NULL, error INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(issue, error)) WITHOUT ROWID;
-    CREATE TABLE packs(id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, body BLOB NOT NULL);
+    CREATE TABLE loose(chapter INTEGER NOT NULL, error INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(chapter, error)) WITHOUT ROWID;
+    CREATE TABLE packs(id INTEGER PRIMARY KEY, body BLOB NOT NULL);
     CREATE TABLE people(name TEXT NOT NULL, error INTEGER NOT NULL, PRIMARY KEY(name, error)) WITHOUT ROWID;
     CREATE TABLE hours(issue INTEGER NOT NULL, hour INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(issue, hour)) WITHOUT ROWID;
+    CREATE TABLE gone(issue INTEGER PRIMARY KEY);
+    CREATE TABLE alerts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, url TEXT NOT NULL, home TEXT NOT NULL, created INTEGER NOT NULL,
+        test INTEGER NOT NULL, next INTEGER NOT NULL, tries INTEGER NOT NULL, sent INTEGER, error TEXT);
+    CREATE TABLE notices(id INTEGER PRIMARY KEY AUTOINCREMENT, alert INTEGER NOT NULL, issue INTEGER NOT NULL, came_back INTEGER NOT NULL);
+    CREATE UNIQUE INDEX notices_issue ON notices(alert, issue);
+    CREATE INDEX notices_of ON notices(issue);
     """
 
 @derive(Copy)
@@ -46,16 +58,27 @@ pub fn initialize() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, Wrong
     sql.exec_script("BEGIN;$SCHEMA;PRAGMA user_version = $FORMAT;COMMIT")?
 }
 
-/// An issue that is being written to.
+/// The chapter that an issue's next error goes to.
 struct Open {
+    chapter: i64
+    started: i64
     first: std.compress.zstd.Dict
+    errors: u64
     loose: u64
 }
 
 /// Belongs to the one task that writes.
-pub struct Writer { open: Map<i64, Open> }
+pub struct Writer {
+    open: Map<i64, Open>
+    /// How long errors are kept, or 0 for ever.
+    keep: i64
+    sweep: Sweep
+}
 
-pub fn Writer.new() -> Writer { Writer { open: Map.new() } }
+pub fn Writer.new(keep: i64 = 0) -> Writer { Writer { open: Map.new(), keep, sweep: Sweep {} } }
+
+/// A chapter goes once all of its errors are too old, so it must not run for long.
+fn Writer.longest_chapter(w: Writer) -> i64 { if w.keep == 0 { std.i64.MAX } else { std.num.max(w.keep / 4, 24 * HOUR) } }
 
 /// After a transaction that failed, what it had put in memory is not in the database.
 pub fn Writer.forget(mut w: Writer) { w.open.clear() }
@@ -69,6 +92,8 @@ pub enum Saved {
     CameBack
     /// It was here already, so nothing was stored.
     Known
+    /// Its project was deleted while it was on its way.
+    Unwanted
 }
 
 pub struct Arrival {
@@ -108,52 +133,74 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
             let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = $now WHERE id = $id")?
             saved = .CameBack
         }
-        w.open_issue(tx, id)?
         id
     } else {
+        if tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return .Unwanted }
         saved = .New
-        let first = std.compress.zstd.compress(arrival.body)
-        let id = tx.scalar<i64>(
-            sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count, first) VALUES($project, $fingerprint, ${report.title}, ${report.message}, ${report.place}, ${report.level}, $now, $now, 1, $first) RETURNING id",
+        tx.scalar<i64>(
+            sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES($project, $fingerprint, ${report.title}, ${report.message}, ${report.place}, ${report.level}, $now, $now, 1) RETURNING id",
         )?
-        w.make_room()
-        w.open.insert(id, Open { first: std.compress.zstd.Dict.raw_content(arrival.body), loose: 0 })
-        id
     }
     let error = tx.scalar<i64>(sql"INSERT INTO errors(uuid, issue, at) VALUES($uuid, $issue, $now) RETURNING id")?
-    for name in report.people { let _ = tx.exec(sql"INSERT INTO people(name, error) VALUES($name, $error)")? }
+    // Two long names can be the same once they are cut.
+    for name in report.people { let _ = tx.exec(sql"INSERT OR IGNORE INTO people(name, error) VALUES($name, $error)")? }
     let hour = now / HOUR
     let _ = tx.exec(sql"INSERT INTO hours(issue, hour, count) VALUES($issue, $hour, 1) ON CONFLICT(issue, hour) DO UPDATE SET count = count + 1")?
-    let .Some(open) = w.open.get_view(issue) else { fail sql.Error.Internal }
+    let open = w.chapter_for(tx, issue, error, arrival.body, now)?
+    let chapter = open.chapter
     let body = std.compress.zstd.compress_with_dict(arrival.body, open.first)
-    let _ = tx.exec(sql"INSERT INTO loose(issue, error, body) VALUES($issue, $error, $body)")?
-    w.count_loose(tx, issue)?
-    saved
-}
-
-fn Writer.make_room(mut w: Writer) { if w.open.len() >= MAX_OPEN { w.open.clear() } }
-
-fn Writer.open_issue(mut w: Writer, tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error, Damaged } {
-    if w.open.contains(id) { return }
-    w.make_room()
-    let first = first_of(tx, id)?
-    let loose = tx.scalar<i64>(sql"SELECT COUNT(*) FROM loose WHERE issue = $id")?.to_u64()
-    w.open.insert(id, Open { first, loose })
-}
-
-fn Writer.count_loose(mut w: Writer, tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error, Damaged } {
-    let .Some(open) = w.open.remove(issue) else { return }
+    let _ = tx.exec(sql"INSERT INTO loose(chapter, error, body) VALUES($chapter, $error, $body)")?
+    open.errors += 1
     open.loose += 1
     if open.loose >= PACK {
-        pack(tx, issue, open.first)?
+        pack(tx, chapter, open.first)?
         open.loose = 0
     }
     w.open.insert(issue, open)
+    if saved != .Again { notify(tx, project, issue, saved == .CameBack)? }
+    saved
 }
 
-/// Writes an issue's loose errors again as one compressed block. Each one follows its length.
-fn pack(tx: sql.Tx, issue: i64, first: std.compress.zstd.Dict) needs { sql.Db } fails { sql.Error, Damaged } {
-    let rows = tx.query_as<LooseRow>(sql"SELECT error, body FROM loose WHERE issue = $issue ORDER BY error")?
+/// Takes the open chapter of the issue out of memory, or begins one with this error.
+fn Writer.chapter_for(mut w: Writer, tx: sql.Tx, issue: i64, error: i64, body: [u8], now: i64) -> Open needs { sql.Db } fails { sql.Error, Damaged } {
+    let last = w.open.remove(issue)
+    if last.is_none() { last = last_chapter(tx, issue)? }
+    if last is .Some(open) {
+        if open.errors < CHAPTER && now - open.started < w.longest_chapter() { return open }
+        // Nothing more will join them.
+        if open.loose > 1 { pack(tx, open.chapter, open.first)? }
+    }
+    if w.open.len() >= MAX_OPEN { w.open.clear() }
+    let first = std.compress.zstd.compress(body)
+    let chapter = tx.scalar<i64>(sql"INSERT INTO chapters(issue, started, first_error, first) VALUES($issue, $now, $error, $first) RETURNING id")?
+    Open { chapter, started: now, first: std.compress.zstd.Dict.raw_content(body), errors: 0, loose: 0 }
+}
+
+@derive(sql.Row)
+struct ChapterRow {
+    id: i64
+    started: i64
+    first_error: i64
+    first: Vec<u8>
+}
+
+fn last_chapter(tx: sql.Tx, issue: i64) -> Option<Open> needs { sql.Db } fails { sql.Error, Damaged } {
+    let .Some(row) = tx.query_opt<ChapterRow>(sql"SELECT id, started, first_error, first FROM chapters WHERE issue = $issue ORDER BY first_error DESC LIMIT 1")? else { return .None }
+    let chapter = row.id
+    let from = row.first_error
+    // The error that is being saved is in the table already.
+    let errors = tx.scalar<i64>(sql"SELECT COUNT(*) FROM errors WHERE issue = $issue AND id >= $from")?.to_u64() - 1
+    let loose = tx.scalar<i64>(sql"SELECT COUNT(*) FROM loose WHERE chapter = $chapter")?.to_u64()
+    .Some(Open { chapter, started: row.started, first: dictionary(row.first)?, errors, loose })
+}
+
+fn dictionary(first: [u8]) -> std.compress.zstd.Dict fails { Damaged } {
+    std.compress.zstd.Dict.raw_content(std.compress.zstd.decompress(first, MAX_ERROR) ?? fail Damaged {})
+}
+
+/// Writes a chapter's loose errors again as one compressed block. Each one follows its length.
+fn pack(tx: sql.Tx, chapter: i64, first: std.compress.zstd.Dict) needs { sql.Db } fails { sql.Error, Damaged } {
+    let rows = tx.query_as<LooseRow>(sql"SELECT error, body FROM loose WHERE chapter = $chapter ORDER BY error")?
     let joined = std.bytes.Bytes.new()
     for row in rows {
         let error = expand(row.body, first, MAX_ERROR)?
@@ -161,19 +208,13 @@ fn pack(tx: sql.Tx, issue: i64, first: std.compress.zstd.Dict) needs { sql.Db } 
         joined.push_bytes(error)
     }
     let body = std.compress.zstd.compress_with_dict_options(joined, first, .{ window_log: 22 })
-    let id = tx.scalar<i64>(sql"INSERT INTO packs(issue, body) VALUES($issue, $body) RETURNING id")?
+    let id = tx.scalar<i64>(sql"INSERT INTO packs(body) VALUES($body) RETURNING id")?
     let slot: i64 = 0
     for row in rows {
         let _ = tx.exec(sql"UPDATE errors SET pack = $id, slot = $slot WHERE id = ${row.error}")?
         slot += 1
     }
-    let _ = tx.exec(sql"DELETE FROM loose WHERE issue = $issue")?
-}
-
-fn first_of(tx: sql.Tx, issue: i64) -> std.compress.zstd.Dict needs { sql.Db } fails { sql.Error, Damaged } {
-    let row = tx.query_one<Body>(sql"SELECT first AS body FROM issues WHERE id = $issue")?
-    let first = std.compress.zstd.decompress(row.body, MAX_ERROR) ?? fail Damaged {}
-    std.compress.zstd.Dict.raw_content(first)
+    let _ = tx.exec(sql"DELETE FROM loose WHERE chapter = $chapter")?
 }
 
 @derive(sql.Row, Copy)
@@ -189,12 +230,13 @@ pub fn read_error(id: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error
     sql.tx_with(.ReadOnly) { mut tx: sql.Tx =>
         let .Some(place) = tx.query_opt<Place>(sql"SELECT issue, pack, slot FROM errors WHERE id = $id")? else { return .None }
         let issue = place.issue
-        let first = first_of(tx, issue)?
+        let .Some(chapter) = tx.query_opt<ChapterRow>(sql"SELECT id, started, first_error, first FROM chapters WHERE issue = $issue AND first_error <= $id ORDER BY first_error DESC LIMIT 1")? else { return .None }
+        let first = dictionary(chapter.first)?
         if place.pack is .Some(pack) {
             let row = tx.query_one<Body>(sql"SELECT body FROM packs WHERE id = $pack")?
             unpack(expand(row.body, first, MAX_PACK)?, (place.slot ?? 0).to_u64())
         } else {
-            let row = tx.query_one<Body>(sql"SELECT body FROM loose WHERE issue = $issue AND error = $id")?
+            let row = tx.query_one<Body>(sql"SELECT body FROM loose WHERE chapter = ${chapter.id} AND error = $id")?
             .Some(expand(row.body, first, MAX_ERROR)?)
         }
     }?
@@ -203,13 +245,17 @@ pub fn read_error(id: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error
 fn unpack(joined: [u8], slot: u64) -> Option<Vec<u8>> {
     let at: u64 = 0
     let left = slot
-    while at + 4 <= joined.len() {
-        let len = std.bytes.load_u32_le(joined, at).to_u64()
-        let end = at + 4 + len
-        if end > joined.len() { return .None }
-        if left == 0 { return .Some(std.slice.to_vec(joined[at + 4..end])) }
+    while next_in_pack(joined, at) is .Some((start, stop)) {
+        if left == 0 { return .Some(std.slice.to_vec(joined[start..stop])) }
         left -= 1
-        at = end
+        at = stop
     }
     .None
+}
+
+/// Where the error that begins at `at` starts and stops, without its length.
+fn next_in_pack(joined: [u8], at: u64) -> Option<(u64, u64)> {
+    if at + 4 > joined.len() { return .None }
+    let stop = at + 4 + std.bytes.load_u32_le(joined, at).to_u64()
+    if stop > joined.len() { .None } else { .Some((at + 4, stop)) }
 }

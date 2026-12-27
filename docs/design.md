@@ -29,23 +29,48 @@ A new error of a resolved issue opens it again and marks that it came back.
 
 Errors of one kind are nearly the same text.
 
-- An issue's first error is stored compressed on its own, and is the dictionary for every later one.
+- An issue's errors are kept in **chapters** of at most 1,024. A chapter's first error is stored compressed on its own, and is the dictionary for the others.
 - A new error is compressed against it and stored **loose**.
-- When an issue has 32 loose errors, they are written again as one compressed **pack**, with the same dictionary, in the same transaction. Reading one error opens at most one pack.
+- When a chapter has 32 loose errors, they are written again as one compressed **pack**, with the same dictionary, in the same transaction. Reading one error opens at most one pack.
 
 What the measurements decided:
 
 - Loose errors have their own table, ordered by issue. Clearing a column in the table of errors instead left holes in its pages that nothing filled, and made the file larger than without packs.
 - Packs of 128 instead of 32 made 30,000 Python errors 7% smaller and 30,000 Node errors 12% larger, because each issue keeps more loose errors waiting. They also take over three times as long to open.
-- The dictionary has to stay for as long as the issue has errors, so an issue's first error has to be deleted last.
 
 It helps little when an issue has only a few errors, or when they are all different.
 
 Two more tables cost space on purpose. `people` finds the errors of a person by their exact id or email address. `hours` counts errors for the chart without reading them.
 
+## Deleting
+
+The dictionary is a real error with somebody's data in it, so it can't stay when that error should be gone. That is why a chapter is only ever deleted as a whole.
+
+- Deleting an issue or a project takes its rows out of `issues` at once, which hides everything. Its chapters follow one by one, each in its own transaction, with waiting errors saved in between. The list of what is left is in the database, so it goes on after a crash.
+- With `--keep`, a chapter goes when its newest error is too old. It is closed after a quarter of that time, so no error stays longer than one and a quarter. Without `--keep`, only the number of errors ends a chapter.
+- `people` has no index by error, which would make every error bigger. Deleting unpacks the errors and asks them who is in them.
+- Ids are never used twice, so an old link can't open somebody else's error.
+- Freed pages are used again. `--compact` writes the file anew, which also removes what is left in them.
+
+One person's errors can't be deleted alone. Delete the issue.
+
+## Alerts
+
+An alert is an address and a project, or all projects. It hears about two things: an issue is new, or it came back after it was resolved. Not about numbers, because a busy error that is known is no news.
+
+- The notice is written in the same transaction as the error, so none is lost.
+- One task sends them, one at a time. The first goes out at once. The next one waits 30 seconds and has everything since in it, so a bad release is one message.
+- If it fails it is tried again, after 30 seconds, then twice as long each time, up to an hour. It can arrive twice if the server stops at the wrong moment.
+- The address can be a secret. Lists show its host and its last four characters, and nothing writes it to the log.
+- Private addresses are allowed, because whoever has the password chose them. Link-local ones are not, since clouds keep keys there. The check is on the address that is dialled. Redirects are not followed.
+- Strangers can write errors. Their text goes between code marks, where nothing is a link or a mention.
+- The link comes from the page that added the alert. The server can't know its own address behind a proxy.
+
 ## Access
 
 The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read, so a new password ends every session. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser.
+
+Wrong passwords are counted, also those sent as a token: ten in ten minutes for one address, and 30 in a minute for all. Then even the right one is refused, or guessing would go on. Who is logged in stays in. The address is the last one in `X-Forwarded-For`, which the nearest proxy wrote. Without a proxy it can be made up, and then only the total counts, so somebody could keep you from logging in, but not guess faster.
 
 A project's key can only send errors. It is not a secret, because browsers have it.
 
@@ -55,6 +80,6 @@ There is no TLS. Put a proxy in front of it.
 
 ## Steps
 
-1. **0.1.** Taking errors in, issues, the dashboard, search, resolve and "it came back". Done, not released.
-2. **0.2.** Alerts. Limits for an app that crashes in a loop. Deleting issues and old errors. JavaScript source maps.
+1. **0.1.** Taking errors in, issues, the dashboard, search, resolve and "it came back", alerts, deleting.
+2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop.
 3. **0.3.** An MCP server and user accounts.

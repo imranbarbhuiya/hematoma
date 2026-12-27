@@ -14,6 +14,12 @@ const RESOLVE: u32 = 11
 const REOPEN: u32 = 12
 const ERROR: u32 = 13
 const SEARCH: u32 = 14
+const DELETE_ISSUE: u32 = 15
+const DELETE_PROJECT: u32 = 16
+const ALERTS: u32 = 17
+const ADD_ALERT: u32 = 18
+const TEST_ALERT: u32 = 19
+const DELETE_ALERT: u32 = 24
 const PAGE: u32 = 20
 const SCRIPT: u32 = 21
 const STYLE: u32 = 22
@@ -46,6 +52,12 @@ pub layer Routes: http.Exchange {
         b.add_with_plan(.Get, "/v1/issues/{id}", ISSUE, small)?
         b.add_with_plan(.Post, "/v1/issues/{id}/resolve", RESOLVE, small)?
         b.add_with_plan(.Post, "/v1/issues/{id}/reopen", REOPEN, small)?
+        b.add_with_plan(.Delete, "/v1/issues/{id}", DELETE_ISSUE, small)?
+        b.add_with_plan(.Delete, "/v1/projects/{id}", DELETE_PROJECT, small)?
+        b.add_with_plan(.Get, "/v1/alerts", ALERTS, small)?
+        b.add_with_plan(.Post, "/v1/alerts", ADD_ALERT, small)?
+        b.add_with_plan(.Post, "/v1/alerts/{id}/test", TEST_ALERT, small)?
+        b.add_with_plan(.Delete, "/v1/alerts/{id}", DELETE_ALERT, small)?
         b.add_with_plan(.Get, "/v1/errors/{id}", ERROR, small)?
         b.add_with_plan(.Get, "/v1/search", SEARCH, small)?
         b.add_with_plan(.Get, "/", PAGE, small)?
@@ -73,7 +85,7 @@ enum Next {
     Change(Change)
 }
 
-fn answer(access: Access, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
+fn answer(access: Access, door: std.sync.Mutex<Door>, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
 {
     match route {
         ENVELOPE | STORE | REPORT => take_errors(route, req)?,
@@ -85,9 +97,13 @@ fn answer(access: Access, route: u32, req: http.Request) -> Next needs { sql.Db,
             let _ = sql"SELECT 1".scalar<i64>()?
             .Reply(http.Response.text(200, "ok"))
         },
-        LOGIN => .Reply(login(access, req)),
+        LOGIN => .Reply(login(access, door, req)),
         LOGOUT => .Reply(http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")),
-        _ => if may_enter(access, req, now_ms()) { manage(route, req)? } else { .Reply(refused(401, "Log in first")) },
+        _ => match may_enter(access, door, req, now_ms()) {
+            .Open => manage(route, req)?,
+            .Refused => .Reply(refused(401, "Log in first")),
+            .Later => .Reply(too_often()),
+        },
     }
 }
 
@@ -117,6 +133,18 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
             http.Response.json(200, issue)
         },
         RESOLVE | REOPEN => return .Change(.Resolve { issue: id, resolved: route == RESOLVE }),
+        DELETE_ISSUE => return .Change(.DeleteIssue(id)),
+        DELETE_PROJECT => return .Change(.DeleteProject(id)),
+        ALERTS => http.Response.json(200, hematoma.core.list_alerts()?),
+        ADD_ALERT => {
+            let url = field(req, "url").trim()
+            let why = refuse_address(url)
+            if !why.is_empty() { return .Reply(refused(400, why)) }
+            // The browser says where the dashboard is. The server can't know that behind a proxy.
+            return .Change(.AddAlert { project: std.json.Cursor.new(req.body_bytes()).i64_or("project", 0) ?? 0, url, home: req.header("origin") ?? "" })
+        },
+        TEST_ALERT => return .Change(.TestAlert(id)),
+        DELETE_ALERT => return .Change(.DeleteAlert(id)),
         ERROR => {
             let .Some(info) = hematoma.core.error_info(id)? else { return .Reply(missing()) }
             let .Some(body) = hematoma.core.read_error(id)? else { return .Reply(missing()) }
@@ -164,13 +192,19 @@ fn take_errors(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Ra
     .Change(.Save { id: std.enc.hex_str(arrivals[0].report.uuid), arrivals })
 }
 
-fn login(access: Access, req: http.Request) -> http.Response needs { std.sys.Clock } {
+fn login(access: Access, door: std.sync.Mutex<Door>, req: http.Request) -> http.Response needs { std.sys.Clock } {
     if !from_own_page(access, req) { return refused(403, "Another site sent this") }
-    if !is_password(access.password, field(req, "password")) { return refused(401, "That is not the password") }
+    match try_password(access, door, req, field(req, "password"), now_ms()) {
+        .Open => (),
+        .Refused => return refused(401, "That is not the password"),
+        .Later => return too_often(),
+    }
     let secure = if (req.header("x-forwarded-proto") ?? "") == "https" { "; Secure" } else { "" }
     let session = new_session(access.password, now_ms())
     http.Response.no_content().with_header("Set-Cookie", "hematoma=$session; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; SameSite=Strict$secure")
 }
+
+fn too_often() -> http.Response { refused(429, "There were too many wrong passwords. Try again in ten minutes").with_header("Retry-After", "600") }
 
 @derive(std.Json)
 struct Refused { error: str }

@@ -115,6 +115,8 @@ fn plain_heading(root: std.json.Cursor) -> (str, str, str) {
     if kind.is_empty() { (or(message, "Error"), "", place) } else { (kind, message, place) }
 }
 
+/// Deleting an error asks this again, to find what `people` has of it. So what it finds may only change together
+/// with the format of the database.
 fn people(root: std.json.Cursor) -> Vec<str> {
     let found: Vec<str> = []
     if part(root, "user") is .Some(user) {

@@ -98,7 +98,7 @@ pub struct ErrorInfo {
 }
 
 pub fn error_info(id: i64) -> Option<ErrorInfo> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, issue, at, (SELECT MIN(n.id) FROM errors n WHERE n.issue = e.issue AND n.id > e.id) AS newer, (SELECT MAX(o.id) FROM errors o WHERE o.issue = e.issue AND o.id < e.id) AS older FROM errors e WHERE id = $id"
+    sql"SELECT id, issue, at, (SELECT MIN(n.id) FROM errors n WHERE n.issue = e.issue AND n.id > e.id) AS newer, (SELECT MAX(o.id) FROM errors o WHERE o.issue = e.issue AND o.id < e.id) AS older FROM errors e WHERE id = $id AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue)"
         .query_opt<ErrorInfo>()?
 }
 

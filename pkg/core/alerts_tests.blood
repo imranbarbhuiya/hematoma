@@ -1,0 +1,87 @@
+namespace hematoma.core
+
+fn watch(project: i64, url: str = "https://chat.example/hooks/0123456789abcdef") -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, url, "https://errors.example", 0)? })?
+}
+
+fn message(now: i64) -> Message needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = next_message(now)? else { fail sql.Error.Internal }
+    found
+}
+
+test "tells about new issues and those that came back, once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        assert next_message(0)?.is_none() && next_time()?.is_none()
+        assert watch(0)? && watch(2)? && !watch(3)?
+        // A new address gets a test first.
+        for _ in 0..2 {
+            let hello = message(0)?
+            assert hello.trial && hello.issues == 0
+            message_sent(hello, 0)?
+        }
+        assert next_message(std.i64.MAX)?.is_none()
+        for n in 0..3 { let _ = save(mut w, sample(n))? }
+        // Not before the gap is over, and only to the one that watches this project.
+        assert next_message(GATHER - 1)?.is_none() && next_time()? == .Some(GATHER)
+        let first = message(GATHER)?
+        assert first.alert == 1 && !first.trial && first.issues == 1 && first.news[0].count == 3 && first.news[0].came_back == 0
+        assert first.news[0].project == "shop"
+        // What happens while it is being sent is in the next one.
+        let _ = save(mut w, sample(10, "RangeError"))?
+        message_sent(first, GATHER)?
+        let second = message(2 * GATHER)?
+        assert second.issues == 1 && second.news[0].title == "RangeError"
+        message_sent(second, 2 * GATHER)?
+        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
+        let _ = save(mut w, sample(11))?
+        assert message(std.i64.MAX)?.news[0].came_back == 1
+    }
+}
+
+test "names the latest of many, and counts all" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        assert watch(1)?
+        for n in 0..25 { let _ = save(mut w, sample(n, "Kind_$n"))? }
+        let all = message(0)?
+        assert all.issues == 25 && all.news.len() == 10 && all.news[0].title == "Kind_24"
+        // The project's name can't be gone while its issue is there, but the issue can.
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 25)? })?
+        assert message(0)?.issues == 24
+    }
+}
+
+test "a receiver that is down gets it later, and is asked less and less" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        assert watch(0)?
+        let now: i64 = 0
+        let waits: Vec<i64> = []
+        for _ in 0..9 {
+            message_failed(message(now)?, "connection refused", now)?
+            let next = next_time()? ?? 0
+            waits.push((next - now) / 1000)
+            assert next_message(next - 1)?.is_none()
+            now = next
+        }
+        assert waits == [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]
+        let shown = list_alerts()?
+        assert shown[0].waiting && shown[0].error == .Some("connection refused") && shown[0].sent.is_none()
+        message_sent(message(now)?, now)?
+        assert !list_alerts()?[0].waiting && list_alerts()?[0].error.is_none()
+        assert sql.tx_write({ mut tx: sql.Tx => test_alert(tx, 1)? })?
+        assert message(now)?.trial
+        assert sql.tx_write({ mut tx: sql.Tx => delete_alert(tx, 1)? })?
+        assert next_message(std.i64.MAX)?.is_none()
+        assert !sql.tx_write({ mut tx: sql.Tx => test_alert(tx, 1)? || delete_alert(tx, 1)? })?
+    }
+}
+
+test "a list shows too little of an address to use it" {
+    assert hint("https://chat.example/hooks/0123456789abcdef") == "chat.example/…cdef"
+    assert hint("http://localhost:99/short") == "localhost:99/…"
+    assert hint("http://localhost") == "localhost/…"
+}

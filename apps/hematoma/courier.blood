@@ -1,0 +1,201 @@
+namespace hematoma.app
+
+// Brings out the messages of alerts, one at a time. A receiver that is slow holds up only the next message,
+// never an error that comes in.
+
+/// Discord refuses more than 2,000 characters.
+const LONGEST_TEXT: u64 = 1_700
+const TIMEOUT_MS: u64 = 8_000
+const LOOK_AGAIN_MS: i64 = 3_600_000
+
+fn courier_loop(bell: std.sync.Channel<bool>)
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    while !bell.is_closed() {
+        let wait = deliver_next() catch {
+            e => {
+                std.sys.Stdio.eprintln("Could not read the alerts: $e")
+                60_000
+            },
+        }
+        if wait > 0 && bell.recv_timeout(wait.to_u64() * 1_000_000) is .Err(.Closed) { return }
+    }
+}
+
+/// How many milliseconds nothing is due.
+fn deliver_next() -> i64
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { sql.Error }
+{
+    let .Some(message) = hematoma.core.next_message(now_ms())? else {
+        let next = hematoma.core.next_time()? ?? return LOOK_AGAIN_MS
+        return std.num.clamp(next - now_ms(), 1, LOOK_AGAIN_MS)
+    }
+    let failed = deliver(message)
+    // Broken off by stopping. It goes out after the next start.
+    if failed.is_some() && std.tasks.scope_cancelled() { return 0 }
+    if failed is .Some(why) {
+        std.sys.Stdio.eprintln("An alert was not delivered to ${host_of(message.url)} and will be tried again: $why")
+        hematoma.core.message_failed(message, why, now_ms())?
+    } else { hematoma.core.message_sent(message, now_ms())? }
+    0
+}
+
+/// Why it did not arrive, in words that don't show the address.
+fn deliver(message: hematoma.core.Message) -> Option<str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let request = http.ClientRequest.post(message.url)
+        .with_json_body(body_for(message))
+        .with_timeout(.{ connect_ms: TIMEOUT_MS, headers_ms: TIMEOUT_MS, total_ms: TIMEOUT_MS, idle_ms: TIMEOUT_MS })
+        .with_max_response_bytes(65_536)
+    let sent = provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } { try http.Client.execute(request) }
+    match sent {
+        .Ok(response) => if response.is_ok() { .None } else { .Some("it answered ${response.status}") },
+        .Err(e) => .Some(why_failed(e)),
+    }
+}
+
+/// The error itself can quote the address, which may be a secret.
+fn why_failed(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => "there is no such host",
+            .Connect { detail } => if detail.starts_with("private address") { "that address is not allowed" } else { "it can't be reached" },
+            .Timeout { .. } => "it took too long to answer",
+            .Tls { kind: fault, detail } => match fault {
+                .Expired | .UnknownCa | .HostnameMismatch | .BadCert => "its certificate can't be trusted",
+                _ => if detail.contains("/cacerts") { "this computer has no list of trusted certificates" } else { "TLS failed. The receiver needs TLS 1.3" },
+            },
+            _ => "the connection broke",
+        },
+        .Response { .. } => "its answer can't be read",
+    }
+}
+
+fn host_of(url: str) -> str { if (try http.parse_url(url)) is .Ok(u) { u.host.clone() } else { "" } }
+
+/// Why alerts can't go to this address, or "".
+fn refuse_address(url: str) -> str {
+    let u = http.parse_url(url) ?? return "That is not an http or https address"
+    if url.len() > 2_000 { return "That address is too long" }
+    if u.host.contains(":") { return "Use a host name or an IPv4 address" }
+    if is_link_local(u.host) { return "That address is not allowed" }
+    ""
+}
+
+/// Cloud servers keep their keys at such addresses. Other private ones are fine: whoever has the password chose them.
+fn is_link_local(address: str) -> bool {
+    match http.parse_ip(address) {
+        .Some(.V4 { addr }) => addr >> 16 == 0xa9fe,
+        .Some(.V6 { hi, lo }) => hi >> 54 == 0x3fa || ((hi == 0 || hi == 0x0064_ff9b_0000_0000) && (lo >> 16 & 0xffff) == 0xa9fe),
+        .None => false,
+    }
+}
+
+/// Checks the very list that is dialled. Looking the name up a second time could give another answer.
+layer SafeLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let addresses = http.HostLookup.resolve(host)?
+        for address in addresses { if is_link_local(address) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: address.clone() } } }
+        addresses
+    }
+}
+
+@derive(std.Json)
+struct NewsJson {
+    id: i64
+    kind: str
+    project: str
+    title: str
+    message: str
+    place: str
+    count: i64
+    link: str
+}
+
+@derive(std.Json)
+struct Plain {
+    text: str
+    trial: bool
+    /// All that are new or came back. `issues` has the latest of them.
+    total: i64
+    issues: Vec<NewsJson>
+}
+
+@derive(std.Json)
+struct Mentions { parse: Vec<str> }
+
+@derive(std.Json)
+struct Discord {
+    content: str
+    allowed_mentions: Mentions
+}
+
+@derive(std.Json)
+struct Slack {
+    text: str
+    unfurl_links: bool
+}
+
+fn body_for(message: hematoma.core.Message) -> str {
+    let host = host_of(message.url)
+    if host == "hooks.slack.com" { return std.json.encode(Slack { text: chat_text(message, "*", true), unfurl_links: false }) }
+    if host == "discord.com" || host == "discordapp.com" || host.ends_with(".discord.com") {
+        return std.json.encode(Discord { content: chat_text(message, "**", false), allowed_mentions: Mentions { parse: [] } })
+    }
+    let issues: Vec<NewsJson> = []
+    for news in message.news {
+        issues.push(NewsJson {
+            id: news.issue,
+            kind: if news.came_back == 1 { "came_back" } else { "new" },
+            project: news.project.clone(),
+            title: news.title.clone(),
+            message: news.message.clone(),
+            place: news.place.clone(),
+            count: news.count,
+            link: link_to(message, news.issue),
+        })
+    }
+    // Most other chat servers show `text` too.
+    std.json.encode(Plain { text: chat_text(message, "**", false), trial: message.trial, total: message.issues, issues })
+}
+
+fn link_to(message: hematoma.core.Message, issue: i64) -> str { if message.home.is_empty() { "" } else { "${message.home}/#/issues/$issue" } }
+
+/// Strangers wrote the errors. Between code marks nothing of theirs is a link or a mention.
+fn chat_text(message: hematoma.core.Message, bold: str, slack: bool) -> str {
+    if message.news.is_empty() { return "${bold}Hematoma${bold}: alerts arrive here. ${message.home}" }
+    let out = if message.issues == 1 { "" } else { "${bold}${message.issues} issues are new or came back${bold}\n" }
+    let named: i64 = 0
+    for news in message.news {
+        let what = if news.came_back == 1 { "It came back in" } else { "New in" }
+        let said = if news.message.is_empty() { "" } else { ": ${news.message}" }
+        let place = if news.place.is_empty() { "" } else { "\n${harmless(news.place, 120)}" }
+        let code = "${harmless(news.title, 120)}${harmless(said, 280)}$place"
+        let project = harmless(news.project, 60)
+        let part = "${bold}$what $project${bold} ${link_to(message, news.issue)}\n```\n$code\n```\n"
+        if slack { part = part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+        if out.len() + part.len() > LONGEST_TEXT { break }
+        out.push(part)
+        named += 1
+    }
+    if message.issues > named { out.push("and ${message.issues - named} more ${message.home}") }
+    out
+}
+
+/// One line without anything that ends a code mark, turns the text around, or hides in it.
+fn harmless(text: str, most: i64) -> str {
+    let out = ""
+    let n: i64 = 0
+    for c in text.chars() {
+        if n == most {
+            out.push("…")
+            break
+        }
+        n += 1
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f { continue }
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 { out.push(" ") } else if c == '`' { out.push("'") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}

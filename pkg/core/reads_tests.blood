@@ -2,7 +2,7 @@ namespace hematoma.core
 
 test "lists, filters and pages issues" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        initialize()?
+        start()?
         let w = Writer.new()
         for n in 0..60 { let _ = save(mut w, sample(n, "Kind_$n"), 3_600_000 * (n.to_i64() + 1))? }
         let first = list_issues(.{})?
@@ -25,7 +25,7 @@ test "lists, filters and pages issues" {
 
 test "finds one person's errors, and steps between the errors of an issue" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        initialize()?
+        start()?
         let w = Writer.new()
         for n in 0..40 { let _ = save(mut w, sample(n))? }
         let hits = find_errors(" 17 ", 0)?

@@ -13,31 +13,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, host: linux-x86_64, sum: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 }
-          - { os: ubuntu-24.04-arm, host: linux-arm64, sum: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 }
-          - { os: macos-15, host: macos-arm64, sum: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 }
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    env:
-      VERSION: 0.0.25
-      HOST: ${{ matrix.host }}
-      SUM: ${{ matrix.sum }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install Blood
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/blood.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$HOST.tar.gz"
-          echo "$SUM  $archive" | shasum -a 256 -c -
-          mkdir -p "$HOME/.local/blood"
-          tar -xzf "$archive" -C "$HOME/.local/blood"
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-      - run: blood pkg fetch
+      - uses: ./.github/actions/setup-blood
       - run: node apps/hematoma/embed.mjs --check
       - run: blood check
       - run: blood lint

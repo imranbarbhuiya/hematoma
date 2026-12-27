@@ -7,22 +7,34 @@ fn sample(n: u64, kind: str = "TypeError") -> str {
         .replace("ID", id).replace("KIND", kind).replace("N", "$n").replace("MORE", more)
 }
 
-fn save(mut w: Writer, body: str, now: i64 = 1_000) -> Saved needs { sql.Db } fails { sql.Error, Damaged, std.json.Bad } {
-    let arrival = Arrival { project: 1, report: read_report(body)?, body: std.bytes.of_str(body) }
+fn save(mut w: Writer, body: str, now: i64 = 1_000, project: i64 = 1) -> Saved needs { sql.Db } fails { sql.Error, Damaged, std.json.Bad } {
+    let arrival = Arrival { project, report: read_report(body)?, body: std.bytes.of_str(body) }
     sql.tx_write({ mut tx: sql.Tx => w.save(tx, arrival, now)? })?
+}
+
+fn start() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
+    initialize()?
+    for name in ["shop", "billing"] { let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, name, name, 0)? })? }
 }
 
 fn count(what: str) -> i64 needs { sql.Db } fails { sql.Error } {
     match what {
         "packs" => sql"SELECT COUNT(*) FROM packs".scalar<i64>()?,
         "loose" => sql"SELECT COUNT(*) FROM loose".scalar<i64>()?,
-        _ => sql"SELECT COUNT(*) FROM errors".scalar<i64>()?,
+        "people" => sql"SELECT COUNT(*) FROM people".scalar<i64>()?,
+        "issues" => sql"SELECT COUNT(*) FROM issues".scalar<i64>()?,
+        "chapters" => sql"SELECT COUNT(*) FROM chapters".scalar<i64>()?,
+        "notices" => sql"SELECT COUNT(*) FROM notices".scalar<i64>()?,
+        "hours" => sql"SELECT COUNT(*) FROM hours".scalar<i64>()?,
+        "gone" => sql"SELECT COUNT(*) FROM gone".scalar<i64>()?,
+        "errors" => sql"SELECT COUNT(*) FROM errors".scalar<i64>()?,
+        _ => fail sql.Error.Internal,
     }
 }
 
 test "every error comes back byte for byte, loose or packed" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        initialize()?
+        start()?
         let w = Writer.new()
         // Line breaks inside an error must survive a pack.
         for n in 0..70 { let _ = save(mut w, sample(n).replace(",", ",\n"))? }
@@ -41,7 +53,7 @@ test "every error comes back byte for byte, loose or packed" {
 
 test "a writer that starts again goes on with the same packs" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        initialize()?
+        start()?
         let w = Writer.new()
         for n in 0..20 { let _ = save(mut w, sample(n))? }
         w.forget()
@@ -54,7 +66,7 @@ test "a writer that starts again goes on with the same packs" {
 
 test "an error that is sent twice is stored once" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        initialize()?
+        start()?
         let w = Writer.new()
         assert save(mut w, sample(1))? == .New
         assert save(mut w, sample(1))? == .Known
@@ -66,7 +78,7 @@ test "an error that is sent twice is stored once" {
 
 test "a resolved issue comes back with its next error" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        initialize()?
+        start()?
         let w = Writer.new()
         let _ = save(mut w, sample(1))?
         let _ = sql"UPDATE issues SET resolved = 5".exec()?
@@ -82,5 +94,30 @@ test "a database of another version is refused" {
         let refused = try { initialize()?; false } catch { WrongFormat { found } => found == 99, _ => ? }
         assert refused
         assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 99
+    }
+}
+
+test "a chapter ends when it is full, and its errors still come back" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..CHAPTER + 3 {
+            // Starting again must not change where a chapter ends.
+            if n == CHAPTER - 5 { w.forget() }
+            let _ = save(mut w, sample(n))?
+        }
+        assert count("chapters")? == 2
+        assert count("loose")? == 3
+        for n in [0u64, 31, 32, CHAPTER - 1, CHAPTER, CHAPTER + 2] { assert std.text.from_utf8(read_error(n.to_i64() + 1)? ?? [])? == sample(n) }
+    }
+}
+
+test "names that are the same once they are cut don't refuse the error" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let long = "x".repeat(500)
+        assert save(mut w, "{\"user\":{\"id\":\"${long}1\",\"email\":\"${long}2\"},\"event_id\":\"${"ab".repeat(16)}\"}")? == .New
+        assert count("people")? == 1
     }
 }

@@ -32,12 +32,71 @@ fn is_password(password: str, given: str) -> bool {
     !password.is_empty() && std.crypto.ct_eq(std.crypto.sha256(password), std.crypto.sha256(given))
 }
 
+@derive(Copy)
+enum Entry {
+    Open
+    Refused
+    /// There were too many wrong passwords.
+    Later
+}
+
 /// Whether this request may read or change what the dashboard shows.
-fn may_enter(access: Access, req: http.Request, now: i64) -> bool {
-    if !from_own_page(access, req) { return false }
-    if access.password.is_empty() { return true }
-    if bearer(req) is .Some(given) { return is_password(access.password, given) }
-    is_session(access.password, cookie(req.header("cookie") ?? "", "hematoma"), now)
+fn may_enter(access: Access, door: std.sync.Mutex<Door>, req: http.Request, now: i64) -> Entry {
+    if !from_own_page(access, req) { return .Refused }
+    if access.password.is_empty() { return .Open }
+    if bearer(req) is .Some(given) { return try_password(access, door, req, given, now) }
+    if is_session(access.password, cookie(req.header("cookie") ?? "", "hematoma"), now) { .Open } else { .Refused }
+}
+
+fn try_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, given: str, now: i64) -> Entry {
+    let right = is_password(access.password, given)
+    let from = caller(req)
+    std.sync.Mutex.with(door, |mut d: Door| -> Entry { d.knock(from, right, now) })
+}
+
+const MINUTE_MS: i64 = 60_000
+/// Wrong passwords of one address within ten minutes.
+const WRONG_EACH: u64 = 10
+/// Wrong passwords of all addresses together within one minute.
+const WRONG_ALL: u64 = 30
+
+@derive(Copy)
+struct Wrong {
+    since: i64
+    count: u64
+}
+
+/// Counts wrong passwords. While an address has too many, the right one is refused too, or guessing would go on.
+/// The total bounds what many addresses can try, and how many of them have to be remembered.
+struct Door {
+    each: std.SecureMap<str, Wrong>
+    all: Wrong
+}
+
+fn Door.new() -> Door needs { std.sys.Random } fails { std.sys.IoError } { Door { each: std.SecureMap.new()?, all: Wrong { since: 0, count: 0 } } }
+
+fn Door.knock(mut d: Door, from: str, right: bool, now: i64) -> Entry {
+    if now - d.all.since >= MINUTE_MS { d.all = Wrong { since: now, count: 0 } }
+    let own = d.each.get(from) ?? Wrong { since: now, count: 0 }
+    if now - own.since >= 10 * MINUTE_MS { own = Wrong { since: now, count: 0 } }
+    if own.count >= WRONG_EACH || d.all.count >= WRONG_ALL { return .Later }
+    if right { return .Open }
+    d.all.count += 1
+    own.count += 1
+    // Within ten minutes there can't be more than 330.
+    if d.each.len() >= 400 { d.each.retain { _, wrong => now - wrong.since < 10 * MINUTE_MS } }
+    d.each.insert(from.clone(), own)
+    .Refused
+}
+
+/// Whom the nearest proxy got the request from. Without a proxy everybody is one caller, and could make
+/// this up, which is why there is a limit for all of them as well.
+fn caller(req: http.Request) -> str {
+    let last = ""
+    for address in (req.header("x-forwarded-for") ?? "").split(",") { last = address.trim().clone() }
+    // One home or server has a whole /64 of these.
+    if http.parse_ip(last) is .Some(.V6 { hi, .. }) { return "$hi" }
+    if last.len() > 64 { "" } else { last }
 }
 
 /// A page of another site must not reach the dashboard through the visitor's browser.

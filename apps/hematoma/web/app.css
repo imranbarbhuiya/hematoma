@@ -34,6 +34,9 @@ button, .button {
 }
 button.main { background: var(--act); color: var(--on-act); }
 button.link { background: none; padding: 0; font-weight: 500; text-decoration: underline; text-underline-offset: .2em; }
+button.quiet { background: none; padding-inline: 0; color: var(--bad); }
+button.quiet:hover { text-decoration: underline; text-underline-offset: .2em; }
+button.danger { background: var(--bad); color: var(--sheet); }
 button:disabled { opacity: .5; cursor: default; }
 input, select { background: var(--sheet); border: 1px solid var(--line); border-radius: .6rem; padding: .45rem .75rem; min-width: 0; }
 
@@ -112,6 +115,15 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .trail li { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: 0 1rem; padding: .3rem 0; }
 .trail time { color: var(--soft); font-variant-numeric: tabular-nums; }
 .trail span { overflow-wrap: anywhere; }
+
+.detail > .removal { margin-top: 2.5rem; }
+.ask { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.ask p { flex: 1 1 16rem; }
+.lead { margin-top: .5rem; max-width: 38rem; }
+.row + .wrong + .small { margin-top: .5rem; }
+.alerts { margin-top: 1.5rem; }
+.alerts li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: 1rem 0; border-top: 1px solid var(--line); }
+.alerts li > div:first-child { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
 
 .note { padding: .75rem; }
 .hits { background: var(--press); border-radius: 1rem; padding: .75rem; margin: 0 0 .75rem; }

@@ -1,16 +1,22 @@
 # Hematoma
 
-An error tracker that keeps every error. It is one program of 6 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
+An error tracker that keeps every error. It is one program of 7 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
 
-**Early.** It takes errors in, groups them into issues, and shows them in a dashboard. There is no release yet, no alerts, no source maps, and no way to delete errors. [docs/design.md](docs/design.md) has the plan.
+**Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you about new ones. It has no source maps yet, and one password for everybody. [docs/design.md](docs/design.md) has the plan.
 
 ## Try it
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.25:
+Get the program for your computer from the [latest release](https://github.com/imranbarbhuiya/hematoma/releases/latest). It needs nothing else.
 
 ```sh
-blood build apps/hematoma --release -o hematoma
+curl -fsSL https://github.com/imranbarbhuiya/hematoma/releases/latest/download/hematoma-macos-arm64.tar.gz | tar -xz
 ./hematoma
+```
+
+On Linux, take `hematoma-linux-amd64` or `hematoma-linux-arm64` instead. Or use Docker, which always needs a password:
+
+```sh
+docker run -p 7718:7718 -v hematoma:/data -e HEMATOMA_PASSWORD='at least twelve characters' ghcr.io/imranbarbhuiya/hematoma
 ```
 
 Open http://127.0.0.1:7718 and add a project. Then either:
@@ -29,11 +35,28 @@ To let others reach it, set a password, choose an address, and put a proxy with 
 HEMATOMA_PASSWORD='at least twelve characters' ./hematoma --address 0.0.0.0 --port 7718 --data /var/lib/hematoma.db
 ```
 
+The proxy should add the visitor's address to `X-Forwarded-For`. Caddy does, and nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. Hematoma uses it to stop whoever guesses passwords without locking you out.
+
+## Alerts
+
+Under **Alerts**, paste a webhook address of Slack or Discord. You get a message when an issue is new, or comes back after you resolved it. When many happen at once, they are gathered into one message. If the receiver is down, the message waits and is sent later.
+
+Any other address gets JSON with a `text`, which most chat servers can show, and the `issues` with their `kind` (`new` or `came_back`), `title`, `message`, `place`, `count` and `link`.
+
+Messages go out over TLS 1.3 from Blood, which nobody has audited yet. They hold the text of the error, so if that matters to you, send them to a proxy on your own network over `http`.
+
+## Deleting
+
+You can delete an issue or a project in the dashboard. To delete old errors by themselves, start with `--keep 90` for 90 days. An error then goes up to a quarter of that time later, because errors are stored in groups. An issue goes with its last error.
+
+The file doesn't get smaller by itself, but new errors use the space again, and until then parts of deleted errors can still be in it. To clear them out, stop the server and run `./hematoma --compact --data FILE`.
+
 ## What you get
 
 - **Every error, exactly as it was sent.** An error that was answered with 200 is on the disk.
 - **Issues that stay together.** Another line number, another customer or another depth of recursion does not make a new issue.
 - **Search by person.** Type the id or email address of the customer who wrote to you, and get their errors.
+- **Alerts** in Slack, Discord or anything that takes JSON.
 - **"It came back."** A resolved issue opens again with its next error.
 - **A colour for how fresh it is.** Each issue has a bruise: red within the hour, then violet, blue, green, and yellow after a month. The bigger, the more errors.
 
@@ -57,6 +80,18 @@ node bench/run.mjs ./hematoma bench/errors/python.jsonl
 ```
 
 For the rows of 3,000, take the first 3,000 lines of each file.
+
+## Build it
+
+With [Blood](https://github.com/anomalyco/blood) 0.0.25:
+
+```sh
+blood build apps/hematoma --release -o hematoma
+```
+
+## Security
+
+Report problems through [a private advisory](https://github.com/imranbarbhuiya/hematoma/security/advisories/new). Errors are stored as plain text, so protect the file like the data of your customers.
 
 ## Licence
 
