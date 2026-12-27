@@ -185,7 +185,7 @@ async function showIssue(id, errorId) {
     h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
       step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, error)) }, 'Copy as text')),
     ...readable(error),
-    removal('Delete issue', issue.count === 1 ? 'This deletes the issue and its error for good.' : `This deletes the issue and its ${number.format(issue.count)} errors for good. The next one like them starts a new issue.`, () => deleteIssue(id)))
+    removal('Delete issue', 'This deletes the issue and all of its errors for good. The next one like them starts a new issue.', () => deleteIssue(id)))
 }
 
 async function copy(button, text) {

@@ -31,6 +31,7 @@ test "the app can choose its own groups" {
     assert same(node_error("5", "x", a), node_error("5", "x", a).replace("total", "refund"))?
     let b = r#","fingerprint":["{{ default }}","eu"]"#
     assert !same(node_error("5", "x", b), node_error("5", "x"))?
+    assert same(node_error("5", "x", r#","fingerprint":["{{ default }}"]"#), node_error("5", "x"))?
     assert !same(node_error("5", "x", b), node_error("5", "x", b).replace("total", "refund"))?
 }
 
@@ -38,6 +39,13 @@ test "recursion of any depth is one issue" {
     let once = r#"{"exception":[{"type":"E","stacktrace":{"frames":[{"function":"f","filename":"a.py"}]}}]}"#
     let twice = r#"{"exception":[{"type":"E","stacktrace":{"frames":[{"function":"f","filename":"a.py"},{"function":"f","filename":"a.py"}]}}]}"#
     assert same(once, twice)?
+    let one = r#"{"function":"even","filename":"a.py"},{"function":"odd","filename":"a.py"}"#
+    let mutual = r#"{"exception":[{"type":"E","stacktrace":{"frames":[{"function":"main","filename":"a.py"},FRAMES]}}]}"#
+    assert same(mutual.replace("FRAMES", one), mutual.replace("FRAMES", "$one,$one,$one"))?
+    // It ended somewhere else.
+    assert !same(mutual.replace("FRAMES", one), mutual.replace("FRAMES", r#"ONE,{"function":"main","filename":"a.py"}"#).replace("ONE", one))?
+    let js = r#"{"type":"E","stack":"E\n    at f (/a.js:1:1)\n    at main (/a.js:9:1)"}"#
+    assert same(js, js.replace("at f (/a.js:1:1)", r#"at f (/a.js:1:1)\n    at f (/a.js:2:7)"#))?
 }
 
 test "errors without a stack are told apart by the words of their message" {

@@ -49,7 +49,7 @@ Two more tables cost space on purpose. `people` finds the errors of a person by 
 The dictionary is a real error with somebody's data in it, so it can't stay when that error should be gone. That is why a chapter is only ever deleted as a whole.
 
 - Deleting an issue or a project takes its rows out of `issues` at once, which hides everything. Its chapters follow one by one, each in its own transaction, with waiting errors saved in between. The list of what is left is in the database, so it goes on after a crash.
-- With `--keep`, a chapter goes when its newest error is too old. It is closed after a quarter of that time, but not before a day, so an error stays for at most one and a quarter of it, or a day more. Old chapters are looked for once an hour. Without `--keep`, only the number of errors ends a chapter.
+- With `--keep`, a chapter goes when its newest error is too old. It is closed after a quarter of that time, but not before a day, so an error stays for at most one and a quarter of it, or a day more. Chapters from before `--keep` was turned on or lowered are longer, and theirs can stay twice as long. It goes by the clock of the computer: one that jumps a year ahead deletes a year of errors. The numbers of an issue, like how many errors it had and when the first was, stay until the issue goes. Old chapters are looked for once an hour. Without `--keep`, only the number of errors ends a chapter.
 - `people` has no index by error, which would make every error bigger. Deleting unpacks the errors and asks them who is in them.
 - Ids are never used twice, so an old link can't open somebody else's error.
 - Freed pages are used again. `--compact` writes the file anew, which also removes what is left in them.

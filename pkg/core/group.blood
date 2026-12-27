@@ -24,14 +24,17 @@ fn chosen_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) -> b
         return true
     }
     let .Some(parts) = list(root, "fingerprint") else { return false }
+    let look = parts
+    let own = false
+    while next(mut look) is .Some(part) { if !is_default(part.as_str() ?? continue) { own = true } }
+    // Nothing but the default is no choice.
+    if !own { return false }
+    add(mut key, "chosen")
     let all = parts
-    let found = false
     let filled = false
     while next(mut all) is .Some(part) {
         let name = part.as_str() ?? continue
-        if !found { add(mut key, "chosen") }
-        found = true
-        if name.replace(" ", "") != "{{default}}" {
+        if !is_default(name) {
             add(mut key, name)
             continue
         }
@@ -39,8 +42,33 @@ fn chosen_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) -> b
         if !filled { default_key(root, plain, mut key) }
         filled = true
     }
-    found
+    true
 }
+
+fn is_default(name: str) -> bool { name.replace(" ", "") == "{{default}}" }
+
+/// The lines of a stack, each only once, and where it ended. How deep functions called themselves or each other
+/// differs from error to error.
+struct Lines {
+    /// At most `SEEN`, so that a made-up stack of thousands stays quick.
+    seen: Vec<str>
+    last: str
+    added: str
+}
+
+const SEEN: u64 = 128
+
+fn Lines.new() -> Lines { Lines { seen: [], last: "", added: "" } }
+
+fn Lines.add(mut lines: Lines, line: str, mut key: std.bytes.Bytes) {
+    lines.last = line.clone()
+    if line == lines.added || lines.seen.contains(line) { return }
+    if lines.seen.len() < SEEN { lines.seen.push(line.clone()) }
+    lines.added = line.clone()
+    add(mut key, line)
+}
+
+fn Lines.end(lines: Lines, mut key: std.bytes.Bytes) { if lines.last != lines.added { add(mut key, lines.last) } }
 
 fn exception_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
     let framed = false
@@ -74,17 +102,15 @@ fn frames_key(exception: std.json.Cursor, mut key: std.bytes.Bytes) -> bool {
     let look = found
     while next(mut look) is .Some(frame) { if is_own(frame) { own = true } }
     let all = found
-    let last = ""
+    let lines = Lines.new()
     let any = false
     while next(mut all) is .Some(frame) {
         if own && !is_own(frame) { continue }
         let line = "${steady(or(text(frame, "module"), text(frame, "filename")))} ${text(frame, "function")} ${text(frame, "context_line").trim()}"
         any = true
-        // How deep a function called itself differs from error to error.
-        if line == last { continue }
-        add(mut key, line)
-        last = line
+        lines.add(line, mut key)
     }
+    lines.end(mut key)
     any
 }
 
@@ -99,9 +125,11 @@ fn plain_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
     let lines = stack.lines()
     // Frames are indented in nearly every language. The other lines repeat the message.
     let indented = lines.any { line => line.starts_with(" ") || line.starts_with("\t") }
+    let once = Lines.new()
     for line in lines {
-        if !indented || line.starts_with(" ") || line.starts_with("\t") { add(mut key, steady(line)) }
+        if !indented || line.starts_with(" ") || line.starts_with("\t") { once.add(steady(line), mut key) }
     }
+    once.end(mut key)
 }
 
 /// Each part ends with a byte that no JSON text can hold unescaped, so parts can't run together.

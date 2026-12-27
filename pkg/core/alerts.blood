@@ -130,10 +130,12 @@ pub fn next_time() -> Option<i64> needs { sql.Db } fails { sql.Error } {
 pub fn message_sent(message: Message, now: i64) needs { sql.Db } fails { sql.Error } {
     let alert = message.alert
     let last = message.last
+    let trial: i64 = if message.trial { 1 } else { 0 }
     let next = now + GATHER
     sql.tx_write { mut tx: sql.Tx =>
         let _ = tx.exec(sql"DELETE FROM notices WHERE alert = $alert AND id <= $last")?
-        let _ = tx.exec(sql"UPDATE alerts SET test = 0, next = $next, tries = 0, sent = $now, error = NULL WHERE id = $alert")?
+        // Somebody can ask for a test while another message is on its way.
+        let _ = tx.exec(sql"UPDATE alerts SET next = CASE WHEN test > $trial THEN 0 ELSE $next END, test = CASE WHEN test > $trial THEN 1 ELSE 0 END, tries = 0, sent = $now, error = NULL WHERE id = $alert")?
     }?
 }
 

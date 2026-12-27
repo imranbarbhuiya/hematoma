@@ -306,6 +306,7 @@ test('options', () => {
   assert.match(run('--version')[1], /^hematoma \d+\.\d+\.\d+\n$/)
   assert.match(run('--help')[1], /--keep DAYS/)
   for (const args of [['--keep', '0'], ['--keep', 'x'], ['--keep'], ['--port', '99999'], ['--what']]) assert.equal(run(...args)[0], 1, args.join(' '))
+  assert.match(run('--compact', '--data', join(newFolder(), 'none.db'))[1], /There is no file/)
 })
 
 test('small requests stay small in memory and on disk', async () => {

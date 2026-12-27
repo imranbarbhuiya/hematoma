@@ -30,9 +30,12 @@ test "tells about new issues and those that came back, once" {
         assert first.news[0].project == "shop"
         // What happens while it is being sent is in the next one.
         let _ = save(mut w, sample(10, "RangeError"))?
+        // Not even a test that is asked for in between.
+        assert sql.tx_write({ mut tx: sql.Tx => test_alert(tx, 1)? })?
         message_sent(first, GATHER)?
-        let second = message(2 * GATHER)?
-        assert second.issues == 1 && second.news[0].title == "RangeError"
+        assert next_time()? == .Some(0)
+        let second = message(GATHER)?
+        assert second.trial && second.issues == 1 && second.news[0].title == "RangeError"
         message_sent(second, 2 * GATHER)?
         let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
         let _ = save(mut w, sample(11))?

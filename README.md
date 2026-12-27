@@ -57,7 +57,7 @@ Messages go out over TLS 1.3 from Blood, which nobody has audited yet. They hold
 
 ## Deleting
 
-You can delete an issue or a project in the dashboard. To delete old errors by themselves, start with `--keep 90` for 90 days. An error then goes up to a quarter of that time later, or up to a day with less than four, because errors are stored in groups. An issue goes with its last error.
+You can delete an issue or a project in the dashboard. To delete old errors by themselves, start with `--keep 90` for 90 days. An error then goes up to a quarter of that time later, or up to a day with less than four, because errors are stored in groups. Errors from before you turned it on, or lowered it, can take up to the whole time once more. An issue goes with its last error, and until then its number of errors is how many there ever were.
 
 The file doesn't get smaller by itself, but new errors use the space again, and until then parts of deleted errors can still be in it. To clear them out, stop the server and run `./hematoma --compact --data FILE`.
 

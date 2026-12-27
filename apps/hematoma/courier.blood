@@ -11,8 +11,9 @@ const LOOK_AGAIN_MS: i64 = 3_600_000
 fn courier_loop(bell: std.sync.Channel<bool>)
     needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 {
+    let arrived: Option<hematoma.core.Message> = .None
     while !bell.is_closed() {
-        let wait = deliver_next() catch {
+        let wait = deliver_next(mut arrived) catch {
             e => {
                 std.sys.Stdio.eprintln("Could not read the alerts: $e")
                 60_000
@@ -22,11 +23,13 @@ fn courier_loop(bell: std.sync.Channel<bool>)
     }
 }
 
-/// How many milliseconds nothing is due.
-fn deliver_next() -> i64
+/// How many milliseconds nothing is due. `arrived` is a message that could not be marked as sent. On a full disk
+/// it would go out again and again, so nothing else is sent before that works.
+fn deliver_next(mut arrived: Option<hematoma.core.Message>) -> i64
     needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
     fails { sql.Error }
 {
+    mark_sent(mut arrived)?
     let .Some(message) = hematoma.core.next_message(now_ms())? else {
         let next = hematoma.core.next_time()? ?? return LOOK_AGAIN_MS
         return std.num.clamp(next - now_ms(), 1, LOOK_AGAIN_MS)
@@ -37,8 +40,16 @@ fn deliver_next() -> i64
     if failed is .Some(why) {
         std.sys.Stdio.eprintln("An alert was not delivered to ${host_of(message.url)} and will be tried again: $why")
         hematoma.core.message_failed(message, why, now_ms())?
-    } else { hematoma.core.message_sent(message, now_ms())? }
+    } else {
+        arrived = .Some(message)
+        mark_sent(mut arrived)?
+    }
     0
+}
+
+fn mark_sent(mut arrived: Option<hematoma.core.Message>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if arrived is .Some(message) { hematoma.core.message_sent(message, now_ms())? }
+    arrived = .None
 }
 
 /// Why it did not arrive, in words that don't show the address.

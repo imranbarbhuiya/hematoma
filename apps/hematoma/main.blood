@@ -86,7 +86,7 @@ pub fn main() -> u8 {
             Stop { why } => { std.sys.Stdio.eprintln(why); 1 },
             hematoma.core.WrongFormat { found } => { std.sys.Stdio.eprintln("The database has format $found. This version reads format ${hematoma.core.FORMAT}"); 1 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error: $kind $path"); 1 },
-            _ => { std.sys.Stdio.eprintln("The database can't be used"); 1 },
+            _ => { std.sys.Stdio.eprintln("The database can't be used. The disk may be full, or the file damaged"); 1 },
         }
     }
 }
@@ -96,6 +96,7 @@ fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks 
     let serves = options.task is .Serve
     if serves && password.is_empty() && address.bits() != http.LOOPBACK { fail Stop { why: "Set HEMATOMA_PASSWORD to listen on an address that others can reach" } }
     if serves && !password.is_empty() && password.len() < SHORTEST_PASSWORD { fail Stop { why: "HEMATOMA_PASSWORD needs at least $SHORTEST_PASSWORD characters" } }
+    if !serves && !std.sys.Fs.exists(options.data)? { fail Stop { why: "There is no file ${options.data}" } }
     // SQLite locks single writes. This lock keeps a second server off the same file.
     let lock = std.sys.Fs.open("${options.data}.lock", .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
