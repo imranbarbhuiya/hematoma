@@ -1,0 +1,203 @@
+namespace hematoma.bench.storage
+
+// Measures how small errors become on disk, and that each one comes back byte for byte. The design is in docs/design.md.
+
+const MAX_EVENT: u64 = 1_048_576
+/// Loose errors of one issue are packed together once there are this many.
+const PACK: u64 = 32
+const MAX_PACK: u64 = 67_108_864
+
+/// What one issue keeps in memory: its first error, which every later one is compressed against.
+struct Issue {
+    id: i64
+    first: std.compress.zstd.Dict
+    /// Events stored on their own so far: row id, and where the event is in the input.
+    loose: Vec<(i64, u64)>
+}
+
+/// Samples can be malformed on purpose. Those share one issue instead of being refused.
+fn issue_key(event: [u8]) -> str { readable_key(event) catch { std.json.Bad { .. } => "unreadable" } }
+
+/// The type of the last exception and the application's own frames. Enough to tell bugs apart in this measurement.
+fn readable_key(event: [u8]) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(event)
+    let .Some(exception) = root.opt_field("exception")? else { return "message" }
+    let values = exception.field("values")?
+    let key: str = ""
+    while values.next_elem()? is .Some(value) {
+        key = value.str_or("type", "?")?
+        if value.opt_field("stacktrace")? is .Some(trace) {
+            if trace.opt_field("frames")? is .Some(found) {
+                let frames = found
+                while frames.next_elem()? is .Some(frame) {
+                    if frame.bool_or("in_app", false)? {
+                        key.push("|")
+                        key.push(frame.str_or("function", "?")?)
+                        key.push(":")
+                        std.text.push_u64(mut key, frame.u64_or("lineno", 0)?)
+                    }
+                }
+            }
+        }
+    }
+    key
+}
+
+@derive(sql.Row, Copy)
+struct Stored {
+    issue: i64
+    pack: Option<i64>
+}
+
+@derive(sql.Row)
+struct Packed {
+    body: Vec<u8>
+}
+
+fn seconds(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1_000_000_000.0 }
+
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+fn show(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(line)? }
+
+/// Puts an issue's loose errors, one per line, into one compressed pack.
+fn pack(tx: sql.Tx, mut issue: Issue, text: [u8], lines: [(u64, u64)]) needs { sql.Db } fails { sql.Error } {
+    let joined: Vec<u8> = []
+    for (_, line) in issue.loose {
+        let (from, to) = lines[line]
+        for byte in text[from..to] { joined.push(byte) }
+        joined.push('\n')
+    }
+    let options = std.compress.zstd.EncodeOptions { window_log: 22 }
+    let body = std.compress.zstd.compress_with_dict_options(joined.view_of(), issue.first, options)
+    let owner = issue.id
+    let id = tx.scalar<i64>(sql"INSERT INTO packs(issue, body) VALUES($owner, $body) RETURNING id")?
+    for (event, _) in issue.loose { let _ = tx.exec(sql"UPDATE events SET pack = $id WHERE id = $event")? }
+    let _ = tx.exec(sql"DELETE FROM loose WHERE issue = $owner")?
+    issue.loose.clear()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails {
+    std.sys.IoError
+    std.os.Errno
+    sql.Error
+    std.compress.zstd.Error
+} {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: storage DATABASE EVENTS.jsonl [TIMES]")
+        return 2
+    }
+    let text = std.sys.Fs.read(args[1])?
+    let times = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }
+    provide { sql.sqlite.Open(args[0], sql.sqlite.OpenOptions {}) } {
+        if run(text.view_of(), times)? { 0 } else { 1 }
+    }
+}
+
+/// Whether every error came back exactly as it was sent.
+fn run(text: [u8], times: u64) -> bool needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails {
+    sql.Error
+    std.sys.IoError
+    std.os.Errno
+    std.compress.zstd.Error
+} {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.exec_script(
+        "CREATE TABLE issues(id INTEGER PRIMARY KEY, key TEXT NOT NULL, first BLOB NOT NULL); CREATE TABLE packs(id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, body BLOB NOT NULL); CREATE TABLE events(id INTEGER PRIMARY KEY, uuid BLOB NOT NULL, issue INTEGER NOT NULL, at INTEGER NOT NULL, pack INTEGER); CREATE TABLE loose(issue INTEGER NOT NULL, event INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(issue, event)) WITHOUT ROWID; CREATE UNIQUE INDEX events_uuid ON events(uuid); CREATE INDEX events_issue ON events(issue, id)",
+    )?
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            if i > start && i - start <= MAX_EVENT { lines.push((start, i)) }
+            start = i + 1
+        }
+    }
+    let issues: Vec<Issue> = []
+    let by_key: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let raw: u64 = 0
+    let began = now()
+    for round in 0..times {
+        let at: u64 = 0
+        while at < lines.len() {
+            let to = std.num.min(at + 100, lines.len())
+            sql.tx_write({ mut tx: sql.Tx =>
+                for n in at..to {
+                    let event = text[lines[n].0..lines[n].1]
+                    raw += event.len()
+                    let key = issue_key(event)
+                    let found = by_key.get_cloned(key)
+                    let index = if found is .Some(i) { i } else {
+                        let id = (issues.len() + 1).to_i64()
+                        let first = std.compress.zstd.compress(event)
+                        let _ = tx.exec(sql"INSERT INTO issues(id, key, first) VALUES($id, $key, $first)")?
+                        issues.push(Issue { id, first: std.compress.zstd.Dict.raw_content(event), loose: [] })
+                        by_key.insert(key, issues.len() - 1)
+                        issues.len() - 1
+                    }
+                    let body = std.compress.zstd.compress_with_dict(event, issues[index].first)
+                    let issue = issues[index].id
+                    let uuid = std.sys.Random.bytes(16)?
+                    let time = 1_798_390_790_581 + n.to_i64()
+                    let id = tx.scalar<i64>(
+                        sql"INSERT INTO events(uuid, issue, at) VALUES($uuid, $issue, $time) RETURNING id",
+                    )?
+                    let _ = tx.exec(sql"INSERT INTO loose(issue, event, body) VALUES($issue, $id, $body)")?
+                    issues[index].loose.push((id, n))
+                    if issues[index].loose.len() == PACK { pack(tx, mut issues[index], text, lines.view_of())? }
+                }
+            })?
+            at = to
+        }
+    }
+    let wrote = now()
+    let events = lines.len() * times
+    // Read every one back and compare it byte by byte. The last pack stays open, as it would for somebody paging through an issue.
+    let id: i64 = 0
+    let same: u64 = 0
+    let last: i64 = 0
+    let open: Vec<u8> = []
+    let packs: u64 = 0
+    for round in 0..times {
+        for line in lines {
+            id += 1
+            let row = sql"SELECT issue, pack FROM events WHERE id = $id".query_one<Stored>()?
+            let first = issues[(row.issue - 1).to_u64()].first
+            let want = text[line.0..line.1]
+            if row.pack is .Some(number) {
+                if number != last {
+                    let packed = sql"SELECT body FROM packs WHERE id = $number".query_one<Packed>()?
+                    open = std.compress.zstd.decompress_with_dict(packed.body, first, MAX_PACK)?
+                    last = number
+                    packs += 1
+                }
+                if contains_line(open.view_of(), want) { same += 1 }
+            } else {
+                let loose = sql"SELECT body FROM loose WHERE issue = ${row.issue} AND event = $id".query_one<Packed>()?
+                if std.compress.zstd.decompress_with_dict(loose.body, first, MAX_EVENT)?.view_of() == want { same += 1 }
+            }
+        }
+    }
+    let read = now()
+    let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    let pages = sql.sqlite.Sqlite.pragma_i64("page_count")? - sql.sqlite.Sqlite.pragma_i64("freelist_count")?
+    let file = (pages * sql.sqlite.Sqlite.pragma_i64("page_size")?).to_u64()
+    let ratio = (raw * 10 / file).to_f64() / 10.0
+    show("events $events, issues ${issues.len()}, raw ${raw / events} B each, database ${file / events} B each, $ratio times smaller\n")?
+    show("identical when read back: $same of $events\n")?
+    show("stored ${(events.to_f64() / seconds(began, wrote)).to_u64()}/s, opened ${(packs.to_f64() / seconds(wrote, read)).to_u64()} packs/s\n")?
+    same == events
+}
+
+/// Whether one of the lines is exactly `want`.
+fn contains_line(all: [u8], want: [u8]) -> bool {
+    let start: u64 = 0
+    while start < all.len() {
+        let end = start + want.len()
+        if end < all.len() && all[end] == '\n' && all[start..end] == want { return true }
+        while start < all.len() && all[start] != '\n' { start += 1 }
+        start += 1
+    }
+    false
+}

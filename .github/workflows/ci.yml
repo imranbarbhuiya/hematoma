@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: 0.0.25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood build bench/storage --release -o storage
+      - run: bench/storage/errors/make.sh 300
+      # Each fails if an error does not come back byte for byte.
+      - run: ./storage node.db bench/storage/errors/node.jsonl
+      - run: ./storage python.db bench/storage/errors/python.jsonl

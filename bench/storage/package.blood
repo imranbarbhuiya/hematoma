@@ -1,0 +1,10 @@
+/// Measures how small real SDK errors get, and how fast, when each is compressed against the first of its kind.
+Package {
+    name: "hematoma.bench.storage"
+    version: "0.0.0"
+    entry: "hematoma.bench.storage.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
