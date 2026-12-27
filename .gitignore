@@ -6,7 +6,6 @@
 *.db.lock
 node_modules/
 .venv/
-/storage
-/bench/storage/errors/*.jsonl
+/bench/errors/*.jsonl
 .DS_Store
 /hematoma

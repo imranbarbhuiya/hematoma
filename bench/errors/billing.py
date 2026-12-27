@@ -1,4 +1,4 @@
-"""A small Flask billing service with twelve bugs, reporting them with the Sentry SDK. SINK=PORT N=COUNT python billing.py"""
+"""A small Flask billing service with twelve bugs, reporting them with the Sentry SDK. DSN=URL N=COUNT python billing.py"""
 
 import datetime
 import json
@@ -13,7 +13,7 @@ from flask import Flask, request
 from sentry_sdk.integrations.dedupe import DedupeIntegration
 
 sentry_sdk.init(
-    dsn=f"http://key@127.0.0.1:{os.environ['SINK']}/2",
+    dsn=os.environ["DSN"],
     release="billing@2.0.1",
     environment="production",
     # It would drop an error that repeats the one before it.

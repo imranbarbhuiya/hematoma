@@ -110,11 +110,11 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
                 before: number(req, "before"),
                 before_id: number(req, "before_id"),
             }
-            http.Response.json(200, hematoma.core.list_issues(filter, now_ms() - DAY_MS)?)
+            http.Response.json(200, hematoma.core.list_issues(filter)?)
         },
         ISSUE => {
             let .Some(issue) = hematoma.core.read_issue(id, now_ms() - 14 * DAY_MS)? else { return .Reply(missing()) }
-            http.Response.json(200, IssueAnswer { issue, newest: hematoma.core.newest_error(id)? })
+            http.Response.json(200, issue)
         },
         RESOLVE | REOPEN => return .Change(.Resolve { issue: id, resolved: route == RESOLVE }),
         ERROR => {
@@ -135,12 +135,6 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
 }
 
 fn missing() -> http.Response { refused(404, "There is no such thing") }
-
-@derive(std.Json)
-struct IssueAnswer {
-    issue: hematoma.core.Listed
-    newest: Option<i64>
-}
 
 @derive(std.Json)
 struct Taken { id: str }

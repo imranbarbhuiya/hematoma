@@ -79,7 +79,7 @@ test "a resolved issue comes back with its next error" {
 test "a database of another version is refused" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         sql.sqlite.Sqlite.pragma_exec("user_version = 99")?
-        let refused = try { initialize()?; false } catch { WrongFormat { found } => found == 99, _ => false }
+        let refused = try { initialize()?; false } catch { WrongFormat { found } => found == 99, _ => ? }
         assert refused
         assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 99
     }

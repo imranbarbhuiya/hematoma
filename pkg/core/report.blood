@@ -98,7 +98,10 @@ fn place_of(exception: std.json.Cursor) -> str {
     let any = ""
     let own = ""
     while next(mut all) is .Some(frame) {
-        let place = "${or(text(frame, "function"), "?")} in ${or(text(frame, "filename"), text(frame, "module"))}"
+        let file = or(text(frame, "filename"), text(frame, "module"))
+        let name = text(frame, "function")
+        // The SDKs write "?" for a function without a name.
+        let place = if name.is_empty() || name == "?" { file } else { "$name in $file" }
         if is_own(frame) { own = place } else { any = place }
     }
     or(own, any)

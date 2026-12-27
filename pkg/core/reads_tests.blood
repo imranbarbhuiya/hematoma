@@ -5,20 +5,20 @@ test "lists, filters and pages issues" {
         initialize()?
         let w = Writer.new()
         for n in 0..60 { let _ = save(mut w, sample(n, "Kind_$n"), 3_600_000 * (n.to_i64() + 1))? }
-        let first = list_issues(.{}, 0)?
+        let first = list_issues(.{})?
         assert first.issues.len() == 50 && first.more
-        assert first.issues[0].issue.title == "Kind_59"
-        assert first.issues[0].hours.len() == 1
-        assert list_issues(.{}, 3_600_000 * 61)?.issues[0].hours.is_empty()
-        let last = first.issues[49].issue.clone()
-        let second = list_issues(.{ before: last.last_seen, before_id: last.id }, 0)?
+        assert first.issues[0].title == "Kind_59"
+        if read_issue(first.issues[0].id, 0)? is .Some(watched) { assert watched.hours.len() == 1 && watched.newest == .Some(60) } else { assert false }
+        if read_issue(first.issues[0].id, 3_600_000 * 61)? is .Some(watched) { assert watched.hours.is_empty() }
+        let last = first.issues[49].clone()
+        let second = list_issues(.{ before: last.last_seen, before_id: last.id })?
         assert second.issues.len() == 10 && !second.more
-        assert second.issues[0].issue.title == "Kind_9"
-        assert list_issues(.{ words: "kind_5" }, 0)?.issues.len() == 11
-        assert list_issues(.{ words: "100%" }, 0)?.issues.is_empty()
-        assert list_issues(.{ project: 2 }, 0)?.issues.is_empty()
+        assert second.issues[0].title == "Kind_9"
+        assert list_issues(.{ words: "kind_5" })?.issues.len() == 11
+        assert list_issues(.{ words: "100%" })?.issues.is_empty()
+        assert list_issues(.{ project: 2 })?.issues.is_empty()
         assert sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, last.id, true, 5)? })?
-        assert list_issues(.{ resolved: true }, 0)?.issues.len() == 1
+        assert list_issues(.{ resolved: true })?.issues.len() == 1
         assert !sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 999, true, 5)? })?
     }
 }

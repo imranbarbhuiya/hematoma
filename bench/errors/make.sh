@@ -15,7 +15,7 @@ node_errors() (
   trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
   node sink.mjs $sink node.jsonl & sink_process=$!
   wait_for $sink
-  SINK=$sink PORT=$shop node shop.mjs 2>/dev/null & shop_process=$!
+  DSN=http://key@127.0.0.1:$sink/1 PORT=$shop node shop.mjs 2>/dev/null & shop_process=$!
   wait_for $shop
   PORT=$shop N=$count node visitors.mjs
   kill $shop_process
@@ -29,7 +29,7 @@ python_errors() (
   trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
   node sink.mjs $sink python.jsonl & sink_process=$!
   wait_for $sink
-  SINK=$sink N=$count .venv/bin/python billing.py 2>/dev/null
+  DSN=http://key@127.0.0.1:$sink/2 N=$count .venv/bin/python billing.py 2>/dev/null
   curl -s http://127.0.0.1:$sink/stop
   wait $sink_process
 )

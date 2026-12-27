@@ -32,15 +32,16 @@ pub struct Hour {
 }
 
 @derive(std.Json)
-pub struct Listed {
+pub struct Watched {
     issue: Issue
     /// Only the hours that had an error.
     hours: Vec<Hour>
+    newest: Option<i64>
 }
 
 @derive(std.Json)
 pub struct IssuePage {
-    issues: Vec<Listed>
+    issues: Vec<Issue>
     more: bool
 }
 
@@ -61,8 +62,8 @@ pub fn project_of(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } 
     sql"SELECT id FROM projects WHERE key = $key".scalar_opt<i64>()?
 }
 
-/// The latest first, with their hours since `since`.
-pub fn list_issues(filter: IssueFilter, since: i64) -> IssuePage needs { sql.Db } fails { sql.Error } {
+/// The latest first.
+pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sql.Error } {
     let project = filter.project
     let words = filter.words.trim()
     let before = if filter.before == 0 { std.i64.MAX } else { filter.before }
@@ -72,17 +73,13 @@ pub fn list_issues(filter: IssueFilter, since: i64) -> IssuePage needs { sql.Db 
     let found = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, resolved, came_back FROM issues WHERE ($project = 0 OR project = $project) AND (resolved IS NOT NULL) = $resolved AND ($words = '' OR instr(lower(title || ' ' || message || ' ' || place), lower($words)) > 0) AND (last_seen < $before OR (last_seen = $before AND id < $before_id)) ORDER BY last_seen DESC, id DESC LIMIT $limit"
         .query_as<Issue>()?
     let more = found.len() > PAGE.to_u64()
-    let issues: Vec<Listed> = []
-    for issue in found {
-        if issues.len() == PAGE.to_u64() { break }
-        issues.push(Listed { hours: hours_of(issue.id, since)?, issue: issue.clone() })
-    }
-    IssuePage { issues, more }
+    if more { found.truncate(PAGE.to_u64()) }
+    IssuePage { issues: found, more }
 }
 
-pub fn read_issue(id: i64, since: i64) -> Option<Listed> needs { sql.Db } fails { sql.Error } {
+pub fn read_issue(id: i64, since: i64) -> Option<Watched> needs { sql.Db } fails { sql.Error } {
     let .Some(issue) = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, resolved, came_back FROM issues WHERE id = $id".query_opt<Issue>()? else { return .None }
-    .Some(Listed { hours: hours_of(id, since)?, issue })
+    .Some(Watched { hours: hours_of(id, since)?, newest: newest_error(id)?, issue })
 }
 
 fn hours_of(issue: i64, since: i64) -> Vec<Hour> needs { sql.Db } fails { sql.Error } {
@@ -105,7 +102,7 @@ pub fn error_info(id: i64) -> Option<ErrorInfo> needs { sql.Db } fails { sql.Err
         .query_opt<ErrorInfo>()?
 }
 
-pub fn newest_error(issue: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+fn newest_error(issue: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id FROM errors WHERE issue = $issue ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
 }
 
@@ -133,7 +130,7 @@ pub fn find_errors(what: str, before: i64) -> HitPage needs { sql.Db } fails { s
     let errors = sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id IN (SELECT error FROM people WHERE name = $name AND error < $under ORDER BY error DESC LIMIT $limit) OR e.uuid = $uuid ORDER BY e.id DESC"
         .query_as<Hit>()?
     let more = errors.len() > PAGE.to_u64()
-    if more { let _ = errors.pop() ?? return HitPage { errors: [], more: false } }
+    if more { errors.truncate(PAGE.to_u64()) }
     HitPage { errors, more }
 }
 

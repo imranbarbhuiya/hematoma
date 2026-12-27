@@ -1,1 +1,145 @@
-/**/
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f2f0f6, #1a1620);
+  --sheet: light-dark(#ffffff, #221d2a);
+  --ink: light-dark(#241a30, #ebe5f2);
+  --soft: light-dark(#665b73, #a99db8);
+  --line: light-dark(#dcd6e4, #3a3346);
+  --press: light-dark(#e6e0ee, #2f2839);
+  --act: light-dark(#5b2380, #cfa3ee);
+  --on-act: light-dark(#ffffff, #241a30);
+  --bad: light-dark(#a80f3a, #ff8fa8);
+  --fresh: light-dark(#b3123f, #ee4a72);
+  --day: light-dark(#6b2a8c, #a765cf);
+  --week: light-dark(#35508f, #6f8fd6);
+  --month: light-dark(#5e7f4a, #87ab70);
+  --old: light-dark(#c9a227, #cdaf4e);
+  --text: "Avenir Next", Avenir, Seravek, "Segoe UI Variable Text", "Segoe UI", Ubuntu, "Noto Sans", sans-serif;
+  --code: ui-monospace, "Cascadia Code", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1rem/1.5 var(--text); }
+h1, h2, h3, p, ul, ol, dl, dd, pre, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+button, input, select { font: inherit; color: inherit; }
+a { color: inherit; }
+:focus-visible { outline: 3px solid var(--act); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.soft { color: var(--soft); overflow-wrap: anywhere; }
+.small { font-size: .875rem; }
+
+button, .button {
+  display: inline-block; border: 0; border-radius: 99px; padding: .45rem 1rem;
+  background: var(--press); font-weight: 600; text-decoration: none; cursor: pointer; white-space: nowrap;
+}
+button.main { background: var(--act); color: var(--on-act); }
+button.link { background: none; padding: 0; font-weight: 500; text-decoration: underline; text-underline-offset: .2em; }
+button:disabled { opacity: .5; cursor: default; }
+input, select { background: var(--sheet); border: 1px solid var(--line); border-radius: .6rem; padding: .45rem .75rem; min-width: 0; }
+
+/* The two panes: what hurts, and one of them up close. */
+.app { display: grid; grid-template: auto minmax(0, 1fr) / minmax(20rem, 27rem) minmax(0, 1fr); height: 100dvh; }
+.bar { grid-column: 1 / -1; display: flex; align-items: center; gap: .75rem; padding: .6rem 1.25rem; }
+.brand { font-size: 1.2rem; font-weight: 700; letter-spacing: -.02em; text-decoration: none; margin-right: auto; }
+.bar input { width: min(22rem, 40vw); }
+.list, .detail { overflow-y: auto; overscroll-behavior: contain; }
+.list { padding: .25rem .5rem 2rem .75rem; }
+.detail { background: var(--sheet); border-radius: 1.5rem 0 0 0; padding: 2rem clamp(1rem, 4vw, 3.5rem) 5rem; }
+.detail > * { max-width: 60rem; }
+
+.tabs { display: flex; gap: 1.25rem; padding: .25rem .75rem .6rem; }
+.tabs a { text-decoration: none; color: var(--soft); font-weight: 600; padding: .15rem 0; }
+.tabs a[aria-current] { color: var(--ink); box-shadow: 0 .16rem 0 var(--act); }
+
+.issue { display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto; gap: 0 .75rem; align-items: center; padding: .7rem .75rem; border-radius: 1rem; text-decoration: none; }
+.issue:hover { background: var(--press); }
+.issue[aria-current] { background: var(--sheet); }
+.issue strong, .issue .message { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.issue strong { font-weight: 650; }
+.issue .count { text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; }
+.issue .count small { display: block; font-weight: 400; color: var(--soft); font-size: .8125rem; }
+.back { color: var(--bad); font-weight: 600; }
+
+/* A bruise: its colour is how long ago the last error was, its size how many there were. */
+.bruise {
+  width: var(--size, 1.5rem); height: var(--size, 1.5rem); place-self: center; border-radius: var(--shape, 58% 42% 47% 53% / 45% 55% 45% 55%);
+  background: radial-gradient(circle at 42% 40%, var(--tone) 0 30%, color-mix(in oklab, var(--tone) 62%, transparent) 62%, color-mix(in oklab, var(--tone) 22%, transparent) 100%);
+}
+.bruise.healed { background: none; border: 2px solid var(--line); }
+[data-age=fresh] { --tone: var(--fresh); }
+[data-age=day] { --tone: var(--day); }
+[data-age=week] { --tone: var(--week); }
+[data-age=month] { --tone: var(--month); }
+[data-age=old] { --tone: var(--old); }
+
+.head { display: flex; flex-wrap: wrap; gap: .75rem 2rem; align-items: start; justify-content: space-between; }
+.head > div { flex: 1 1 24rem; min-width: 0; }
+h1 { font-size: 1.75rem; line-height: 1.2; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; text-wrap: balance; }
+h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
+.said { font-size: 1.125rem; margin-top: .35rem; overflow-wrap: anywhere; }
+.facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin-top: 1.25rem; }
+.facts dt { color: var(--soft); font-size: .875rem; }
+.facts dd { font-weight: 600; }
+
+.days { margin-top: 1.5rem; }
+.bars { display: flex; align-items: end; gap: 2px; height: 3.5rem; }
+.bars i { flex: 1; min-height: 2px; background: var(--line); border-radius: 2px 2px 0 0; }
+.bars i.some { background: var(--tone, var(--day)); }
+.days figcaption { display: flex; justify-content: space-between; margin-top: .35rem; }
+
+.step { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin-top: 2.25rem; padding: .6rem 0; border-block: 1px solid var(--line); }
+.step p { flex: 1 1 12rem; }
+
+.cause { margin-top: 1.5rem; }
+.cause h3 { font-size: 1rem; font-weight: 700; margin-bottom: .5rem; overflow-wrap: anywhere; }
+.frame { border-radius: .75rem; }
+.frame > summary, .frame > p { padding: .4rem .75rem; overflow-wrap: anywhere; }
+.frame > summary { cursor: pointer; border-radius: .75rem; }
+.frame > summary:hover { background: var(--press); }
+.frame b { font-weight: 650; }
+.frame.other { color: var(--soft); }
+.frame.other b { font-weight: 500; }
+.lines { overflow-x: auto; background: var(--paper); border-radius: .75rem; padding: .6rem 0; margin: .25rem 0 .75rem; font: .8125rem/1.65 var(--code); counter-reset: line; tab-size: 4; }
+.lines span { display: block; width: max-content; min-width: 100%; padding: 0 1rem; white-space: pre; }
+.lines span::before { content: attr(data-line); display: inline-block; min-width: 3ch; margin-right: 1.25rem; text-align: right; color: var(--soft); }
+.lines .here { background: color-mix(in oklab, var(--fresh) 16%, transparent); }
+.raw { overflow: auto; max-height: 30rem; background: var(--paper); border-radius: .75rem; padding: .75rem 1rem; font: .8125rem/1.6 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.pairs { display: grid; grid-template-columns: minmax(6rem, max-content) minmax(0, 1fr); gap: .3rem 1.5rem; }
+.pairs dt { color: var(--soft); max-width: 14rem; overflow-wrap: anywhere; }
+.pairs dd { overflow-wrap: anywhere; }
+.frame .pairs { padding: 0 .75rem .75rem; font: .8125rem/1.5 var(--code); }
+.trail li { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: 0 1rem; padding: .3rem 0; }
+.trail time { color: var(--soft); font-variant-numeric: tabular-nums; }
+.trail span { overflow-wrap: anywhere; }
+
+.note { padding: .75rem; }
+.hits { background: var(--press); border-radius: 1rem; padding: .75rem; margin: 0 0 .75rem; }
+.hits a { display: flex; justify-content: space-between; gap: 1rem; padding: .25rem 0; text-decoration: none; }
+.hits a:hover span:first-child { text-decoration: underline; }
+.hits span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hits span:last-child { white-space: nowrap; }
+
+.center { min-height: 100dvh; display: grid; place-content: center; padding: 1.5rem; }
+.center form { display: grid; gap: 1rem; width: min(22rem, 100vw - 3rem); }
+.row { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1rem; }
+.row input { flex: 1 1 14rem; }
+.setup { display: grid; gap: .5rem; margin-top: 1.25rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--line); }
+.setup h2 { margin: 0; }
+.wrong { color: var(--bad); font-weight: 600; }
+.close { display: none; }
+
+@media (max-width: 52rem) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .bar { flex-wrap: wrap; padding: .6rem 1rem; }
+  .bar input { order: 1; width: 100%; }
+  .detail { border-radius: 1.25rem 1.25rem 0 0; padding: 1.25rem 1rem 4rem; }
+  .app[data-pane=list] .detail, .app[data-pane=detail] .list, .app[data-pane=detail] .bar input { display: none; }
+  .close { display: inline-block; margin-bottom: 1rem; }
+  h1 { font-size: 1.4rem; }
+  .pairs { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .pairs dd { margin-bottom: .6rem; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bruise { transition: background .3s; }
+}

@@ -18,7 +18,7 @@ const event = (more = {}) => ({
 const envelope = (...events) => `{}\n${events.map((e) => `{"type":"event"}\n${JSON.stringify(e)}\n`).join('')}`
 const send = (server, project, body, headers = {}) =>
   fetch(`${server.url}/api/${project.id}/envelope/`, { method: 'POST', body, headers: { 'x-sentry-auth': `Sentry sentry_version=7, sentry_key=${project.key}`, ...headers } })
-const issues = async (server, query = '') => (await (await server.api(`/v1/issues?${query}`)).json()).issues.map((listed) => listed.issue)
+const issues = async (server, query = '') => (await (await server.api(`/v1/issues?${query}`)).json()).issues
 
 test('takes errors, groups them, and gives them back as they were sent', async () => {
   const server = await start(binary, join(newFolder(), 'a.db'))

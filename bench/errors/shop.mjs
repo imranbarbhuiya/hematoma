@@ -1,10 +1,10 @@
-// A small Express shop with sixteen bugs, reporting them with the Sentry SDK. SINK=PORT PORT=PORT node shop.mjs
+// A small Express shop with sixteen bugs, reporting them with the Sentry SDK. DSN=URL PORT=PORT node shop.mjs
 import { randomUUID } from 'node:crypto'
 import * as Sentry from '@sentry/node'
 import { below, hex, pick } from './random.mjs'
 
 Sentry.init({
-  dsn: `http://key@127.0.0.1:${process.env.SINK}/1`,
+  dsn: process.env.DSN,
   release: 'shop@1.4.2',
   environment: 'production',
   includeLocalVariables: true,

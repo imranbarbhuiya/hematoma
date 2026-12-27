@@ -1,1 +1,362 @@
-//
+// The dashboard. Everything an app or a stranger wrote goes in as text, never as HTML.
+
+const HOUR = 3_600_000
+const DAY = 24 * HOUR
+const number = new Intl.NumberFormat()
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
+const relative = new Intl.RelativeTimeFormat(undefined, { style: 'narrow', numeric: 'auto' })
+const moment = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
+const day = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
+
+const state = { projects: [], issues: [], more: false, hits: null, project: 0, resolved: false, words: '', issue: 0 }
+const $ = (selector) => document.querySelector(selector)
+
+/** h('p', { class: 'x', onclick }, 'text', node, null) */
+function h(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag)
+  for (const [name, value] of Object.entries(attributes)) {
+    if (value === undefined || value === null || value === false) continue
+    if (name.startsWith('on')) node.addEventListener(name.slice(2), value)
+    else node.setAttribute(name, value === true ? '' : value)
+  }
+  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false))
+  return node
+}
+
+class LoggedOut extends Error {}
+
+async function api(path, options) {
+  const response = await fetch(`/v1/${path}`, options)
+  if (response.status === 401 && path !== 'login') throw new LoggedOut()
+  if (response.status === 204) return null
+  const answer = await response.json()
+  if (!response.ok) throw new Error(answer.error)
+  return answer
+}
+const post = (path, body = {}) => api(path, { method: 'POST', body: JSON.stringify(body) })
+
+function ago(at) {
+  const seconds = (at - Date.now()) / 1000
+  for (const [unit, size] of [['day', 86_400], ['hour', 3600], ['minute', 60]]) {
+    if (Math.abs(seconds) >= size) return relative.format(Math.trunc(seconds / size), unit)
+  }
+  return 'now'
+}
+
+function age(at) {
+  const passed = Date.now() - at
+  return passed < HOUR ? 'fresh' : passed < DAY ? 'day' : passed < 7 * DAY ? 'week' : passed < 30 * DAY ? 'month' : 'old'
+}
+
+function bruise(issue) {
+  const node = h('span', { class: issue.resolved ? 'bruise healed' : 'bruise', 'data-age': age(issue.last_seen), 'aria-hidden': 'true' })
+  node.style.setProperty('--size', `${Math.min(3, 0.9 + Math.log10(issue.count) * 0.5)}rem`)
+  // No two bruises have the same outline, but one keeps its own.
+  const [a, b, c] = [7, 11, 13].map((n) => 40 + ((issue.id * n) % 21))
+  node.style.setProperty('--shape', `${a}% ${100 - a}% ${b}% ${100 - b}% / ${c}% ${b}% ${100 - b}% ${100 - c}%`)
+  return node
+}
+
+// The list
+
+const address = (issue, error) => `#/issues/${issue}${error ? `/errors/${error}` : ''}`
+
+function issueRow(issue) {
+  return h('li', {}, h('a', { class: 'issue', href: address(issue.id), 'aria-current': issue.id === state.issue && 'true' },
+    bruise(issue),
+    h('span', {}, h('strong', {}, issue.title), h('span', { class: 'message soft small' }, issue.came_back ? h('span', { class: 'back' }, 'It came back. ') : null, issue.message || issue.place)),
+    h('span', { class: 'count' }, compact.format(issue.count), h('small', {}, ago(issue.last_seen)))))
+}
+
+function drawList() {
+  const { hits, issues } = state
+  const tab = (label, resolved) => h('a', { href: '#/', 'aria-current': state.resolved === resolved && 'true', onclick: () => { state.resolved = resolved; refresh() } }, label)
+  $('.list').replaceChildren(
+    h('div', { class: 'tabs' }, tab('Open', false), tab('Resolved', true)),
+    ...(hits?.errors.length ? [h('section', { class: 'hits' }, h('p', { class: 'small' }, `Errors of “${state.words}”`),
+      hits.errors.map((hit) => h('a', { href: address(hit.issue, hit.id) }, h('span', {}, hit.message || hit.title), h('span', { class: 'soft small' }, ago(hit.at)))),
+      hits.more ? h('p', { class: 'soft small' }, `These are the latest ${hits.errors.length}.`) : null)] : []),
+    h('ul', {}, issues.map(issueRow)),
+    issues.length ? '' : h('p', { class: 'note soft' }, state.words ? `No issue has “${state.words}” in it.` : state.resolved ? 'Nothing is resolved yet.' : 'No open issues.'),
+    state.more ? h('p', { class: 'note' }, h('button', { onclick: loadMore }, 'Show older issues')) : '')
+}
+
+const listQuery = (more = {}) => new URLSearchParams({ project: state.project, resolved: state.resolved, words: state.words, ...more })
+
+let latest = 0
+async function refresh() {
+  const turn = ++latest
+  const [page, hits] = await Promise.all([api(`issues?${listQuery()}`), state.words ? api(`search?${new URLSearchParams({ for: state.words })}`) : null])
+  // A slower answer to an earlier question must not win.
+  if (turn !== latest) return
+  // Older pages stay open while the first one changes.
+  const seen = new Set(page.issues.map((issue) => issue.id))
+  const rest = page.more && state.kept ? state.issues.slice(page.issues.length).filter((issue) => !seen.has(issue.id)) : []
+  Object.assign(state, { hits, issues: [...page.issues, ...rest], more: rest.length ? state.more : page.more })
+  drawList()
+}
+
+async function loadMore() {
+  const last = state.issues.at(-1)
+  const page = await api(`issues?${listQuery({ before: last.last_seen, before_id: last.id })}`)
+  state.kept = true
+  state.issues.push(...page.issues)
+  state.more = page.more
+  drawList()
+}
+
+// One issue
+
+const fact = (name, value, title) => h('div', { title }, h('dt', {}, name), h('dd', {}, value))
+
+function days(hours, last) {
+  const slots = 56
+  const now = Math.floor(Date.now() / HOUR)
+  const from = now - slots * 6 + 1
+  const counts = Array(slots).fill(0)
+  for (const { hour, count } of hours) if (hour >= from) counts[Math.min(slots - 1, Math.floor((hour - from) / 6))] += count
+  const most = Math.max(1, ...counts)
+  const bars = counts.map((count, i) => {
+    const bar = h('i', { class: count ? 'some' : '', title: `${number.format(count)} from ${moment.format((from + i * 6) * HOUR)}` })
+    if (count) bar.style.height = `${Math.max(6, (count / most) * 100)}%`
+    return bar
+  })
+  const total = counts.reduce((sum, count) => sum + count, 0)
+  return h('figure', { class: 'days', 'data-age': age(last) },
+    h('div', { class: 'bars', role: 'img', 'aria-label': `${number.format(total)} errors in the last 14 days, at most ${number.format(most)} in 6 hours` }, bars),
+    h('figcaption', { class: 'soft small' }, h('span', {}, day.format(from * HOUR)), h('span', {}, `${number.format(total)} in 14 days`), h('span', {}, 'now')))
+}
+
+async function showIssue(id, errorId) {
+  const { issue, hours, newest } = await api(`issues/${id}`)
+  const { info, error } = await api(`errors/${errorId || newest}`)
+  if (state.issue !== id) return
+  const setResolved = async (event) => {
+    event.target.disabled = true
+    await post(`issues/${id}/${issue.resolved ? 'reopen' : 'resolve'}`)
+    await Promise.all([refresh(), showIssue(id, errorId)])
+  }
+  const step = (label, to) => (to ? h('a', { class: 'button', href: address(id, to) }, label) : h('button', { disabled: true }, label))
+  const several = state.projects.length > 1
+  document.title = `${issue.title}, Hematoma`
+  $('.detail').replaceChildren(
+    h('a', { class: 'button close', href: '#/' }, 'All issues'),
+    h('header', { class: 'head' },
+      h('div', {}, h('h1', {}, issue.title), issue.message ? h('p', { class: 'said' }, issue.message) : null, issue.place ? h('p', { class: 'soft' }, issue.place) : null),
+      h('button', { class: issue.resolved ? '' : 'main', id: 'resolve', onclick: setResolved }, issue.resolved ? 'Reopen' : 'Resolve')),
+    issue.came_back ? h('p', { class: 'back' }, `It came back ${ago(issue.came_back)}, after it was resolved.`) : '',
+    h('dl', { class: 'facts' },
+      fact('Errors', number.format(issue.count)), fact('First', ago(issue.first_seen), moment.format(issue.first_seen)), fact('Last', ago(issue.last_seen), moment.format(issue.last_seen)),
+      several ? fact('Project', state.projects.find((project) => project.id === issue.project)?.name ?? '') : null),
+    days(hours, issue.last_seen),
+    h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
+      step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, error)) }, 'Copy as text')),
+    ...errorParts(error))
+}
+
+async function copy(button, text) {
+  await navigator.clipboard.writeText(text)
+  const label = button.textContent
+  button.textContent = 'Copied'
+  setTimeout(() => (button.textContent = label), 1500)
+}
+
+// One error. Its shape is up to the app, so nothing here may expect a part to be there.
+
+const list = (value) => (Array.isArray(value) ? value : Array.isArray(value?.values) ? value.values : []).filter((item) => item && typeof item === 'object')
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+const show = (value) => (typeof value === 'string' ? value : JSON.stringify(value))
+const framesOf = (exception) => list(exception.stacktrace?.frames).reverse()
+const whereOf = (frame) => `${frame.filename ?? frame.module ?? ''}${frame.lineno ? `:${frame.lineno}` : ''}`
+
+function pairs(object) {
+  const entries = (Array.isArray(object) ? object.filter(Array.isArray) : Object.entries(object)).filter(([, value]) => value !== null && value !== undefined && value !== '')
+  return entries.length ? h('dl', { class: 'pairs' }, entries.flatMap(([name, value]) => [h('dt', {}, show(name)), h('dd', {}, show(value))])) : null
+}
+
+function frameNode(frame, open) {
+  const name = [h('b', {}, frame.function ?? '?'), ' ', whereOf(frame)]
+  const line = frame.lineno ?? 0
+  const before = Array.isArray(frame.pre_context) ? frame.pre_context : []
+  const after = Array.isArray(frame.post_context) ? frame.post_context : []
+  const code = frame.context_line === undefined || frame.context_line === null ? null : h('pre', { class: 'lines' },
+    [...before, frame.context_line, ...after].map((text, i) => h('span', { 'data-line': line ? line - before.length + i : '', class: i === before.length ? 'here' : '' }, show(text) || ' ')))
+  const vars = isObject(frame.vars) ? pairs(frame.vars) : null
+  const kind = frame.in_app ? 'frame' : 'frame other'
+  return code || vars ? h('details', { class: kind, open }, h('summary', {}, name), code, vars) : h('div', { class: kind }, h('p', {}, name))
+}
+
+function causeNode(exception, first) {
+  const frames = framesOf(exception)
+  const own = frames.filter((frame) => frame.in_app)
+  const shown = own.length ? own : frames
+  const others = frames.length - shown.length
+  const node = h('section', { class: 'cause' }, first ? null : h('h3', {}, `Caused by ${show(exception.type ?? 'an error')}: ${show(exception.value ?? '')}`), shown.map((frame, i) => frameNode(frame, first && i === 0)))
+  if (others) {
+    const button = h('button', { class: 'link small', onclick: () => { button.replaceWith(); node.replaceChildren(...[...node.querySelectorAll('h3')], ...frames.map((frame, i) => frameNode(frame, i === 0))) } }, `Show ${others} more ${others === 1 ? 'frame' : 'frames'} from libraries`)
+    node.append(h('p', { class: 'note' }, button))
+  }
+  return node
+}
+
+function clock(value) {
+  const at = new Date(typeof value === 'number' ? value * 1000 : value)
+  return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString()
+}
+
+function section(title, content) { return content ? [h('h2', {}, title), content] : [] }
+
+function errorParts(error) {
+  // The one that was thrown comes last, and is what people want to see first.
+  const causes = list(error.exception).reverse()
+  const crumbs = list(error.breadcrumbs).reverse()
+  const request = isObject(error.request) ? error.request : {}
+  const { headers, url, method, ...body } = request
+  const known = new Set(['exception', 'breadcrumbs', 'request', 'user', 'tags', 'contexts', 'extra', 'stack', 'type', 'message', 'event_id', 'timestamp', 'release', 'environment', 'server_name', 'level', 'transaction', 'platform', 'sdk', 'modules', 'debug_meta', 'logentry', 'fingerprint'])
+  const rest = Object.fromEntries(Object.entries(error).filter(([name]) => !known.has(name)))
+  const contexts = Object.entries(isObject(error.contexts) ? error.contexts : {}).filter(([name, value]) => name !== 'trace' && isObject(value))
+  return [
+    ...(typeof error.stack === 'string' ? [h('pre', { class: 'raw cause' }, error.stack)] : []),
+    ...causes.map((exception, i) => causeNode(exception, i === 0)),
+    ...section('Who', isObject(error.user) ? pairs(error.user) : error.user ? pairs({ user: error.user }) : null),
+    ...section('Where', pairs({ Release: error.release, Environment: error.environment, Server: error.server_name, Route: error.transaction })),
+    ...section('Request', url || method ? h('div', {}, h('p', {}, h('strong', {}, `${show(method ?? '')} ${show(url ?? '')}`)), pairs(body), isObject(headers) || Array.isArray(headers) ? h('details', { class: 'frame' }, h('summary', {}, 'Headers'), pairs(headers)) : null) : null),
+    ...section('Just before', crumbs.length ? h('ol', { class: 'trail' }, crumbs.map((crumb) => h('li', {}, h('time', { class: 'small' }, clock(crumb.timestamp)), h('span', {}, show(crumb.message ?? crumb.category ?? ''), crumb.data ? h('span', { class: 'soft small' }, ` ${show(crumb.data)}`) : null)))) : null),
+    ...section('Tags', isObject(error.tags) || Array.isArray(error.tags) ? pairs(error.tags) : null),
+    ...section('More', pairs({ ...(isObject(error.extra) ? error.extra : {}), ...rest })),
+    ...section('Machine', contexts.length ? pairs(Object.fromEntries(contexts.map(([name, value]) => [name, [value.name, value.version].filter(Boolean).join(' ') || show(value)]))) : null),
+    h('details', { class: 'frame cause' }, h('summary', {}, 'The error as it was sent'), h('pre', { class: 'raw' }, JSON.stringify(error, null, 2))),
+  ]
+}
+
+/** For an issue tracker, a chat, or an AI agent. */
+function asText(issue, error) {
+  const lines = [`${issue.title}${issue.message ? `: ${issue.message}` : ''}`, `${issue.count} times, last ${new Date(issue.last_seen).toISOString()}`]
+  if (error.release) lines.push(`Release: ${show(error.release)}`)
+  if (error.request?.url) lines.push(`Request: ${show(error.request.method ?? '')} ${show(error.request.url)}`)
+  if (typeof error.stack === 'string') lines.push('', error.stack)
+  for (const exception of list(error.exception).reverse()) {
+    lines.push('', `${show(exception.type ?? 'Error')}: ${show(exception.value ?? '')}`)
+    for (const frame of framesOf(exception)) {
+      lines.push(`  at ${frame.function ?? '?'} (${whereOf(frame)})`)
+      if (frame.in_app && frame.context_line) lines.push(`      ${show(frame.context_line).trim()}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+// Projects
+
+function setup(project) {
+  const dsn = `${location.protocol}//${project.key}@${location.host}/${project.id}`
+  const line = (text) => h('pre', { class: 'raw' }, text)
+  return h('section', { class: 'setup' }, h('h2', {}, project.name),
+    h('p', {}, 'If the app has a Sentry SDK, give it this DSN. Nothing else changes.'), line(dsn),
+    h('p', {}, 'From anything else, send JSON:'),
+    line(`curl ${location.origin}/v1/errors -H 'Authorization: Bearer ${project.key}' \\\n  -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com"}'`))
+}
+
+function showProjects() {
+  document.title = 'Projects, Hematoma'
+  const name = h('input', { name: 'name', required: true, maxlength: 100, placeholder: 'Name of the app', 'aria-label': 'Name of the app' })
+  const wrong = h('p', { class: 'wrong', role: 'alert' })
+  const add = async (event) => {
+    event.preventDefault()
+    try {
+      await post('projects', { name: name.value })
+      await loadProjects()
+      showProjects()
+    } catch (error) { wrong.textContent = error.message }
+  }
+  $('.detail').replaceChildren(
+    h('a', { class: 'button close', href: '#/' }, 'All issues'),
+    h('h1', {}, state.projects.length ? 'Projects' : 'Add your first app'),
+    h('form', { class: 'row', onsubmit: add }, name, h('button', { class: 'main' }, 'Add project')), wrong,
+    ...state.projects.map(setup))
+}
+
+async function loadProjects() {
+  state.projects = await api('projects')
+  const options = [h('option', { value: 0 }, 'All projects'), ...state.projects.map((project) => h('option', { value: project.id }, project.name))]
+  $('#project').replaceChildren(...options)
+  $('#project').value = state.project
+  $('#project').hidden = state.projects.length < 2
+}
+
+// Pages
+
+function drawLogin() {
+  const password = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true, 'aria-label': 'Password', placeholder: 'Password' })
+  const wrong = h('p', { class: 'wrong', role: 'alert' })
+  const login = async (event) => {
+    event.preventDefault()
+    try {
+      await post('login', { password: password.value })
+      await begin()
+    } catch (error) { wrong.textContent = error.message }
+  }
+  document.title = 'Hematoma'
+  document.body.replaceChildren(h('main', { class: 'center' }, h('form', { onsubmit: login }, h('h1', {}, 'Hematoma'), password, wrong, h('button', { class: 'main' }, 'Log in'))))
+  password.focus()
+}
+
+function drawApp() {
+  let typing
+  const search = h('input', { type: 'search', id: 'search', placeholder: 'Words, a user id or an email address', 'aria-label': 'Search', value: state.words, oninput: () => {
+    clearTimeout(typing)
+    typing = setTimeout(() => { state.words = search.value.trim(); state.kept = false; run(refresh) }, 200)
+  } })
+  document.body.replaceChildren(h('div', { class: 'app', 'data-pane': 'list' },
+    h('header', { class: 'bar' }, h('a', { class: 'brand', href: '#/' }, 'Hematoma'), search,
+      h('select', { id: 'project', 'aria-label': 'Project', hidden: true, onchange: (event) => { state.project = Number(event.target.value); state.kept = false; run(refresh) } }),
+      h('a', { class: 'button', href: '#/projects' }, 'Projects')),
+    h('nav', { class: 'list', 'aria-label': 'Issues' }), h('main', { class: 'detail', tabindex: -1 })))
+}
+
+async function route() {
+  const [, page, id, , error] = location.hash.split('/')
+  state.issue = page === 'issues' ? Number(id) : 0
+  $('.app').dataset.pane = page ? 'detail' : 'list'
+  drawList()
+  if (page === 'issues') await showIssue(state.issue, Number(error))
+  else if (page === 'projects' || !state.projects.length) {
+    $('.app').dataset.pane = 'detail'
+    showProjects()
+  } else {
+    document.title = 'Hematoma'
+    $('.detail').replaceChildren(h('p', { class: 'soft' }, state.issues.length ? 'Choose an issue. J and K go down and up, E resolves, and / searches.' : 'When an app sends an error, it shows up here.'))
+  }
+  $('.detail').scrollTop = 0
+}
+
+/** One place for what goes wrong in any of them. */
+async function run(task) {
+  try { await task() } catch (error) {
+    if (error instanceof LoggedOut) return drawLogin()
+    $('.detail')?.replaceChildren(h('a', { class: 'button close', href: '#/' }, 'All issues'), h('p', { class: 'wrong', role: 'alert' }, error instanceof TypeError ? 'The server can’t be reached. Is it running?' : error.message))
+    console.error(error)
+  }
+}
+
+async function begin() {
+  drawApp()
+  await loadProjects()
+  await refresh()
+  await route()
+}
+
+addEventListener('hashchange', () => $('.app') && run(route))
+addEventListener('unhandledrejection', (event) => { event.preventDefault(); run(() => { throw event.reason }) })
+addEventListener('keydown', (event) => {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.target.matches('input, select, textarea') || !$('.app')) return
+  if (event.key === '/') { event.preventDefault(); $('#search').focus() }
+  if (event.key === 'e') $('#resolve')?.click()
+  if (event.key === 'j' || event.key === 'k') {
+    const at = state.issues.findIndex((issue) => issue.id === state.issue)
+    const next = state.issues[event.key === 'j' ? at + 1 : Math.max(0, at - 1)]
+    if (next) location.hash = address(next.id)
+    $('.issue[aria-current]')?.scrollIntoView({ block: 'nearest' })
+  }
+})
+setInterval(() => { if (!document.hidden && $('.app')) refresh().catch((error) => { if (error instanceof LoggedOut) drawLogin() }) }, 10_000)
+run(begin)

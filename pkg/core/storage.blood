@@ -28,9 +28,11 @@ const SCHEMA: str = """
     CREATE TABLE hours(issue INTEGER NOT NULL, hour INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(issue, hour)) WITHOUT ROWID;
     """
 
+@derive(Copy)
 pub struct WrongFormat { found: i64 }
 
 /// What is stored can't be unpacked again.
+@derive(Copy)
 pub struct Damaged {}
 
 fn expand(body: [u8], first: std.compress.zstd.Dict, most: u64) -> Vec<u8> fails { Damaged } {
