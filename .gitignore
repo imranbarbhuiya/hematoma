@@ -9,3 +9,4 @@ node_modules/
 /storage
 /bench/storage/errors/*.jsonl
 .DS_Store
+/hematoma

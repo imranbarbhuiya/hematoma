@@ -1,0 +1,92 @@
+namespace hematoma.app
+
+// One task writes. It commits what waits for it together, and only then answers.
+
+enum Change {
+    /// `id` is what the sender gets back.
+    Save { arrivals: Vec<hematoma.core.Arrival>, id: str }
+    AddProject { name: str, key: str }
+    Resolve { issue: i64, resolved: bool }
+}
+
+struct Write {
+    change: Change
+    job: Job
+}
+
+/// How many requests one commit can hold.
+const GROUP: u64 = 256
+
+fn turn_back(move write: Write) {
+    let Write { job, .. } = move write
+    job.answer(busy())
+}
+
+fn write_loop(writes: std.sync.Channel<Write>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let writer = hematoma.core.Writer.new()
+    while true {
+        let changes: Vec<Change> = []
+        let jobs = Vec.new_linear<Job>()
+        let first = writes.recv() catch { std.sync.ChannelClosed {} => {
+            for job in move jobs { job.answer(busy()) }
+            return
+        } }
+        let Write { change, job } = move first
+        changes.push(move change)
+        jobs.push_linear(move job)
+        while changes.len() < GROUP {
+            match move writes.try_recv() {
+                .Ok(write) => {
+                    let Write { change, job } = move write
+                    changes.push(move change)
+                    jobs.push_linear(move job)
+                },
+                .Err(_) => break,
+            }
+        }
+        let together = try commit(mut writer, changes)
+        let i: u64 = 0
+        for job in move jobs {
+            // If the group failed, one change may be to blame. The others still get in.
+            let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, changes[i]) }
+            job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
+            i += 1
+        }
+    }
+}
+
+fn commit_one(mut writer: hematoma.core.Writer, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match try commit(mut writer, [change.clone()]) {
+        .Ok(all) => all.get_cloned(0),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Could not write to the database: $e")
+            .None
+        },
+    }
+}
+
+fn commit(mut writer: hematoma.core.Writer, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let ok = false
+    defer { if !ok { writer.forget() } }
+    let all = sql.tx_write { mut tx: sql.Tx =>
+        let answers: Vec<http.Response> = []
+        for change in changes {
+            answers.push(match change {
+                .Save { arrivals, id } => {
+                    for arrival in arrivals {
+                        let _ = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
+                    }
+                    http.Response.json(200, Taken { id: id.clone() })
+                },
+                .AddProject { name, key } => http.Response.json(201, hematoma.core.add_project(tx, name, key, now)?),
+                .Resolve { issue, resolved } => if hematoma.core.set_resolved(tx, issue, resolved, now)? { http.Response.no_content() } else { missing() },
+            })
+        }
+        answers
+    }?
+    ok = true
+    all
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

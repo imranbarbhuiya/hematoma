@@ -1,0 +1,83 @@
+namespace hematoma.app
+
+const SESSION_MS: i64 = 30 * 24 * 3_600_000
+pub const SHORTEST_PASSWORD: u64 = 12
+
+/// Who may open the dashboard. Sending errors needs a project's key instead.
+pub struct Access {
+    /// Empty: only this computer can connect, and needs no password.
+    password: str
+    port: u16
+}
+
+/// A session is its end and a signature, so nothing has to be stored. A new password ends all of them.
+fn new_session(password: str, now: i64) -> str {
+    let end = now + SESSION_MS
+    "$end.${signature(password, end)}"
+}
+
+fn signature(password: str, end: i64) -> str {
+    let key = std.crypto.hmac_sha256(password, "hematoma session")
+    std.enc.hex_str(std.crypto.hmac_sha256(key, "$end"))
+}
+
+fn is_session(password: str, session: str, now: i64) -> bool {
+    let dot = session.find(".") ?? return false
+    let end = std.num.parse_i64(session[..dot]) ?? return false
+    std.crypto.ct_eq(session[dot + 1..], signature(password, end)) && end > now
+}
+
+fn is_password(password: str, given: str) -> bool {
+    // Comparing hashes hides the length too.
+    !password.is_empty() && std.crypto.ct_eq(std.crypto.sha256(password), std.crypto.sha256(given))
+}
+
+/// Whether this request may read or change what the dashboard shows.
+fn may_enter(access: Access, req: http.Request, now: i64) -> bool {
+    if !from_own_page(access, req) { return false }
+    if access.password.is_empty() { return true }
+    if bearer(req) is .Some(given) { return is_password(access.password, given) }
+    is_session(access.password, cookie(req.header("cookie") ?? "", "hematoma"), now)
+}
+
+/// A page of another site must not reach the dashboard through the visitor's browser.
+fn from_own_page(access: Access, req: http.Request) -> bool {
+    let host = req.header("host") ?? ""
+    if access.password.is_empty() && host != "127.0.0.1:${access.port}" && host != "localhost:${access.port}" { return false }
+    if req.header("origin") is .Some(origin) { return origin == "http://$host" || origin == "https://$host" }
+    true
+}
+
+/// The HTTP package's own reader refuses a password with spaces in it.
+fn bearer(req: http.Request) -> Option<str> {
+    let value = req.header("authorization") ?? ""
+    for scheme in ["Bearer ", "bearer "] { if value.starts_with(scheme) { return .Some(value[scheme.len()..].trim()) } }
+    .None
+}
+
+fn cookie(header: str, name: str) -> str {
+    for pair in header.split(";") {
+        let trimmed = pair.trim()
+        if trimmed.starts_with("$name=") { return trimmed[name.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// The key of the project, from any of the places where the Sentry SDKs put it, or as a bearer token.
+fn project_key(req: http.Request) -> str {
+    if bearer(req) is .Some(key) { return key }
+    for header in ["x-sentry-auth", "authorization"] {
+        let value = req.header(header) ?? continue
+        for part in value.replace("Sentry ", "").split(",") {
+            let trimmed = part.trim()
+            if trimmed.starts_with("sentry_key=") { return trimmed["sentry_key=".len()..].clone() }
+        }
+    }
+    query(req, "sentry_key")
+}
+
+fn query(req: http.Request, name: str) -> str {
+    let raw = std.text.from_utf8_lossy(req.query())
+    for (key, value) in http.parse_query_pairs(raw) ?? [] { if key == name { return value.clone() } }
+    ""
+}

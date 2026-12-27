@@ -1,0 +1,52 @@
+namespace hematoma.app
+
+/// The most that one request can unpack to.
+const MAX_UNPACKED: u64 = 8_388_608
+
+pub enum Refusal {
+    BadBody { why: str }
+    TooLarge
+    BadEncoding { name: str }
+}
+
+fn unpack(body: [u8], encoding: str) -> Vec<u8> fails { Refusal } {
+    match std.text.ascii_lower_str(encoding.trim()) {
+        "" | "identity" => std.slice.to_vec(body),
+        "gzip" => std.compress.gzip.decompress(body, MAX_UNPACKED) catch { std.compress.gzip.Error.OutputTooLarge => fail .TooLarge, _ => fail Refusal.BadBody { why: "The body is not valid gzip" } },
+        "zstd" => std.compress.zstd.decompress(body, MAX_UNPACKED) catch { _ => fail Refusal.BadBody { why: "The body is not valid zstd" } },
+        "br" => brotli.decompress(body, MAX_UNPACKED) catch { _ => fail Refusal.BadBody { why: "The body is not valid brotli" } },
+        "deflate" => std.compress.deflate.inflate_zlib(body, .{ max_out: MAX_UNPACKED }) catch { _ => fail Refusal.BadBody { why: "The body is not valid deflate" } },
+        other => fail Refusal.BadEncoding { name: other },
+    }
+}
+
+/// An envelope of the Sentry SDKs: a line of JSON, then for each item a line of JSON and its payload.
+/// Returns where the errors are. Everything else in it, such as sessions and traces, is left out.
+fn errors_in(envelope: [u8]) -> Vec<(u64, u64)> fails { Refusal } {
+    let found: Vec<(u64, u64)> = []
+    let at = line_end(envelope, 0) + 1
+    while at < envelope.len() {
+        let end = line_end(envelope, at)
+        // Some SDKs end with an empty line.
+        if end == at {
+            at += 1
+            continue
+        }
+        let header = std.json.Cursor.new(envelope[at..end])
+        let kind = header.str_or("type", "") catch { std.json.Bad { .. } => fail Refusal.BadBody { why: "An item has no JSON header" } }
+        let length = header.opt_u64("length") catch { std.json.Bad { .. } => fail Refusal.BadBody { why: "An item has no valid length" } }
+        let from = std.num.min(end + 1, envelope.len())
+        let to = if length is .Some(n) {
+            if n > envelope.len() - from { fail Refusal.BadBody { why: "An item is cut off" } }
+            from + n
+        } else { line_end(envelope, from) }
+        if kind == "event" { found.push((from, to)) }
+        at = to + 1
+    }
+    found
+}
+
+fn line_end(bytes: [u8], from: u64) -> u64 {
+    for i in from..bytes.len() { if bytes[i] == '\n' { return i } }
+    bytes.len()
+}

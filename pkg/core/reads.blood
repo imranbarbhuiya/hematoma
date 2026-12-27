@@ -1,0 +1,151 @@
+namespace hematoma.core
+
+const PAGE: i64 = 50
+
+@derive(sql.Row, std.Json)
+pub struct Project {
+    id: i64
+    name: str
+    key: str
+    created: i64
+}
+
+@derive(sql.Row, std.Json)
+pub struct Issue {
+    id: i64
+    project: i64
+    title: str
+    message: str
+    place: str
+    level: str
+    first_seen: i64
+    last_seen: i64
+    count: i64
+    resolved: Option<i64>
+    came_back: Option<i64>
+}
+
+@derive(sql.Row, Copy, std.Json)
+pub struct Hour {
+    hour: i64
+    count: i64
+}
+
+@derive(std.Json)
+pub struct Listed {
+    issue: Issue
+    /// Only the hours that had an error.
+    hours: Vec<Hour>
+}
+
+@derive(std.Json)
+pub struct IssuePage {
+    issues: Vec<Listed>
+    more: bool
+}
+
+/// Zero and "" mean any.
+pub struct IssueFilter {
+    project: i64 = 0
+    resolved: bool = false
+    words: str = ""
+    before: i64 = 0
+    before_id: i64 = 0
+}
+
+pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, key, created FROM projects ORDER BY name, id".query_as<Project>()?
+}
+
+pub fn project_of(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM projects WHERE key = $key".scalar_opt<i64>()?
+}
+
+/// The latest first, with their hours since `since`.
+pub fn list_issues(filter: IssueFilter, since: i64) -> IssuePage needs { sql.Db } fails { sql.Error } {
+    let project = filter.project
+    let words = filter.words.trim()
+    let before = if filter.before == 0 { std.i64.MAX } else { filter.before }
+    let before_id = filter.before_id
+    let resolved: i64 = if filter.resolved { 1 } else { 0 }
+    let limit = PAGE + 1
+    let found = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, resolved, came_back FROM issues WHERE ($project = 0 OR project = $project) AND (resolved IS NOT NULL) = $resolved AND ($words = '' OR instr(lower(title || ' ' || message || ' ' || place), lower($words)) > 0) AND (last_seen < $before OR (last_seen = $before AND id < $before_id)) ORDER BY last_seen DESC, id DESC LIMIT $limit"
+        .query_as<Issue>()?
+    let more = found.len() > PAGE.to_u64()
+    let issues: Vec<Listed> = []
+    for issue in found {
+        if issues.len() == PAGE.to_u64() { break }
+        issues.push(Listed { hours: hours_of(issue.id, since)?, issue: issue.clone() })
+    }
+    IssuePage { issues, more }
+}
+
+pub fn read_issue(id: i64, since: i64) -> Option<Listed> needs { sql.Db } fails { sql.Error } {
+    let .Some(issue) = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, resolved, came_back FROM issues WHERE id = $id".query_opt<Issue>()? else { return .None }
+    .Some(Listed { hours: hours_of(id, since)?, issue })
+}
+
+fn hours_of(issue: i64, since: i64) -> Vec<Hour> needs { sql.Db } fails { sql.Error } {
+    let from = since / HOUR
+    sql"SELECT hour, count FROM hours WHERE issue = $issue AND hour >= $from ORDER BY hour".query_as<Hour>()?
+}
+
+/// One error of an issue, and the ones next to it.
+@derive(sql.Row, Copy, std.Json)
+pub struct ErrorInfo {
+    id: i64
+    issue: i64
+    at: i64
+    newer: Option<i64>
+    older: Option<i64>
+}
+
+pub fn error_info(id: i64) -> Option<ErrorInfo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, issue, at, (SELECT MIN(n.id) FROM errors n WHERE n.issue = e.issue AND n.id > e.id) AS newer, (SELECT MAX(o.id) FROM errors o WHERE o.issue = e.issue AND o.id < e.id) AS older FROM errors e WHERE id = $id"
+        .query_opt<ErrorInfo>()?
+}
+
+pub fn newest_error(issue: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM errors WHERE issue = $issue ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
+}
+
+@derive(sql.Row, std.Json)
+pub struct Hit {
+    id: i64
+    issue: i64
+    at: i64
+    title: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct HitPage {
+    errors: Vec<Hit>
+    more: bool
+}
+
+/// The errors of a person, by their exact id or email address, or the one with this id of its SDK.
+pub fn find_errors(what: str, before: i64) -> HitPage needs { sql.Db } fails { sql.Error } {
+    let name = what.trim()
+    let under = if before == 0 { std.i64.MAX } else { before }
+    let limit = PAGE + 1
+    let uuid = uuid_of(name) ?? []
+    let errors = sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id IN (SELECT error FROM people WHERE name = $name AND error < $under ORDER BY error DESC LIMIT $limit) OR e.uuid = $uuid ORDER BY e.id DESC"
+        .query_as<Hit>()?
+    let more = errors.len() > PAGE.to_u64()
+    if more { let _ = errors.pop() ?? return HitPage { errors: [], more: false } }
+    HitPage { errors, more }
+}
+
+// Changes. These run inside the writer's transaction.
+
+pub fn add_project(tx: sql.Tx, name: str, key: str, now: i64) -> Project needs { sql.Db } fails { sql.Error } {
+    let id = tx.scalar<i64>(sql"INSERT INTO projects(name, key, created) VALUES($name, $key, $now) RETURNING id")?
+    Project { id, name: name.clone(), key: key.clone(), created: now }
+}
+
+/// Whether there is such an issue.
+pub fn set_resolved(tx: sql.Tx, issue: i64, resolved: bool, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let at: Option<i64> = if resolved { .Some(now) } else { .None }
+    tx.exec(sql"UPDATE issues SET resolved = $at, came_back = NULL WHERE id = $issue")? == 1
+}

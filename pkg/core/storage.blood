@@ -1,0 +1,213 @@
+namespace hematoma.core
+
+/// The format of the database, in `user_version`.
+pub const FORMAT: i64 = 1
+/// Loose errors of one issue are packed together once there are this many.
+pub const PACK: u64 = 32
+pub const MAX_ERROR: u64 = 1_048_576
+const MAX_PACK: u64 = (MAX_ERROR + 4) * PACK
+/// Issues whose first error stays in memory, ready to compress against.
+const MAX_OPEN: u64 = 512
+const HOUR: i64 = 3_600_000
+
+const SCHEMA: str = """
+    CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
+    CREATE TABLE issues(
+        id INTEGER PRIMARY KEY, project INTEGER NOT NULL, fingerprint BLOB NOT NULL,
+        title TEXT NOT NULL, message TEXT NOT NULL, place TEXT NOT NULL, level TEXT NOT NULL,
+        first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, count INTEGER NOT NULL,
+        resolved INTEGER, came_back INTEGER, first BLOB NOT NULL);
+    CREATE UNIQUE INDEX issues_fingerprint ON issues(project, fingerprint);
+    CREATE INDEX issues_seen ON issues(last_seen);
+    CREATE TABLE errors(id INTEGER PRIMARY KEY, uuid BLOB NOT NULL, issue INTEGER NOT NULL, at INTEGER NOT NULL, pack INTEGER, slot INTEGER);
+    CREATE UNIQUE INDEX errors_uuid ON errors(uuid);
+    CREATE INDEX errors_issue ON errors(issue, id);
+    CREATE TABLE loose(issue INTEGER NOT NULL, error INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(issue, error)) WITHOUT ROWID;
+    CREATE TABLE packs(id INTEGER PRIMARY KEY, issue INTEGER NOT NULL, body BLOB NOT NULL);
+    CREATE TABLE people(name TEXT NOT NULL, error INTEGER NOT NULL, PRIMARY KEY(name, error)) WITHOUT ROWID;
+    CREATE TABLE hours(issue INTEGER NOT NULL, hour INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(issue, hour)) WITHOUT ROWID;
+    """
+
+pub struct WrongFormat { found: i64 }
+
+/// What is stored can't be unpacked again.
+pub struct Damaged {}
+
+fn expand(body: [u8], first: std.compress.zstd.Dict, most: u64) -> Vec<u8> fails { Damaged } {
+    std.compress.zstd.decompress_with_dict(body, first, most) ?? fail Damaged {}
+}
+
+pub fn initialize() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
+    let found = sql.sqlite.Sqlite.pragma_i64("user_version")?
+    if found == FORMAT { return }
+    if found != 0 { fail WrongFormat { found } }
+    sql.exec_script("BEGIN;$SCHEMA;PRAGMA user_version = $FORMAT;COMMIT")?
+}
+
+/// An issue that is being written to.
+struct Open {
+    first: std.compress.zstd.Dict
+    loose: u64
+}
+
+/// Belongs to the one task that writes.
+pub struct Writer { open: Map<i64, Open> }
+
+pub fn Writer.new() -> Writer { Writer { open: Map.new() } }
+
+/// After a transaction that failed, what it had put in memory is not in the database.
+pub fn Writer.forget(mut w: Writer) { w.open.clear() }
+
+@derive(Copy, Eq, Show)
+pub enum Saved {
+    /// The first of its kind.
+    New
+    Again
+    /// Its issue was resolved.
+    CameBack
+    /// It was here already, so nothing was stored.
+    Known
+}
+
+pub struct Arrival {
+    project: i64
+    report: Report
+    body: Vec<u8>
+}
+
+@derive(sql.Row, Copy)
+struct Found {
+    id: i64
+    resolved: Option<i64>
+}
+
+@derive(sql.Row)
+struct Body { body: Vec<u8> }
+
+@derive(sql.Row)
+struct LooseRow {
+    error: i64
+    body: Vec<u8>
+}
+
+pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
+    let report = arrival.report
+    let uuid = report.uuid
+    if tx.scalar_opt<i64>(sql"SELECT id FROM errors WHERE uuid = $uuid")?.is_some() { return .Known }
+    let project = arrival.project
+    let fingerprint = report.fingerprint
+    let found = tx.query_opt<Found>(sql"SELECT id, resolved FROM issues WHERE project = $project AND fingerprint = $fingerprint")?
+    let saved = Saved.Again
+    let issue: i64 = if found is .Some(known) {
+        let id = known.id
+        // The newest error speaks for the issue in lists.
+        let _ = tx.exec(sql"UPDATE issues SET count = count + 1, last_seen = $now, title = ${report.title}, message = ${report.message}, place = ${report.place}, level = ${report.level} WHERE id = $id")?
+        if known.resolved.is_some() {
+            let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = $now WHERE id = $id")?
+            saved = .CameBack
+        }
+        w.open_issue(tx, id)?
+        id
+    } else {
+        saved = .New
+        let first = std.compress.zstd.compress(arrival.body)
+        let id = tx.scalar<i64>(
+            sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count, first) VALUES($project, $fingerprint, ${report.title}, ${report.message}, ${report.place}, ${report.level}, $now, $now, 1, $first) RETURNING id",
+        )?
+        w.make_room()
+        w.open.insert(id, Open { first: std.compress.zstd.Dict.raw_content(arrival.body), loose: 0 })
+        id
+    }
+    let error = tx.scalar<i64>(sql"INSERT INTO errors(uuid, issue, at) VALUES($uuid, $issue, $now) RETURNING id")?
+    for name in report.people { let _ = tx.exec(sql"INSERT INTO people(name, error) VALUES($name, $error)")? }
+    let hour = now / HOUR
+    let _ = tx.exec(sql"INSERT INTO hours(issue, hour, count) VALUES($issue, $hour, 1) ON CONFLICT(issue, hour) DO UPDATE SET count = count + 1")?
+    let .Some(open) = w.open.get_view(issue) else { fail sql.Error.Internal }
+    let body = std.compress.zstd.compress_with_dict(arrival.body, open.first)
+    let _ = tx.exec(sql"INSERT INTO loose(issue, error, body) VALUES($issue, $error, $body)")?
+    w.count_loose(tx, issue)?
+    saved
+}
+
+fn Writer.make_room(mut w: Writer) { if w.open.len() >= MAX_OPEN { w.open.clear() } }
+
+fn Writer.open_issue(mut w: Writer, tx: sql.Tx, id: i64) needs { sql.Db } fails { sql.Error, Damaged } {
+    if w.open.contains(id) { return }
+    w.make_room()
+    let first = first_of(tx, id)?
+    let loose = tx.scalar<i64>(sql"SELECT COUNT(*) FROM loose WHERE issue = $id")?.to_u64()
+    w.open.insert(id, Open { first, loose })
+}
+
+fn Writer.count_loose(mut w: Writer, tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error, Damaged } {
+    let .Some(open) = w.open.remove(issue) else { return }
+    open.loose += 1
+    if open.loose >= PACK {
+        pack(tx, issue, open.first)?
+        open.loose = 0
+    }
+    w.open.insert(issue, open)
+}
+
+/// Writes an issue's loose errors again as one compressed block. Each one follows its length.
+fn pack(tx: sql.Tx, issue: i64, first: std.compress.zstd.Dict) needs { sql.Db } fails { sql.Error, Damaged } {
+    let rows = tx.query_as<LooseRow>(sql"SELECT error, body FROM loose WHERE issue = $issue ORDER BY error")?
+    let joined = std.bytes.Bytes.new()
+    for row in rows {
+        let error = expand(row.body, first, MAX_ERROR)?
+        joined.push_u32_le(error.len().to_u32())
+        joined.push_bytes(error)
+    }
+    let body = std.compress.zstd.compress_with_dict_options(joined, first, .{ window_log: 22 })
+    let id = tx.scalar<i64>(sql"INSERT INTO packs(issue, body) VALUES($issue, $body) RETURNING id")?
+    let slot: i64 = 0
+    for row in rows {
+        let _ = tx.exec(sql"UPDATE errors SET pack = $id, slot = $slot WHERE id = ${row.error}")?
+        slot += 1
+    }
+    let _ = tx.exec(sql"DELETE FROM loose WHERE issue = $issue")?
+}
+
+fn first_of(tx: sql.Tx, issue: i64) -> std.compress.zstd.Dict needs { sql.Db } fails { sql.Error, Damaged } {
+    let row = tx.query_one<Body>(sql"SELECT first AS body FROM issues WHERE id = $issue")?
+    let first = std.compress.zstd.decompress(row.body, MAX_ERROR) ?? fail Damaged {}
+    std.compress.zstd.Dict.raw_content(first)
+}
+
+@derive(sql.Row, Copy)
+struct Place {
+    issue: i64
+    pack: Option<i64>
+    slot: Option<i64>
+}
+
+/// The error exactly as it was sent.
+pub fn read_error(id: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error, Damaged } {
+    // One transaction, or the error could move into a pack between two reads.
+    sql.tx_with(.ReadOnly) { mut tx: sql.Tx =>
+        let .Some(place) = tx.query_opt<Place>(sql"SELECT issue, pack, slot FROM errors WHERE id = $id")? else { return .None }
+        let issue = place.issue
+        let first = first_of(tx, issue)?
+        if place.pack is .Some(pack) {
+            let row = tx.query_one<Body>(sql"SELECT body FROM packs WHERE id = $pack")?
+            unpack(expand(row.body, first, MAX_PACK)?, (place.slot ?? 0).to_u64())
+        } else {
+            let row = tx.query_one<Body>(sql"SELECT body FROM loose WHERE issue = $issue AND error = $id")?
+            .Some(expand(row.body, first, MAX_ERROR)?)
+        }
+    }?
+}
+
+fn unpack(joined: [u8], slot: u64) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    let left = slot
+    while at + 4 <= joined.len() {
+        let len = std.bytes.load_u32_le(joined, at).to_u64()
+        let end = at + 4 + len
+        if end > joined.len() { return .None }
+        if left == 0 { return .Some(std.slice.to_vec(joined[at + 4..end])) }
+        left -= 1
+        at = end
+    }
+    .None
+}

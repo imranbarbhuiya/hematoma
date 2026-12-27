@@ -1,0 +1,198 @@
+namespace hematoma.app
+
+const ENVELOPE: u32 = 1
+const STORE: u32 = 2
+const REPORT: u32 = 3
+const PREFLIGHT: u32 = 4
+const LOGIN: u32 = 5
+const LOGOUT: u32 = 6
+const PROJECTS: u32 = 7
+const ADD_PROJECT: u32 = 8
+const ISSUES: u32 = 9
+const ISSUE: u32 = 10
+const RESOLVE: u32 = 11
+const REOPEN: u32 = 12
+const ERROR: u32 = 13
+const SEARCH: u32 = 14
+const PAGE: u32 = 20
+const SCRIPT: u32 = 21
+const STYLE: u32 = 22
+const HEALTH: u32 = 23
+
+const DAY_MS: i64 = 24 * 3_600_000
+
+/// Every request runs on a worker, because nearly all of them read or write the database.
+pub layer Routes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let small = http.BodyPlan.Worker { max_bytes: .Some(16_384) }
+        let large = http.BodyPlan.Worker { max_bytes: .Some(hematoma.core.MAX_ERROR) }
+        // Each route needs a number of its own. Those of the same kind differ by hundreds.
+        for (path, id, more) in [
+            ("/api/{project}/envelope/", ENVELOPE, 100u32),
+            ("/api/{project}/envelope", ENVELOPE, 200),
+            ("/api/{project}/store/", STORE, 300),
+            ("/api/{project}/store", STORE, 400),
+        ] {
+            b.add_with_plan(.Post, path, id + more, large)?
+            b.add_with_plan(.Options, path, PREFLIGHT + more, small)?
+        }
+        b.add_with_plan(.Post, "/v1/errors", REPORT, large)?
+        b.add_with_plan(.Options, "/v1/errors", PREFLIGHT, small)?
+        b.add_with_plan(.Post, "/v1/login", LOGIN, small)?
+        b.add_with_plan(.Post, "/v1/logout", LOGOUT, small)?
+        b.add_with_plan(.Get, "/v1/projects", PROJECTS, small)?
+        b.add_with_plan(.Post, "/v1/projects", ADD_PROJECT, small)?
+        b.add_with_plan(.Get, "/v1/issues", ISSUES, small)?
+        b.add_with_plan(.Get, "/v1/issues/{id}", ISSUE, small)?
+        b.add_with_plan(.Post, "/v1/issues/{id}/resolve", RESOLVE, small)?
+        b.add_with_plan(.Post, "/v1/issues/{id}/reopen", REOPEN, small)?
+        b.add_with_plan(.Get, "/v1/errors/{id}", ERROR, small)?
+        b.add_with_plan(.Get, "/v1/search", SEARCH, small)?
+        b.add_with_plan(.Get, "/", PAGE, small)?
+        b.add_with_plan(.Get, "/app.js", SCRIPT, small)?
+        b.add_with_plan(.Get, "/app.css", STYLE, small)?
+        b.add_with_plan(.Get, "/health", HEALTH, small)?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(missing()) }
+    /// Browsers send errors from any site, and must be able to read every answer to that.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let kind = meta.route_id % 100
+        if kind < ENVELOPE || kind > PREFLIGHT { return }
+        for (name, value) in [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Headers", "authorization, content-encoding, content-type, x-sentry-auth"),
+            ("Access-Control-Allow-Methods", "POST"),
+            ("Access-Control-Max-Age", "86400"),
+        ] { let _ = head.headers.set(name, value) ?? () }
+    }
+}
+
+/// What a request comes to: an answer, or something to write first.
+enum Next {
+    Reply(http.Response)
+    Change(Change)
+}
+
+fn answer(access: Access, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
+{
+    match route {
+        ENVELOPE | STORE | REPORT => take_errors(route, req)?,
+        PREFLIGHT => .Reply(http.Response.no_content()),
+        PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8")),
+        SCRIPT => .Reply(asset(APP_JS, "text/javascript; charset=utf-8")),
+        STYLE => .Reply(asset(APP_CSS, "text/css; charset=utf-8")),
+        HEALTH => {
+            let _ = sql"SELECT 1".scalar<i64>()?
+            .Reply(http.Response.text(200, "ok"))
+        },
+        LOGIN => .Reply(login(access, req)),
+        LOGOUT => .Reply(http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")),
+        _ => if may_enter(access, req, now_ms()) { manage(route, req)? } else { .Reply(refused(401, "Log in first")) },
+    }
+}
+
+fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
+{
+    let id = std.num.parse_i64(req.param(0) ?? "0") ?? 0
+    .Reply(match route {
+        PROJECTS => http.Response.json(200, hematoma.core.list_projects()?),
+        ADD_PROJECT => {
+            let name = field(req, "name").trim()
+            if name.is_empty() || name.len() > 100 { return .Reply(refused(400, "A project needs a name of at most 100 characters")) }
+            let random = std.sys.Random.bytes(16) ?? return .Reply(busy())
+            return .Change(.AddProject { name, key: std.enc.hex_str(random) })
+        },
+        ISSUES => {
+            let filter = hematoma.core.IssueFilter {
+                project: number(req, "project"),
+                resolved: query(req, "resolved") == "true",
+                words: query(req, "words"),
+                before: number(req, "before"),
+                before_id: number(req, "before_id"),
+            }
+            http.Response.json(200, hematoma.core.list_issues(filter, now_ms() - DAY_MS)?)
+        },
+        ISSUE => {
+            let .Some(issue) = hematoma.core.read_issue(id, now_ms() - 14 * DAY_MS)? else { return .Reply(missing()) }
+            http.Response.json(200, IssueAnswer { issue, newest: hematoma.core.newest_error(id)? })
+        },
+        RESOLVE | REOPEN => return .Change(.Resolve { issue: id, resolved: route == RESOLVE }),
+        ERROR => {
+            let .Some(info) = hematoma.core.error_info(id)? else { return .Reply(missing()) }
+            let .Some(body) = hematoma.core.read_error(id)? else { return .Reply(missing()) }
+            // The error is JSON already, exactly as it was sent.
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"info\":")
+            out.push_str(std.json.encode(info))
+            out.push_str(",\"error\":")
+            out.push_bytes(body)
+            out.push_byte('}')
+            http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("application/json")
+        },
+        SEARCH => http.Response.json(200, hematoma.core.find_errors(query(req, "for"), number(req, "before"))?),
+        _ => missing(),
+    })
+}
+
+fn missing() -> http.Response { refused(404, "There is no such thing") }
+
+@derive(std.Json)
+struct IssueAnswer {
+    issue: hematoma.core.Listed
+    newest: Option<i64>
+}
+
+@derive(std.Json)
+struct Taken { id: str }
+
+fn take_errors(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(project) = hematoma.core.project_of(project_key(req))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
+    if route != REPORT && req.param(0) != .Some("$project") { return .Reply(refused(401, "The key belongs to another project")) }
+    let arrivals: Vec<hematoma.core.Arrival> = []
+    try {
+        let body = unpack(req.body_bytes(), req.header("content-encoding") ?? "")?
+        let whole: Vec<(u64, u64)> = [(0, body.len())]
+        for (from, to) in if route == ENVELOPE { errors_in(body)? } else { whole } {
+            if to - from > hematoma.core.MAX_ERROR { fail Refusal.TooLarge }
+            let error = body.slice(from, to)
+            let report = hematoma.core.read_report(error)?
+            if report.uuid.is_empty() { report.uuid = std.sys.Random.bytes(16) ?? return .Reply(busy()) }
+            arrivals.push(hematoma.core.Arrival { project, report, body: error })
+        }
+    } catch {
+        std.json.Bad { .. } => return .Reply(refused(400, "An error must be one JSON object")),
+        Refusal.TooLarge => return .Reply(refused(413, "An error can be at most 1 MiB")),
+        Refusal.BadBody { why } => return .Reply(refused(400, why)),
+        Refusal.BadEncoding { name } => return .Reply(refused(415, "The encoding $name is not supported")),
+    }
+    // Sessions, traces and the like are not kept, and the SDK need not know.
+    if arrivals.is_empty() { return .Reply(http.Response.json(200, Taken { id: "" })) }
+    .Change(.Save { id: std.enc.hex_str(arrivals[0].report.uuid), arrivals })
+}
+
+fn login(access: Access, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    if !from_own_page(access, req) { return refused(403, "Another site sent this") }
+    if !is_password(access.password, field(req, "password")) { return refused(401, "That is not the password") }
+    let secure = if (req.header("x-forwarded-proto") ?? "") == "https" { "; Secure" } else { "" }
+    let session = new_session(access.password, now_ms())
+    http.Response.no_content().with_header("Set-Cookie", "hematoma=$session; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; SameSite=Strict$secure")
+}
+
+@derive(std.Json)
+struct Refused { error: str }
+
+fn refused(status: u16, why: str) -> http.Response { http.Response.json(status, Refused { error: why.clone() }) }
+
+/// Errors hold text that strangers wrote, so the page may run and load only its own files.
+fn asset(text: str, kind: str) -> http.Response {
+    http.Response.text(200, text.clone())
+        .with_content_type(kind)
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-cache")
+}
+
+fn field(req: http.Request, name: str) -> str { std.json.Cursor.new(req.body_bytes()).str_or(name, "") ?? "" }
+
+fn number(req: http.Request, name: str) -> i64 { std.num.parse_i64(query(req, name)) ?? 0 }

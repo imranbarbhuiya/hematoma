@@ -1,0 +1,84 @@
+namespace hematoma.app
+
+// The HTTP package's own workers can't use the database, so these take their place. The reactor puts a
+// request in line, a worker reads it, and whoever knows the answer completes the job.
+
+/// The request to answer, and how to wake the server once it is.
+struct Job {
+    ticket: http.OffloadJob<http.Outcome>
+    server: http.ServerHandle
+}
+
+fn Job.answer(move job: Job, move response: http.Response) {
+    let Job { ticket, server } = move job
+    let _ = ticket.complete(.Reply(move response))
+    server.wake()
+    server.release()
+}
+
+struct Asked {
+    route: u32
+    req: http.Request
+    job: Job
+}
+
+/// Requests that can wait for an answer at once.
+const WAITING: u64 = 512
+
+layer Lane(jobs: view http.OffloadQueue<http.Outcome>, line: view std.sync.Channel<Asked>, server: view http.ServerHandle): http.WorkerLane {
+    let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { jobs.is_closed() }
+    fn max_response_bytes() -> u64 { 16_777_216 }
+    fn in_flight() -> u64 { jobs.in_flight() }
+
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        owner.compare_exchange(0, id, .AcqRel, .Acquire).1
+    }
+
+    fn release_reactor(id: u64) { if owner.load(.Acquire) == id { jobs.close() } }
+
+    fn try_submit(_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let ticket = jobs.try_submit(conn) catch { full => return .Err((full, move req)) }
+        let asked = Asked { route: meta.route_id % 100, req, job: Job { ticket, server: server.share() } }
+        match line.try_send(move asked) {
+            .Ok(_) => (),
+            .Err(refused) => {
+                match move refused { .Full(back) | .Closed(back) => turn_away(move back) }
+            },
+        }
+        .Ok(())
+    }
+
+    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { jobs.drain_into(mut out) }
+}
+
+fn turn_away(move asked: Asked) {
+    let Asked { job, .. } = move asked
+    job.answer(busy())
+}
+
+fn busy() -> http.Response { refused(503, "The server is busy").with_header("Retry-After", "1") }
+
+fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, access: Access) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while true {
+        let asked = line.recv() catch { std.sync.ChannelClosed {} => return }
+        let Asked { route, req, job } = move asked
+        let next = answer(access, route, req) catch {
+            hematoma.core.Damaged {} => .Reply(refused(500, "The stored error is damaged")),
+            e => {
+                std.sys.Stdio.eprintln("Could not read the database: $e")
+                .Reply(refused(503, "The database can't be read"))
+            },
+        }
+        match move next {
+            .Reply(response) => job.answer(move response),
+            .Change(change) => match move writes.try_send(Write { change, job }) {
+                .Ok(_) => (),
+                .Err(back) => match move back { .Full(write) | .Closed(write) => turn_back(move write) },
+            },
+        }
+    }
+}

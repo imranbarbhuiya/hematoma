@@ -1,0 +1,35 @@
+namespace hematoma.app
+
+fn events(envelope: str) -> Vec<str> fails { Refusal } {
+    let found: Vec<str> = []
+    for (from, to) in errors_in(envelope)? { found.push(envelope[from..to].clone()) }
+    found
+}
+
+test "takes the errors out of an envelope" {
+    assert events("{}\n{\"type\":\"event\"}\n{\"a\":1}\n")? == ["{\"a\":1}"]
+    assert events("{}\n{\"type\":\"event\",\"length\":7}\n{\"a\":1}")? == ["{\"a\":1}"]
+    assert events("{}\n{\"type\":\"attachment\",\"length\":3}\n\n\nx\n{\"type\":\"event\"}\n{}")? == ["{}"]
+    assert events("{}\n{\"type\":\"session\"}\n{}\n")? == []
+    assert events("{}")? == []
+    assert events("")? == []
+}
+
+test "refuses a broken envelope" {
+    for bad in ["{}\nnot json\n{}", "{}\n{\"type\":\"event\",\"length\":99}\n{}", "{}\n{\"type\":\"event\",\"length\":18446744073709551615}\n{}", "{}\n{\"type\":\"event\",\"length\":-1}\n{}"] {
+        assert (try errors_in(bad)).is_err()
+    }
+}
+
+test "unpacks what the SDKs send, up to a limit" {
+    let body = "hello ".repeat(100)
+    assert unpack(std.compress.gzip.compress(body), "gzip")? == std.bytes.of_str(body)
+    assert unpack(std.compress.zstd.compress(body), "ZSTD")? == std.bytes.of_str(body)
+    assert unpack(body, "")? == std.bytes.of_str(body)
+    let bomb = std.compress.gzip.compress(Vec.filled<u8>(MAX_UNPACKED + 1, 0))
+    assert (try unpack(bomb, "gzip")) is .Err(.TooLarge)
+    assert (try unpack("junk", "gzip")).is_err()
+    assert (try unpack("junk", "br")).is_err()
+    assert (try unpack("junk", "deflate")).is_err()
+    assert (try unpack("junk", "lzma")) is .Err(.BadEncoding { .. })
+}

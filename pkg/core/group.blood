@@ -1,0 +1,129 @@
+namespace hematoma.core
+
+/// Errors belong together when their types and their own code match. Line numbers and values are left
+/// out, so a release that moves the code, or another customer's id, does not make a new issue.
+fn fingerprint(root: std.json.Cursor, plain: bool) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    if !chosen_key(root, plain, mut key) { default_key(root, plain, mut key) }
+    let hash = std.crypto.sha256(key)
+    let id: Vec<u8> = []
+    for i in 0..16 { id.push(hash[i]) }
+    id
+}
+
+fn default_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) {
+    if plain { plain_key(root, mut key) } else { exception_key(root, mut key) }
+}
+
+/// An app can choose: `fingerprint` of the Sentry SDKs, or `group` in Hematoma's own format.
+fn chosen_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) -> bool {
+    let group = text(root, "group")
+    if !group.is_empty() {
+        add(mut key, "chosen")
+        add(mut key, group)
+        return true
+    }
+    let .Some(parts) = list(root, "fingerprint") else { return false }
+    let all = parts
+    let found = false
+    while next(mut all) is .Some(part) {
+        let name = part.as_str() ?? continue
+        if !found { add(mut key, "chosen") }
+        found = true
+        if name.replace(" ", "") == "{{default}}" { default_key(root, plain, mut key) } else { add(mut key, name) }
+    }
+    found
+}
+
+fn exception_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
+    let framed = false
+    let any = false
+    if list(root, "exception") is .Some(found) {
+        let all = found
+        while next(mut all) is .Some(exception) {
+            any = true
+            add(mut key, text(exception, "type"))
+            if frames_key(exception, mut key) { framed = true }
+        }
+    }
+    if framed { return }
+    if any {
+        // Without a stack the message is all there is to tell them apart.
+        let (_, message, _) = heading(root)
+        add(mut key, steady(message))
+        return
+    }
+    add(mut key, "message")
+    add(mut key, text(root, "logger"))
+    // The template before its values were filled in, if the app logs that way.
+    if part(root, "logentry") is .Some(entry) { add(mut key, steady(or(text(entry, "message"), text(entry, "formatted")))) }
+}
+
+/// The app's own frames, or all of them if none is marked as its own.
+fn frames_key(exception: std.json.Cursor, mut key: std.bytes.Bytes) -> bool {
+    let .Some(found) = frames(exception) else { return false }
+    let own = false
+    let look = found
+    while next(mut look) is .Some(frame) { if is_own(frame) { own = true } }
+    let all = found
+    let last = ""
+    let any = false
+    while next(mut all) is .Some(frame) {
+        if own && !is_own(frame) { continue }
+        let line = "${steady(or(text(frame, "module"), text(frame, "filename")))} ${text(frame, "function")} ${text(frame, "context_line").trim()}"
+        any = true
+        // How deep a function called itself differs from error to error.
+        if line == last { continue }
+        add(mut key, line)
+        last = line
+    }
+    any
+}
+
+fn plain_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
+    add(mut key, "plain")
+    add(mut key, text(root, "type"))
+    let stack = text(root, "stack")
+    if stack.trim().is_empty() {
+        add(mut key, steady(text(root, "message")))
+        return
+    }
+    let lines = stack.lines()
+    // Frames are indented in nearly every language. The other lines repeat the message.
+    let indented = lines.any { line => line.starts_with(" ") || line.starts_with("\t") }
+    for line in lines {
+        if !indented || line.starts_with(" ") || line.starts_with("\t") { add(mut key, steady(line)) }
+    }
+}
+
+/// Each part ends with a byte that no JSON text can hold unescaped, so parts can't run together.
+fn add(mut key: std.bytes.Bytes, s: str) {
+    key.push_str(s)
+    key.push_byte(0)
+}
+
+/// Replaces every word that has a digit in it: ids, amounts, times, addresses and hashes in file names.
+fn steady(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < s.len() {
+        let to = from
+        let digit = false
+        while to < s.len() && is_word(s.byte(to)) {
+            if s.byte(to) >= '0' && s.byte(to) <= '9' { digit = true }
+            to += 1
+        }
+        if to == from {
+            out.push_byte(s.byte(from))
+            from += 1
+            continue
+        }
+        if digit { out.push_byte('#') } else { out.push_str(s[from..to]) }
+        from = to
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}

@@ -1,0 +1,23 @@
+namespace hematoma.app
+
+test "a session ends, and does not outlive its password" {
+    let session = new_session("correct horse battery", 1_000)
+    assert is_session("correct horse battery", session, 1_001)
+    assert !is_session("correct horse battery", session, 1_000 + SESSION_MS)
+    assert !is_session("another password", session, 1_001)
+    let longer = "9${session}"
+    assert !is_session("correct horse battery", longer, 1_001)
+    for bad in ["", ".", "5", "x.y", "99999999999999999999.aa"] { assert !is_session("correct horse battery", bad, 0) }
+}
+
+test "no password never matches" {
+    assert !is_password("", "")
+    assert is_password("correct horse battery", "correct horse battery")
+    assert !is_password("correct horse battery", "correct horse")
+}
+
+test "reads cookies" {
+    assert cookie("a=1; hematoma=5.ab; b=2", "hematoma") == "5.ab"
+    assert cookie("nothematoma=5", "hematoma") == ""
+    assert cookie("", "hematoma") == ""
+}

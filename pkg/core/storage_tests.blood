@@ -1,0 +1,86 @@
+namespace hematoma.core
+
+fn sample(n: u64, kind: str = "TypeError") -> str {
+    let id = "${100_000_000_000 + n}".repeat(3)[..32]
+    let more = "breadcrumb $n ".repeat(20)
+    r#"{"event_id":"ID","type":"KIND","message":"value N","user":{"id":N},"stack":"  at run (/app/a.js:N:1)","log":"MORE"}"#
+        .replace("ID", id).replace("KIND", kind).replace("N", "$n").replace("MORE", more)
+}
+
+fn save(mut w: Writer, body: str, now: i64 = 1_000) -> Saved needs { sql.Db } fails { sql.Error, Damaged, std.json.Bad } {
+    let arrival = Arrival { project: 1, report: read_report(body)?, body: std.bytes.of_str(body) }
+    sql.tx_write({ mut tx: sql.Tx => w.save(tx, arrival, now)? })?
+}
+
+fn count(what: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    match what {
+        "packs" => sql"SELECT COUNT(*) FROM packs".scalar<i64>()?,
+        "loose" => sql"SELECT COUNT(*) FROM loose".scalar<i64>()?,
+        _ => sql"SELECT COUNT(*) FROM errors".scalar<i64>()?,
+    }
+}
+
+test "every error comes back byte for byte, loose or packed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        initialize()?
+        let w = Writer.new()
+        // Line breaks inside an error must survive a pack.
+        for n in 0..70 { let _ = save(mut w, sample(n).replace(",", ",\n"))? }
+        for n in 0..5 { let _ = save(mut w, sample(1000 + n, "RangeError"))? }
+        assert count("packs")? == 2
+        assert count("loose")? == 6 + 5
+        for n in 0..70 {
+            let error = read_error(n.to_i64() + 1)?
+            assert error.is_some()
+            assert std.text.from_utf8(error ?? [])? == sample(n).replace(",", ",\n")
+        }
+        assert std.text.from_utf8(read_error(75)? ?? [])? == sample(1004, "RangeError")
+        assert read_error(76)?.is_none()
+    }
+}
+
+test "a writer that starts again goes on with the same packs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        initialize()?
+        let w = Writer.new()
+        for n in 0..20 { let _ = save(mut w, sample(n))? }
+        w.forget()
+        for n in 20..40 { let _ = save(mut w, sample(n))? }
+        assert count("packs")? == 1
+        assert count("loose")? == 8
+        for n in 0..40 { assert std.text.from_utf8(read_error(n.to_i64() + 1)? ?? [])? == sample(n) }
+    }
+}
+
+test "an error that is sent twice is stored once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        initialize()?
+        let w = Writer.new()
+        assert save(mut w, sample(1))? == .New
+        assert save(mut w, sample(1))? == .Known
+        assert save(mut w, sample(2))? == .Again
+        assert count("errors")? == 2
+        assert sql"SELECT count FROM issues".scalar<i64>()? == 2
+    }
+}
+
+test "a resolved issue comes back with its next error" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        initialize()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1))?
+        let _ = sql"UPDATE issues SET resolved = 5".exec()?
+        assert save(mut w, sample(2), 9)? == .CameBack
+        assert save(mut w, sample(3), 10)? == .Again
+        assert sql"SELECT came_back FROM issues WHERE resolved IS NULL".scalar<i64>()? == 9
+    }
+}
+
+test "a database of another version is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.sqlite.Sqlite.pragma_exec("user_version = 99")?
+        let refused = try { initialize()?; false } catch { WrongFormat { found } => found == 99, _ => false }
+        assert refused
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 99
+    }
+}

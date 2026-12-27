@@ -1,0 +1,85 @@
+namespace hematoma.core
+
+fn node_error(line: str, message: str, more: str = "") -> str {
+    r#"{"event_id":"0f2c4e6a8b0d1f3355779900aabbccdd","release":"shop@1","user":{"id":7,"email":"a@b.example"},"exception":{"values":[{"type":"TypeError","value":"MESSAGE","stacktrace":{"frames":[{"function":"run","module":"express","in_app":false,"lineno":1},{"function":"total","filename":"/app/cart.js","context_line":"  return cart.sum","in_app":true,"lineno":LINE}]}}]}MORE}"#
+        .replace("LINE", line).replace("MESSAGE", message).replace("MORE", more)
+}
+
+fn same(a: str, b: str) -> bool fails { std.json.Bad } { read_report(a)?.fingerprint == read_report(b)?.fingerprint }
+
+test "reads what the list and the search need" {
+    let report = read_report(node_error("5", "x is null"))?
+    assert report.title == "TypeError"
+    assert report.message == "x is null"
+    assert report.place == "total in /app/cart.js"
+    assert report.level == "error"
+    assert report.release == "shop@1"
+    assert report.people == ["7", "a@b.example"]
+    assert report.uuid.len() == 16
+    assert report.uuid[0] == 0x0f
+}
+
+test "moved code and other values stay one issue" {
+    assert same(node_error("5", "x is null"), node_error("90", "y is null"))?
+    assert !same(node_error("5", "x"), node_error("5", "x").replace("total", "refund"))?
+    assert !same(node_error("5", "x"), node_error("5", "x").replace("TypeError", "RangeError"))?
+    assert !same(node_error("5", "x"), node_error("5", "x").replace("cart.sum", "cart.tax"))?
+}
+
+test "the app can choose its own groups" {
+    let a = r#","fingerprint":["payments"]"#
+    assert same(node_error("5", "x", a), node_error("5", "x", a).replace("total", "refund"))?
+    let b = r#","fingerprint":["{{ default }}","eu"]"#
+    assert !same(node_error("5", "x", b), node_error("5", "x"))?
+    assert !same(node_error("5", "x", b), node_error("5", "x", b).replace("total", "refund"))?
+}
+
+test "recursion of any depth is one issue" {
+    let once = r#"{"exception":[{"type":"E","stacktrace":{"frames":[{"function":"f","filename":"a.py"}]}}]}"#
+    let twice = r#"{"exception":[{"type":"E","stacktrace":{"frames":[{"function":"f","filename":"a.py"},{"function":"f","filename":"a.py"}]}}]}"#
+    assert same(once, twice)?
+}
+
+test "errors without a stack are told apart by the words of their message" {
+    let refused = r#"{"exception":{"values":[{"type":"E","value":"card ch_9f3a declined after 20 ms"}]}}"#
+    assert same(refused, refused.replace("ch_9f3a", "ch_77b1").replace("20", "31"))?
+    assert !same(refused, refused.replace("declined", "expired"))?
+}
+
+test "Hematoma's own format" {
+    let js = r#"{"type":"TypeError","message":"no 5","user":"kim","stack":"TypeError: no 5\n    at total (/app/cart.js:5:3)"}"#
+    let report = read_report(js)?
+    assert report.title == "TypeError"
+    assert report.message == "no 5"
+    assert report.people == ["kim"]
+    assert report.uuid.is_empty()
+    assert same(js, js.replace("no 5", "not at all").replace("5:3", "88:1"))?
+    assert !same(js, js.replace("at total", "at refund"))?
+    assert read_report(r#"{"message":"disk full"}"#)?.title == "disk full"
+}
+
+test "odd parts are left out and the error is kept" {
+    for body in [
+        "{}",
+        r#"{"exception":5}"#,
+        r#"{"exception":{"values":null}}"#,
+        r#"{"exception":[null,7,{"type":{},"value":[],"stacktrace":"x"}]}"#,
+        r#"{"exception":[{"type":"E","stacktrace":{"frames":[null,{"in_app":"yes","function":3}]}}],"user":[],"fingerprint":{}}"#,
+        r#"{"logentry":[],"level":null,"event_id":"zz"}"#,
+    ] {
+        assert !read_report(body)?.title.is_empty()
+    }
+}
+
+test "what is not one JSON object is refused" {
+    for body in ["", "[]", "5", "{", "{} {}", r#"{"a":}"#, r#"{"exception":{"values":[{]}}"#] {
+        assert (try read_report(body)).is_err()
+    }
+}
+
+test "long text is cut between characters" {
+    let long = "é".repeat(500)
+    let cut = read_report(r#"{"message":"TEXT"}"#.replace("TEXT", long))?.title
+    assert cut.len() <= 404
+    assert cut.ends_with("é…")
+}

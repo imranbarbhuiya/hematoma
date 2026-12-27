@@ -1,0 +1,118 @@
+namespace hematoma.app
+
+const USAGE: str = """
+    hematoma [--data FILE] [--address IPV4] [--port PORT]
+
+    Keeps every error in one file. FILE is ./hematoma.db, and the server listens on 127.0.0.1:7718.
+    Set HEMATOMA_PASSWORD, of at least 12 characters, to listen on another address.
+    """
+
+/// Each worker has its own connection to read with.
+const READERS: u64 = 4
+
+struct Options {
+    data: str = "./hematoma.db"
+    address: str = "127.0.0.1"
+    port: u16 = 7718
+    help: bool = false
+}
+
+struct Stop { why: str }
+
+fn read_options(args: Vec<str>) -> Options fails { Stop } {
+    let options = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        if name == "--help" || name == "-h" {
+            options.help = true
+            return options
+        }
+        if name != "--data" && name != "--address" && name != "--port" { fail Stop { why: "There is no option $name. Try --help" } }
+        let .Some(value) = args.get_cloned(i + 1) else { fail Stop { why: "$name needs a value" } }
+        match name {
+            "--data" => { options.data = value },
+            "--address" => { options.address = value },
+            _ => {
+                let port = std.num.parse_u64(value) ?? 65_536
+                if port > 65_535 { fail Stop { why: "$value is not a port" } }
+                options.port = port.to_u16()
+            },
+        }
+        i += 2
+    }
+    options
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            let options = read_options(std.os.args())?
+            if options.help { std.sys.Stdio.write_out(USAGE)? } else { start(options, std.sys.Env.var("HEMATOMA_PASSWORD") ?? "")? }
+            0
+        } catch {
+            Stop { why } => { std.sys.Stdio.eprintln(why); 1 },
+            hematoma.core.WrongFormat { found } => { std.sys.Stdio.eprintln("The database has format $found. This version reads format ${hematoma.core.FORMAT}"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error: $kind $path"); 1 },
+            _ => { std.sys.Stdio.eprintln("The database can't be used"); 1 },
+        }
+    }
+}
+
+fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks } fails { Stop, hematoma.core.WrongFormat, std.sys.IoError, sql.Error } {
+    let address = std.sys.Ipv4Addr.parse(options.address) ?? fail Stop { why: "${options.address} is not an IPv4 address" }
+    if password.is_empty() && address.bits() != http.LOOPBACK { fail Stop { why: "Set HEMATOMA_PASSWORD to listen on an address that others can reach" } }
+    if !password.is_empty() && password.len() < SHORTEST_PASSWORD { fail Stop { why: "HEMATOMA_PASSWORD needs at least $SHORTEST_PASSWORD characters" } }
+    // SQLite locks single writes. This lock keeps a second server off the same file.
+    let lock = std.sys.Fs.open("${options.data}.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail Stop { why: "Another Hematoma uses ${options.data}" }
+    // The errors are private, whatever the umask says.
+    std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(options.data), .ReadWriteCreate, 0o600)?)
+    provide { sql.sqlite.Open(options.data, .{ readers: READERS }) } {
+        // A saved error survives a power cut.
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        if std.os.target() is .MacOs { sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")? }
+        hematoma.core.initialize()?
+        serve(Access { password: password.clone(), port: options.port }, address.bits())?
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    }
+}
+
+fn serve(access: Access, address: u32) needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Before any thread starts, so that all of them leave the signals to this one.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let writes = std.sync.Channel.new<Write>(WAITING)
+    defer { writes.close_drain { move write => turn_back(move write) } }
+    let line = std.sync.Channel.new<Asked>(WAITING)
+    defer { line.close_drain { move asked => turn_away(move asked) } }
+    let jobs = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: WAITING, retry_after_secs: .Some(1) })
+    defer jobs.release()
+    let (server, handle) = http.BoundServer.bind(.{
+        addr: address, port: access.port, max_conns: 1024,
+        config: .{ max_body: hematoma.core.MAX_ERROR, read_progress_ms: 15_000, queue_at_cap: true },
+    })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("Hematoma is on http://${std.sys.Ipv4Addr.from_bits(address).text()}:${access.port}")
+    scope {
+        let writer = fork { write_loop(writes) }
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..READERS {
+            let worker = fork { work_loop(line, writes, access) }
+            workers.push_linear(move worker)
+        }
+        // In this order when it stops: the server has drained, then the workers, then the last commit.
+        defer {
+            line.close()
+            for worker in move workers { worker.join_ok() }
+            writes.close()
+            writer.join_ok()
+        }
+        provide { Routes, Lane(jobs, line, handle), http.SseHub.None, http.PipeLane.None, http.Ticker.None } {
+            // A test compiles the routes, so they can't clash here.
+            server.run_on_signals(signals) catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, conflict => { std.sys.Stdio.eprintln("$conflict") } }
+        }
+    }
+}

@@ -1,0 +1,133 @@
+namespace hematoma.core
+
+/// What Hematoma reads from an error. The error itself is stored as it was sent.
+pub struct Report {
+    /// The sender's own id for it, so that sending it again stores nothing.
+    pub uuid: Vec<u8>
+    /// Errors with the same one are the same issue.
+    pub fingerprint: Vec<u8>
+    pub title: str
+    pub message: str
+    pub place: str
+    pub level: str
+    pub release: str
+    pub environment: str
+    /// How to find the errors of one person: their id and email address.
+    pub people: Vec<str>
+}
+
+const LONGEST: u64 = 400
+
+/// Everything after this is lenient. A part with an odd shape is left out, and the error is kept.
+pub fn read_report(body: [u8]) -> Report fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let end = root
+    end.skip_value()?
+    if !end.at_end() || !(root.kind()? is .Object) { fail std.json.Bad { at: end.offset(), expected: "one JSON object", found: .Other } }
+    let plain = part(root, "exception") is .None && part(root, "logentry") is .None
+    let (title, message, place) = if plain { plain_heading(root) } else { heading(root) }
+    Report {
+        uuid: uuid_of(text(root, "event_id")) ?? [],
+        fingerprint: fingerprint(root, plain),
+        title: short(title),
+        message: short(message),
+        place: short(place),
+        level: short(or(text(root, "level"), "error")),
+        release: short(text(root, "release")),
+        environment: short(text(root, "environment")),
+        people: people(root),
+    }
+}
+
+fn part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { c.opt_field(key) ?? .None }
+
+fn next(mut c: std.json.Cursor) -> Option<std.json.Cursor> { c.next_elem() ?? .None }
+
+/// A string, or a number as text: user ids are often numbers.
+fn text(c: std.json.Cursor, key: str) -> str {
+    let .Some(value) = part(c, key) else { return "" }
+    match value.kind() ?? .Null {
+        .Str => value.as_str() ?? "",
+        .Number => std.text.from_utf8_lossy(value.raw() ?? []),
+        _ => "",
+    }
+}
+
+fn or(first: str, second: str) -> str { if first.is_empty() { second.clone() } else { first.clone() } }
+
+/// At most 400 bytes, whole characters, one line.
+fn short(s: str) -> str {
+    let line = s.trim().replace("\n", " ")
+    if line.len() <= LONGEST { line } else { "${line[..line.floor_char_boundary(LONGEST)]}…" }
+}
+
+/// The Sentry SDKs send a list either as it is or inside `values`.
+fn list(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let .Some(found) = part(c, key) else { return .None }
+    if (found.kind() ?? .Null) is .Array { .Some(found) } else { part(found, "values") }
+}
+
+fn frames(exception: std.json.Cursor) -> Option<std.json.Cursor> {
+    let .Some(trace) = part(exception, "stacktrace") else { return .None }
+    list(trace, "frames")
+}
+
+fn is_own(frame: std.json.Cursor) -> bool { frame.bool_or("in_app", false) ?? false }
+
+/// The last exception is the one that was thrown, and its last frame is where.
+fn heading(root: std.json.Cursor) -> (str, str, str) {
+    if list(root, "exception") is .Some(found) {
+        let all = found
+        let title = ""
+        let message = ""
+        let place = ""
+        while next(mut all) is .Some(exception) {
+            title = or(text(exception, "type"), "Error")
+            message = text(exception, "value")
+            place = place_of(exception)
+        }
+        if !title.is_empty() { return (title, message, or(place, text(root, "transaction"))) }
+    }
+    let said = if part(root, "logentry") is .Some(entry) { or(text(entry, "formatted"), text(entry, "message")) } else { "" }
+    (or(said, "Error"), "", or(text(root, "transaction"), text(root, "logger")))
+}
+
+fn place_of(exception: std.json.Cursor) -> str {
+    let .Some(found) = frames(exception) else { return "" }
+    let all = found
+    let any = ""
+    let own = ""
+    while next(mut all) is .Some(frame) {
+        let place = "${or(text(frame, "function"), "?")} in ${or(text(frame, "filename"), text(frame, "module"))}"
+        if is_own(frame) { own = place } else { any = place }
+    }
+    or(own, any)
+}
+
+/// Hematoma's own format: `type`, `message` and `stack`, all optional.
+fn plain_heading(root: std.json.Cursor) -> (str, str, str) {
+    let kind = text(root, "type")
+    let message = text(root, "message")
+    let place = or(text(root, "transaction"), "")
+    if kind.is_empty() { (or(message, "Error"), "", place) } else { (kind, message, place) }
+}
+
+fn people(root: std.json.Cursor) -> Vec<str> {
+    let found: Vec<str> = []
+    if part(root, "user") is .Some(user) {
+        let names = [text(root, "user"), text(user, "id"), text(user, "email")]
+        for name in names { if !name.is_empty() && !found.contains(name) { found.push(short(name)) } }
+        if found.is_empty() {
+            let name = or(text(user, "username"), text(user, "ip_address"))
+            if !name.is_empty() { found.push(short(name)) }
+        }
+    }
+    found
+}
+
+/// Accepts 32 hex digits, with or without dashes.
+pub fn uuid_of(s: str) -> Option<Vec<u8>> {
+    let digits = s.replace("-", "")
+    if digits.len() != 32 { return .None }
+    (try std.enc.hex_decode_vec(digits)).ok()
+}
