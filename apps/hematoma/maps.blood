@@ -55,7 +55,8 @@ fn upload_maps(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Cl
             concurrency: 2,
             hashAlgorithm: "sha1",
             compression: ["gzip"],
-            accept: ["artifact_bundles", "artifact_bundles_v2"],
+            // Version 2 of `sentry-cli`, which the plugins use, uploads bundles only to a server that takes the first too.
+            accept: ["release_files", "artifact_bundles", "artifact_bundles_v2"],
         })),
         CHUNK => take_chunk(project, req),
         _ => assemble(project, req)?,

@@ -1,6 +1,6 @@
 // node http.mjs BINARY. Tests the server over HTTP.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -312,6 +312,34 @@ test('options', () => {
   assert.match(run('--compact', '--data', join(newFolder(), 'none.db'))[1], /There is no file/)
 })
 
+test('a copy that SQLite makes of a busy server has every error that was answered', async () => {
+  const folder = newFolder()
+  const [data, copy] = [join(folder, 'a.db'), join(folder, 'copy.db')]
+  const server = await start(binary, data, { args: ['--limit', '0'] })
+  const project = await addProject(server, 'shop')
+  let answered = 0
+  let busy = true
+  const senders = Array.from({ length: 8 }, async () => {
+    while (busy) {
+      assert.equal((await send(server, project, envelope(event()))).status, 200)
+      answered++
+    }
+  })
+  await pause(500)
+  const before = answered
+  // As the README says, but with the SQLite of Node, which every machine that runs this has.
+  const code = `new (require('node:sqlite').DatabaseSync)(process.argv[1]).exec("VACUUM INTO '" + process.argv[2] + "'")`
+  assert.equal(await new Promise((done) => spawn(process.execPath, ['-e', code, data, copy], { stdio: 'inherit' }).on('exit', done)), 0)
+  busy = false
+  await Promise.all(senders)
+  assert.equal(await server.stop(), 0)
+  const restored = await start(binary, copy)
+  const [{ count }] = await issues(restored, `project=${project.id}`)
+  assert.ok(count >= before && count <= answered, `${before} <= ${count} <= ${answered}`)
+  assert.equal((await send(restored, project, envelope(event()))).status, 200)
+  await restored.stop()
+})
+
 test('small requests stay small in memory and on disk', async () => {
   const server = await start(binary, join(newFolder(), 'a.db'))
   const project = await addProject(server, 'shop')
@@ -440,7 +468,10 @@ test('only the upload key uploads, and it does nothing else', async () => {
   assert.equal((await options(PASSWORD)).status, 401)
   const key = await uploadKey(server, project)
   assert.match(key, /^[0-9a-f]{64}$/)
-  assert.equal((await options(key)).status, 200)
+  const told = await options(key)
+  assert.equal(told.status, 200)
+  // Version 2 of `sentry-cli` uploads nothing without the first of these.
+  assert.deepEqual((await told.json()).accept, ['release_files', 'artifact_bundles', 'artifact_bundles_v2'])
   assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { authorization: `Bearer ${key}` } })).status, 401)
   assert.equal((await fetch(`${server.url}/v1/projects/${project.id}/upload-key`, { method: 'POST' })).status, 401)
   assert.equal((await fetch(`${server.url}/v1/errors`, { method: 'POST', body: '{}', headers: { authorization: `Bearer ${key}` } })).status, 401)

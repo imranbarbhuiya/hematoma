@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Source maps upload from `sentry-cli` 2 and the plugins that use it, such as version 4 of the Vite plugin. With 0.2.0 these builds passed, but uploaded nothing.
+- The README says how to run it as a service, and how to make a backup while it runs.
+
 ## 0.2.0
 
 - **Source maps.** Errors of minified JavaScript show the code you wrote, and stay one issue from build to build. `sentry-cli` and the plugins for Vite, webpack and others upload the maps. The project's page says how.

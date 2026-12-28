@@ -14,7 +14,7 @@ const USAGE: str = """
     --compact  Makes the file smaller after a lot was deleted. The server has to be stopped.
     """
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.2.1"
 
 /// Each worker has its own connection to read with.
 const READERS: u64 = 4

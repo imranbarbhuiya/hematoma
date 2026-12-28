@@ -1,7 +1,7 @@
 /// The server program: taking errors in, the dashboard and its API.
 Package {
     name: "hematoma.app"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "hematoma.app.main"
     deps: [
         Dep { name: "hematoma.core", caps: [.Clock, .Fs, .Stdio] }
