@@ -149,8 +149,10 @@ test('an error that was answered survives kill -9', async () => {
   const data = join(newFolder(), 'a.db')
   const answered = []
   let project
+  // A fast computer sends more than the limit of an hour.
+  const args = ['--limit', '0']
   for (let round = 0; round < 4; round++) {
-    const server = await start(binary, data)
+    const server = await start(binary, data, { args })
     project ??= await addProject(server, 'shop')
     let running = true
     const senders = Array.from({ length: 16 }, async () => {
@@ -165,12 +167,12 @@ test('an error that was answered survives kill -9', async () => {
     running = false
     await Promise.all(senders)
   }
-  const server = await start(binary, data)
+  const server = await start(binary, data, { args })
   assert.ok(answered.length > 200, `only ${answered.length} were answered`)
   for (let i = 0; i < answered.length; i += 20) {
     await Promise.all(answered.slice(i, i + 20).map(async (error) => {
       const { errors } = await (await server.api(`/v1/search?for=${error.event_id}`)).json()
-      assert.equal(errors.length, 1)
+      assert.equal(errors.length, 1, `${error.event_id}, one of ${answered.length} that were answered, was found ${errors.length} times`)
       assert.deepEqual((await (await server.api(`/v1/errors/${errors[0].id}`)).json()).error, error)
     }))
   }
