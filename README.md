@@ -84,7 +84,7 @@ The file doesn't get smaller by itself, but new errors use the space again, and 
 
 ## What you get
 
-- **Every error, exactly as it was sent.** An error that was answered with 200 is on the disk. Only when over 10,000 of one issue come in an hour, the rest of them are just counted. `--limit 0` keeps those too.
+- **Every error, exactly as it was sent.** An error that was answered with 200 is on the disk. Only when over 10,000 of one issue or 256 MiB of one project come in an hour, the rest are just counted. `--limit 0` lifts the first of these.
 - **Your code, not the minified one.** With source maps, every frame shows the file, the function and the lines around it.
 - **Issues that stay together.** Another line number, another customer or another depth of recursion does not make a new issue.
 - **Search by person.** Type the id or email address of the customer who wrote to you, and get their errors.
@@ -98,12 +98,12 @@ Errors of one kind are nearly the same text, so each is stored as its difference
 
 | Errors | Sent by the SDK | In the file | Smaller | Stored per second |
 |---|---:|---:|---:|---:|
-| Node, 3,000 | 8,989 B each | 1,005 B each | 8.9× | 3,833 |
-| Node, 30,000 | 9,033 B each | 581 B each | 15.5× | 3,443 |
-| Python, 3,000 | 7,739 B each | 467 B each | 16.6× | 4,830 |
-| Python, 30,000 | 7,738 B each | 413 B each | 18.7× | 3,765 |
+| Node, 3,000 | 8,918 B each | 1,057 B each | 8.4× | 3,687 |
+| Node, 30,000 | 8,997 B each | 589 B each | 15.3× | 3,504 |
+| Python, 3,000 | 7,617 B each | 489 B each | 15.6× | 4,839 |
+| Python, 30,000 | 7,632 B each | 417 B each | 18.3× | 3,766 |
 
-"In the file" is the whole file divided by the number of errors, indexes included. Every error is read back and compared byte for byte. With few errors of a kind there is less to save: 300 Node errors became 3.8 times smaller. The server used at most 44 MB of memory. Each row is the middle one of three runs. The apps and their visitors are made up, so expect other numbers from yours. To repeat it, with Node 24 and Python 3:
+"In the file" is the whole file divided by the number of errors, indexes included. Every error is read back and compared byte for byte. With few errors of a kind there is less to save: 300 Node errors became 3.4 times smaller. The server used at most 45 MB of memory. Each row is the middle one of three runs. The apps and their visitors are made up, so expect other numbers from yours. To repeat it, with Node 24 and Python 3:
 
 ```sh
 bench/errors/make.sh 30000
