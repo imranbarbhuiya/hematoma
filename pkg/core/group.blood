@@ -73,18 +73,19 @@ fn Lines.end(lines: Lines, mut key: std.bytes.Bytes) { if lines.last != lines.ad
 fn exception_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
     let framed = false
     let any = false
+    let message = ""
     if list(root, "exception") is .Some(found) {
         let all = found
         while next(mut all) is .Some(exception) {
             any = true
             add(mut key, text(exception, "type"))
+            message = text(exception, "value")
             if frames_key(exception, mut key) { framed = true }
         }
     }
     if framed { return }
     if any {
         // Without a stack the message is all there is to tell them apart.
-        let (_, message, _) = heading(root)
         add(mut key, steady(message))
         return
     }

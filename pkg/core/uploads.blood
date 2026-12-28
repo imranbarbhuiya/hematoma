@@ -64,6 +64,8 @@ pub fn upload_status(project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>>, now: i64
 }
 
 pub fn begin_upload(tx: sql.Tx, project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>>, now: i64) needs { sql.Db } fails { sql.Error } {
+    // Two can ask for the same at once.
+    if tx.scalar<bool>(sql"SELECT EXISTS (SELECT 1 FROM uploads WHERE project = $project AND hash = $hash AND state IN ($WAITING, $READING))")? { return }
     let _ = tx.exec(sql"DELETE FROM uploads WHERE project = $project AND hash = $hash")?
     let joined: Vec<u8> = []
     for chunk in chunks { joined.push_bytes(chunk) }

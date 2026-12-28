@@ -97,6 +97,23 @@ test "an error counts for the hour with what it takes on the disk" {
     }
 }
 
+test "a transaction that failed leaves the limits as they were" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        w.begin()
+        for n in 0..MOST_ISSUES - 1 { let _ = save(mut w, sample(n, "Kind$n"))? }
+        w.undo()
+        assert (w.stored.get_cloned(1i64) ?? Stored {}).issues == 0
+        w.begin()
+        assert save(mut w, sample(1_000, "Other"))? == .New
+        w.begin()
+        assert save(mut w, sample(1_001, "Other"), HOUR)? == .Again
+        w.undo()
+        assert w.hour == 0 && (w.stored.get_cloned(1i64) ?? Stored {}).issues == 1
+    }
+}
+
 test "a resolved issue comes back with its next error" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?

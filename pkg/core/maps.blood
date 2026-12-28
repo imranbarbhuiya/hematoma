@@ -23,7 +23,7 @@ const MOST_FRAMES: u64 = 1_000
 const MOST_LOOKUPS: u64 = 500
 /// What the frames of one error can grow to. The code around a frame is about a kilobyte.
 const MAX_FRAMES: u64 = 2_097_152
-/// A map that no error ever needed goes after this time.
+/// A map goes this long after its upload, or after the last error that needed it.
 const UNUSED_MAP: i64 = 90 * 24 * HOUR
 /// Some stacks have hundreds of files.
 const MOST_IMAGES: u64 = 1_000
@@ -63,11 +63,15 @@ pub fn add_map(project: i64, debug: Vec<u8>, file: str, json: [u8], now: i64) ->
     }
     store_texts(group, mut texts)?
     sql.tx_write { mut tx: sql.Tx =>
-        // The same build again.
-        if tx.scalar_opt<i64>(sql"SELECT id FROM maps WHERE project = $project AND debug = $debug")? is .Some(old) { remove_map(tx, old)? }
-        let id = tx.scalar<i64>(sql"INSERT INTO maps(project, debug, file, added) VALUES($project, $debug, ${short(file)}, $now) RETURNING id")?
+        // The same build again. This time it may have the texts.
+        let old = tx.query_opt<MapRow>(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug")?
+        let before = if old is .Some(row) { delete_map(tx, row.id)? } else { [] }
+        let used = if old is .Some(row) { row.used } else { Option<i64>.None }
+        let id = tx.scalar<i64>(sql"INSERT INTO maps(project, debug, file, added, used) VALUES($project, $debug, ${short(file)}, $now, $used) RETURNING id")?
         for block in map.blocks { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${block.at.to_i64()}, ${block.body})")? }
         for i in 0..map.sources.len() { let _ = tx.exec(sql"INSERT INTO map_sources(map, source, name, text) VALUES($id, ${i.to_i64()}, ${map.sources[i]}, ${texts[i]})")? }
+        // Only now, because the new one has most of them.
+        for text in before { remove_unused_text(tx, text.id)? }
     }?
     without
 }
@@ -86,7 +90,11 @@ fn prepare(source: u64, hash: Vec<u8>, text: str) -> Prepared {
     let part = std.bytes.Bytes.new()
     let first: u64 = 0
     let line: u64 = 0
-    for row in std.text.split_views(text, "\n") {
+    let from: u64 = 0
+    while from <= text.len() {
+        let end = std.text.find_byte_in(text, from, text.len(), '\n')
+        let row = text[from..end]
+        from = end + 1
         if part.len() > PART {
             p.parts.push(Block { at: first, body: std.compress.zstd.compress(part) })
             part.truncate(0)
@@ -132,12 +140,15 @@ fn store_texts(group: Vec<Prepared>, mut texts: Vec<Option<i64>>) needs { sql.Db
 @derive(sql.Row, Copy)
 struct Id { id: i64 }
 
-fn remove_map(tx: sql.Tx, map: i64) needs { sql.Db } fails { sql.Error } {
+fn remove_map(tx: sql.Tx, map: i64) needs { sql.Db } fails { sql.Error } { for text in delete_map(tx, map)? { remove_unused_text(tx, text.id)? } }
+
+/// Returns the texts it had. They may be of no use now.
+fn delete_map(tx: sql.Tx, map: i64) -> Vec<Id> needs { sql.Db } fails { sql.Error } {
     let texts = tx.query_as<Id>(sql"SELECT DISTINCT text AS id FROM map_sources WHERE map = $map AND text IS NOT NULL")?
     let _ = tx.exec(sql"DELETE FROM map_blocks WHERE map = $map")?
     let _ = tx.exec(sql"DELETE FROM map_sources WHERE map = $map")?
     let _ = tx.exec(sql"DELETE FROM maps WHERE id = $map")?
-    for text in texts { remove_unused_text(tx, text.id)? }
+    texts
 }
 
 fn remove_unused_text(tx: sql.Tx, text: i64) needs { sql.Db } fails { sql.Error } {
@@ -150,8 +161,8 @@ fn remove_unused_text(tx: sql.Tx, text: i64) needs { sql.Db } fails { sql.Error 
 /// Deletes one map that nothing needs any more. Whether there was one.
 pub fn sweep_map(keep: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let unused = now - UNUSED_MAP
-    // Errors can stay for twice this time.
-    let old = if keep == 0 { std.i64.MIN } else { now - keep * 2 }
+    // The errors it is needed for can stay for twice the time of `keep`.
+    let old = if keep == 0 { std.i64.MIN } else { now - std.num.max(keep * 2, UNUSED_MAP) }
     sql.tx_write { mut tx: sql.Tx =>
         let next = tx.scalar_opt<i64>(sql"SELECT id FROM maps m WHERE (used IS NULL AND added < $unused) OR used < $old OR NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = m.project) LIMIT 1")?
         let .Some(map) = next else { return false }

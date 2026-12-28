@@ -52,6 +52,8 @@ test "errors without a stack are told apart by the words of their message" {
     let refused = r#"{"exception":{"values":[{"type":"E","value":"card ch_9f3a declined after 20 ms"}]}}"#
     assert same(refused, refused.replace("ch_9f3a", "ch_77b1").replace("20", "31"))?
     assert !same(refused, refused.replace("declined", "expired"))?
+    let bare = refused.replace("\"type\":\"E\",", "")
+    assert !same(bare, bare.replace("declined", "expired"))?
 }
 
 test "Hematoma's own format" {

@@ -115,6 +115,9 @@ pub struct Writer {
     /// What each project stored in this hour. Lost with a restart, which only allows more.
     hour: i64
     stored: Map<i64, Stored>
+    /// The same before the transaction that is open.
+    hour_before: i64
+    stored_before: Map<i64, Stored>
     sweep: Sweep
 }
 
@@ -132,12 +135,25 @@ const MOST_ISSUES: u64 = 500
 const MOST_BYTES: u64 = 268_435_456
 const ROWS: u64 = 100
 
-pub fn Writer.new(keep: i64 = 0, limit: i64 = LIMIT) -> Writer { Writer { open: Map.new(), size: 0, keep, limit, hour: 0, stored: Map.new(), sweep: Sweep {} } }
+pub fn Writer.new(keep: i64 = 0, limit: i64 = LIMIT) -> Writer { Writer { open: Map.new(), size: 0, keep, limit, hour: 0, stored: Map.new(), hour_before: 0, stored_before: Map.new(), sweep: Sweep {} } }
 
 /// A chapter goes once all of its errors are too old, so it must not run for long.
 fn Writer.longest_chapter(w: Writer) -> i64 { if w.keep == 0 { std.i64.MAX } else { std.num.max(w.keep / 4, 24 * HOUR) } }
 
+/// Before a transaction, so that `undo` can take back what it does in memory.
+pub fn Writer.begin(mut w: Writer) {
+    w.hour_before = w.hour
+    w.stored_before = w.stored.clone()
+}
+
 /// After a transaction that failed, what it had put in memory is not in the database.
+pub fn Writer.undo(mut w: Writer) {
+    w.forget()
+    w.hour = w.hour_before
+    w.stored = w.stored_before.clone()
+}
+
+/// What is open is read from the database when it is needed.
 pub fn Writer.forget(mut w: Writer) {
     w.open.clear()
     w.size = 0

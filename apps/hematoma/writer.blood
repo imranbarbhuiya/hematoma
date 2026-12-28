@@ -55,10 +55,7 @@ fn write_loop(writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alert
         // Deleting is done in small steps, and what waits to be saved goes first.
         let wait = if writer.is_sweeping() { 0 } else { std.num.clamp(next_sweep - now_ms(), 0, SWEEP_EVERY_MS) }
         match move writes.recv_timeout(wait.to_u64() * 1_000_000) {
-            .Ok(first) => {
-                let size = write_group(mut writer, writes, alerts, uploads, move first)
-                let _ = held.fetch_sub(size, .AcqRel)
-            },
+            .Ok(first) => write_group(mut writer, writes, held, alerts, uploads, move first),
             .Err(.Closed) => return,
             .Err(.Timeout) => (),
         }
@@ -81,8 +78,7 @@ fn sweep(mut writer: hematoma.core.Writer) needs { sql.Db, std.sys.Clock, std.sy
     }
 }
 
-/// Returns how many bytes of errors it is done with.
-fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, move first: Write) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let changes: Vec<Change> = []
     let jobs = Vec.new_linear<Job>()
     let Write { change, job } = move first
@@ -99,6 +95,10 @@ fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>
         }
     }
     let together = try commit(mut writer, alerts, uploads, changes)
+    let size: u64 = 0
+    for change in changes { size += size_of(change) }
+    // Before the answers, or whoever sends another one right away could be turned back.
+    let _ = held.fetch_sub(size, .AcqRel)
     let i: u64 = 0
     for job in move jobs {
         // If the group failed, one change may be to blame. The others still get in.
@@ -106,9 +106,6 @@ fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>
         job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
         i += 1
     }
-    let size: u64 = 0
-    for change in changes { size += size_of(change) }
-    size
 }
 
 fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
@@ -126,7 +123,8 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
     let ok = false
     let news = false
     let uploaded = false
-    defer { if !ok { writer.forget() } }
+    writer.begin()
+    defer { if !ok { writer.undo() } }
     let all = sql.tx_write { mut tx: sql.Tx =>
         let answers: Vec<http.Response> = []
         for change in changes {

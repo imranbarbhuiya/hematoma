@@ -175,7 +175,8 @@ async function deleteIssue(id) {
 async function showIssue(id, errorId) {
   const { issue, hours, newest } = await api(`issues/${id}`)
   // Whatever is wrong with one error, its issue can still be read, resolved and deleted.
-  const { info, error, readable = error } = await api(`errors/${errorId || newest}`).catch((problem) => {
+  const shown = errorId || newest
+  const { info, error, readable = error } = !shown ? { info: { at: issue.last_seen } } : await api(`errors/${shown}`).catch((problem) => {
     if (problem instanceof LoggedOut) throw problem
     return { info: { at: issue.last_seen }, error: { message: problem.message } }
   })
@@ -199,11 +200,11 @@ async function showIssue(id, errorId) {
     h('dl', { class: 'facts' },
       fact('Errors', number.format(issue.count)), fact('First', ago(issue.first_seen), moment.format(issue.first_seen)), fact('Last', ago(issue.last_seen), moment.format(issue.last_seen)),
       several ? fact('Project', state.projects.find((project) => project.id === issue.project)?.name ?? '') : null),
-    issue.skipped ? h('p', { class: 'soft small' }, `${number.format(issue.skipped)} of them were only counted, because too many came within an hour.`) : '',
+    issue.skipped ? h('p', { class: 'soft small' }, `${issue.skipped === issue.count ? 'They' : `${number.format(issue.skipped)} of them`} were only counted, because too many came within an hour.`) : '',
     days(hours, issue.last_seen),
-    h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
+    ...(shown ? [h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
       step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, readable)) }, 'Copy as text')),
-    ...drawError(readable, error),
+    ...drawError(readable, error)] : []),
     removal('Delete issue', 'This deletes the issue and all of its errors for good. The next one like them starts a new issue.', () => deleteIssue(id)))
 }
 

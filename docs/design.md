@@ -32,7 +32,7 @@ A new error of a resolved issue opens it again and marks that it came back.
 Every error is kept, with one exception. The key of a project is public, and an app that crashes in a loop sends the same error for hours, so there are limits for each clock hour:
 
 - 10,000 errors of one issue, or what `--limit` says. The rest are only counted. The issue says how many.
-- 500 new issues in a project. Errors that would begin another one go to one issue for all of them, and are kept there.
+- 500 new issues in a project. Errors that would begin another one go to one issue for all of them.
 - 256 MiB on the disk from one project. After that, its errors are only counted.
 
 The first is counted in the database. The others are in memory, so a restart begins them anew.
@@ -70,7 +70,7 @@ A map is matched by its debug id, which the build puts into the minified file an
 
 The key of a project is public, so anyone can send errors with made-up places. Each worker looks up at most 500 places a second that it doesn't remember, and an error gets at most 2 MiB of code. Frames beyond that are grouped as they were sent. The dashboard does not share this limit, so a flood hides nothing there.
 
-A map goes 90 days after its upload if no error ever needed it. One that was needed stays, or goes after twice the time of `--keep`. A project takes its maps along.
+A map goes 90 days after its upload if no error ever needed it. One that was needed stays. With `--keep` it goes 90 days after the last error that needed it, or after twice the time of `--keep` if that is longer. A project takes its maps along.
 
 An app that crashes in a loop asks for the same places again and again, so each worker remembers the last 1,000.
 

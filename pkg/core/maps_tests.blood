@@ -109,6 +109,27 @@ test "a text is stored once, and goes with the last map that has it" {
     }
 }
 
+test "the same build can be uploaded again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let day = 24 * HOUR
+        let _ = upload(DEBUG_ID, MAP, day)?
+        let _ = sql"UPDATE maps SET used = ${2 * day}".exec()?
+        let places = Places.new()
+        for _ in 0..2 {
+            let _ = upload(DEBUG_ID, MAP, day)?
+            std.test.assert_eq_str("one map", rows()?, "1 1 2 1 1")
+            let .Some(better) = make_readable(mut places, 1, failure(), 2 * day)? else { fail Damaged {} }
+            assert std.text.from_utf8(better.body)?.contains("throw new Error(cart.id)")
+        }
+        // Old errors still need it.
+        assert !sweep_map(0, 500 * day)?
+        // What only the old one had goes.
+        let _ = upload(DEBUG_ID, MAP.replace("// one", "// two"), day)?
+        std.test.assert_eq_str("another text", rows()?, "1 1 2 1 1")
+    }
+}
+
 test "a map that an error needed stays as long as errors do" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         begin()?
@@ -124,8 +145,19 @@ test "a map that an error needed stays as long as errors do" {
         let .Some(again) = make_readable(mut places, 1, sent, 2 * day + 1)? else { fail Damaged {} }
         assert again.maps.is_empty()
         assert !sweep_map(0, 5_000 * day)?
-        assert !sweep_map(30 * day, 62 * day)?
-        assert sweep_map(30 * day, 63 * day)?
+        assert !sweep_map(60 * day, 122 * day)?
+        assert sweep_map(60 * day, 123 * day)?
+    }
+}
+
+test "a short time for errors is not one for maps" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let day = 24 * HOUR
+        let _ = upload(DEBUG_ID, MAP, day)?
+        let _ = sql"UPDATE maps SET used = ${2 * day}".exec()?
+        assert !sweep_map(day, 92 * day)?
+        assert sweep_map(day, 93 * day)?
     }
 }
 

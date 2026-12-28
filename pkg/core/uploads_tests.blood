@@ -50,6 +50,9 @@ test "an upload that was broken off is said to be" {
         ask_for(100, [1])?
         let _ = next_upload()?
         assert upload_status(1, hash_of(100), [hash_of(1)], 1)? is .Reading
+        // Another client asks for the same at the same time.
+        ask_for(100, [1])?
+        assert next_upload()?.is_none()
         drop_broken_uploads()?
         assert upload_status(1, hash_of(100), [hash_of(1)], 1)? is .Failed(_)
         assert next_upload()?.is_none()
