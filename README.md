@@ -2,6 +2,11 @@
 
 An error tracker that keeps every error. It is one program of 7 to 8 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
+  <img src="docs/dashboard-light.png" alt="The dashboard: a list of issues with a coloured bruise each, and one TypeError opened at the line of TypeScript that threw it">
+</picture>
+
 **Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you about new ones. It has one password for everybody. [docs/design.md](docs/design.md) has the plan.
 
 ## Try it
@@ -13,10 +18,10 @@ curl -fsSL https://github.com/imranbarbhuiya/hematoma/releases/latest/download/h
 ./hematoma
 ```
 
-On Linux, take `hematoma-linux-amd64` or `hematoma-linux-arm64` instead. Or use Docker, which always needs a password. Put your own in place of `change-me`, which is too short to work:
+On Linux, take `hematoma-linux-amd64.tar.gz` or `hematoma-linux-arm64.tar.gz` instead. It keeps the errors in `hematoma.db`, in the folder where you start it. Or use Docker, which always needs a password. Put your own in place of `change-me`, which is too short to work:
 
 ```sh
-docker run -p 127.0.0.1:7718:7718 -v hematoma:/data -e HEMATOMA_PASSWORD='change-me' ghcr.io/imranbarbhuiya/hematoma
+docker run -d --name hematoma --restart unless-stopped -p 127.0.0.1:7718:7718 -v hematoma:/data -e HEMATOMA_PASSWORD='change-me' ghcr.io/imranbarbhuiya/hematoma
 ```
 
 Open http://127.0.0.1:7718 and add a project. Then either:
@@ -29,13 +34,42 @@ Open http://127.0.0.1:7718 and add a project. Then either:
     -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com","release":"1.4.2"}'
   ```
 
-To let others reach it, set a password of at least twelve characters, choose an address, and put a proxy with TLS in front of it:
+## Run it on a server
+
+With systemd, put the program in `/usr/local/bin` and a password of at least twelve characters in a file that only root can read:
 
 ```sh
-HEMATOMA_PASSWORD='change-me' ./hematoma --address 0.0.0.0 --port 7718 --data /var/lib/hematoma.db
+sudo install hematoma /usr/local/bin/
+echo "HEMATOMA_PASSWORD='change-me'" | sudo install -m 600 /dev/stdin /etc/hematoma.env
 ```
 
-Caddy needs no settings. nginx needs these settings, or you can't log in or upload source maps:
+Save this as `/etc/systemd/system/hematoma.service`, and start it with `sudo systemctl enable --now hematoma`:
+
+```ini
+[Unit]
+Description=Hematoma
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/hematoma --data /var/lib/hematoma/hematoma.db
+EnvironmentFile=/etc/hematoma.env
+DynamicUser=yes
+StateDirectory=hematoma
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+It listens on 127.0.0.1:7718. To let others reach it, put a proxy with TLS in front of it. Only a proxy on another computer needs `--address 0.0.0.0`. For Caddy this is all:
+
+```
+errors.example.com {
+    reverse_proxy 127.0.0.1:7718
+}
+```
+
+nginx needs these settings, or you can't log in or upload source maps:
 
 ```nginx
 location / {
@@ -49,6 +83,31 @@ location / {
 
 `X-Forwarded-For` lets Hematoma tell apart who guesses passwords and who doesn't. Always set a password when there is a proxy, also for a server that only listens on 127.0.0.1: without one, whoever reaches the proxy may be let in. Hematoma holds 1,024 connections at once, so let the proxy limit how many one address can have.
 
+## Backups
+
+The errors are in one SQLite file. Copy it with `sqlite3`, and the server can go on running:
+
+```sh
+sudo sqlite3 /var/lib/hematoma/hematoma.db "VACUUM INTO '/root/hematoma-$(date +%F).db'"
+```
+
+With Docker:
+
+```sh
+docker run --rm -v hematoma:/data -v "$PWD":/backup alpine sh -c \
+  "apk add -q sqlite && sqlite3 /data/hematoma.db \"VACUUM INTO '/backup/hematoma-$(date +%F).db'\""
+```
+
+Don't use `cp` while the server runs, because it misses the newest errors, or `.backup`, which may never finish on a busy server.
+
+To go back to a copy, stop the server first:
+
+```sh
+sudo systemctl stop hematoma
+sudo sqlite3 /var/lib/hematoma/hematoma.db ".restore /root/hematoma-2027-01-31.db"
+sudo systemctl start hematoma
+```
+
 ## Source maps
 
 Errors of minified JavaScript show the code you wrote once your build uploads its source maps. Open the project, choose **Source maps** and make an upload key. Then give your build what it shows:
@@ -59,7 +118,7 @@ export SENTRY_AUTH_TOKEN=KEY
 export SENTRY_ORG=hematoma SENTRY_PROJECT=1
 ```
 
-The plugins of the Sentry SDKs for Vite, webpack, esbuild and others then upload to Hematoma. Without one, run this after each build, and deploy the files that `inject` changed:
+The plugins of the Sentry SDKs for Vite, webpack, esbuild and others then upload to Hematoma, and so does `sentry-cli` from version 2. Without one, run this after each build, and deploy the files that `inject` changed:
 
 ```sh
 npx @sentry/cli sourcemaps inject dist
