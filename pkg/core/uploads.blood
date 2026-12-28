@@ -224,7 +224,7 @@ fn open_zip(upload: Upload) -> Zip needs { sql.Db, std.sys.Random } fails { sql.
         let name_end = i + 46 + std.bytes.load_u16_le(list, i + 28).to_u64()
         if name_end > list.len() { fail BadUpload { why: bad } }
         let method = std.bytes.load_u16_le(list, i + 10)
-        let entry = Entry { packed: method == 8, at: std.bytes.load_u32_le(list, i + 42).to_u64(), size: std.bytes.load_u32_le(list, i + 20).to_u64(), unpacked: std.bytes.load_u32_le(list, i + 24).to_u64() }
+        let entry = Entry { packed: method == 8, at: std.bytes.load_u32_le(list, i + 42).to_u64(), size: std.bytes.load_u32_le(list, i + 20).to_u64(), unpacked: std.bytes.load_u32_le(list, if method == 8 { i + 24 } else { i + 20 }).to_u64() }
         if method == 0 || method == 8 { zip.entries.insert(std.text.from_utf8_lossy(list[i + 46..name_end]), entry) }
         i = name_end + std.bytes.load_u16_le(list, i + 30).to_u64() + std.bytes.load_u16_le(list, i + 32).to_u64()
     }

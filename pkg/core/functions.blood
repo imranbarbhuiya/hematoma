@@ -65,7 +65,7 @@ struct Lexer {
     open: Vec<Bracket>
     /// How many of these are braces.
     braces: u64
-    /// The last line on which a quote of this kind had no end, counted from 1.
+    /// Up to here a quote of this kind has no end.
     single: u64
     double: u64
     slash: u64
@@ -107,8 +107,10 @@ fn leave(mut around: Vec<u64>, mut all: Vec<Stretch>, found: Vec<Function>, at: 
     }
 }
 
-/// Of several at one place only the last counts.
-fn enter(mut all: Vec<Stretch>, at: u64, name: str) {
+/// Of several at one place only the last counts. In text that is no code, one can begin inside another and end
+/// after it. The list has to be in order even then.
+fn enter(mut all: Vec<Stretch>, from: u64, name: str) {
+    let at = if all.is_empty() { from } else { std.num.max(from, all[all.len() - 1].at) }
     if all.len() > 0 && all[all.len() - 1].at == at { all.truncate(all.len() - 1) }
     all.push(Stretch { at, name: name.clone() })
 }
@@ -217,10 +219,9 @@ fn Lexer.begins_regex(r: Lexer) -> bool {
 
 fn is_one_of(word: str, words: str) -> bool { !word.is_empty() && words.split(" ").any { w => w == word } }
 
-/// Once there was no end, the rest of the line has none either.
+/// Once there was no end, what was looked at has none either.
 fn Lexer.end_of_quoted(mut r: Lexer, quote: u8) -> Option<u64> {
-    let line = r.line + 1
-    if line == (if quote == '/' { r.slash } else if quote == '"' { r.double } else { r.single }) { return .None }
+    if r.i < (if quote == '/' { r.slash } else if quote == '"' { r.double } else { r.single }) { return .None }
     let i = r.i + 1
     let in_class = false
     while i < r.text.len() && r.text[i] != '\n' {
@@ -233,7 +234,7 @@ fn Lexer.end_of_quoted(mut r: Lexer, quote: u8) -> Option<u64> {
         if b == quote && !in_class { return .Some(i + 1) }
         i += 1
     }
-    if quote == '/' { r.slash = line } else if quote == '"' { r.double = line } else { r.single = line }
+    if quote == '/' { r.slash = i } else if quote == '"' { r.double = i } else { r.single = i }
     .None
 }
 
@@ -378,6 +379,8 @@ fn Lexer.before_generics(r: Lexer, i: u64) -> u64 {
     let depth: u64 = 0
     let at = i
     for _ in 0..64 {
+        // One that is still open, so this is no list of types.
+        if r.kind(at) == '(' || r.kind(at) == '[' || r.kind(at) == '{' || r.kind(at) == INSERT { return i }
         if r.kind(at) == '>' { depth += 1 }
         if r.kind(at) == '<' { depth -= 1 }
         if at == 0 { return i }
@@ -451,6 +454,13 @@ fn Lexer.assigned_variable(r: Lexer, equals: u64) -> str {
                 if name.is_empty() { name = word }
             },
             ':' => { if i > 0 && r.kind(i - 1) == WORD { return r.word(i - 1) } },
+            '>' => {
+                let start = r.before_generics(i)
+                if start < i {
+                    i = start + 1
+                    line = r.tokens[i].at >> 32
+                }
+            },
             ')' | ']' | '}' => {
                 i = r.before(i)
                 line = r.tokens[i].at >> 32

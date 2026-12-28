@@ -18,7 +18,7 @@ const FUNCTION_BLOCK: u64 = 256
 const MAX_FUNCTION_BLOCK: u64 = 1_048_576
 /// Frames of one error that are looked at.
 const MOST_FRAMES: u64 = 1_000
-/// Places that one worker looks up in a second. Remembered ones don't count. Real apps have fewer, and whoever
+/// Places of one project that one worker looks up in a second. Remembered ones don't count. Real apps have fewer, and whoever
 /// makes places up can't keep the others waiting.
 const MOST_LOOKUPS: u64 = 500
 /// What the frames of one error can grow to. The code around a frame is about a kilobyte.
@@ -272,7 +272,7 @@ fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut 
             images[i].map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug".query_opt<MapRow>()?)
         }
         let .Some(.Some(row)) = images[i].map else { return .None }
-        let .Some(written) = places.find(row.id, line - 1, column - 1, now)? else { return .None }
+        let .Some(written) = places.find(project, row.id, line - 1, column - 1, now)? else { return .None }
         return .Some(write_frame(frame, written))
     }
     .None
@@ -292,37 +292,64 @@ struct Written {
 /// What was looked up lately. An app that crashes in a loop asks for the same few places thousands of times. An
 /// entry is never wrong, because a map doesn't change and its id is never used twice.
 pub struct Places {
-    known: Map<str, Option<Written>>
+    /// By project.
+    shelves: Map<i64, Shelf>
     size: u64
-    /// Lookups in this second.
     second: i64
-    lookups: u64
+    /// In this second, by project.
+    lookups: Map<i64, u64>
 }
 
-const MOST_PLACES: u64 = 1_000
-/// Their bytes, about.
+struct Shelf {
+    known: Map<str, Option<Written>>
+    size: u64
+}
+
+/// The bytes of all, about.
 const MAX_PLACES: u64 = 2_097_152
+/// What one takes besides its text, about.
+const PLACE: u64 = 300
 
-pub fn Places.new() -> Places { Places { known: Map.new(), size: 0, second: 0, lookups: 0 } }
+pub fn Places.new() -> Places { Places { shelves: Map.new(), size: 0, second: 0, lookups: Map.new() } }
 
-fn Places.find(mut p: Places, map: i64, line: u64, column: u64, now: i64) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+/// Forgets the project that takes the most, so a flood in one project takes nothing from the others.
+fn Places.make_room(mut p: Places) {
+    let most: i64 = 0
+    let size: u64 = 0
+    for project in p.shelves.keys() {
+        if p.shelves.get_view(project) is .Some(shelf) && shelf.size > size {
+            most = project
+            size = shelf.size
+        }
+    }
+    let _ = p.shelves.remove(most)
+    p.size -= size
+}
+
+fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, now: i64) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     let key = "$map $line $column"
-    if p.known.get_cloned(key) is .Some(known) { return known }
+    if p.shelves.get_view(project) is .Some(shelf) && shelf.known.get_cloned(key) is .Some(known) { return known }
+    if !p.may_look_up(project, now) { return .None }
+    let written = look_up(map, line, column)?
+    let size = PLACE + (if written is .Some(w) { w.file.len() + w.context.len() + (w.function ?? "").len() } else { 0 })
+    let shelf = p.shelves.remove(project) ?? Shelf { known: Map.new(), size: 0 }
+    shelf.known.insert(key, written.clone())
+    shelf.size += size
+    p.shelves.insert(project, move shelf)
+    p.size += size
+    if p.size > MAX_PLACES { p.make_room() }
+    written
+}
+
+fn Places.may_look_up(mut p: Places, project: i64, now: i64) -> bool {
     if p.second != now / 1_000 {
         p.second = now / 1_000
-        p.lookups = 0
+        p.lookups.clear()
     }
-    if p.lookups >= MOST_LOOKUPS { return .None }
-    p.lookups += 1
-    let written = look_up(map, line, column)?
-    let size = if written is .Some(w) { w.file.len() + w.context.len() + (w.function ?? "").len() + 100 } else { 100 }
-    if p.known.len() >= MOST_PLACES || p.size + size > MAX_PLACES {
-        p.known.clear()
-        p.size = 0
-    }
-    p.size += size
-    p.known.insert(key, written.clone())
-    written
+    let before = p.lookups.get_cloned(project) ?? 0
+    if before >= MOST_LOOKUPS { return false }
+    p.lookups.insert(project, before + 1)
+    true
 }
 
 @derive(sql.Row)

@@ -118,7 +118,13 @@ fn Builder.read(mut b: Builder, map: std.json.Cursor, map_at: u64, first_line: i
             i += 1
             continue
         }
-        if row.len() >= ROW { b.end_row(line, mut row)? }
+        if row.len() >= ROW {
+            // The next one can be at the same place as the last, and then it counts.
+            let last = row[row.len() - 1]
+            while row.len() > 0 && row[row.len() - 1].column == last.column { row.truncate(row.len() - 1) }
+            b.end_row(line, mut row)?
+            row.push(last)
+        }
         column = moved(column, read_vlq(codes, mut i)?)?
         if i >= codes.len() || codes[i] == ',' || codes[i] == ';' {
             row.push(Segment { column, source: -1, line: 0, source_column: 0 })
