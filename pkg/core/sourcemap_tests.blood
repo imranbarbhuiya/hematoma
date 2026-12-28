@@ -56,10 +56,14 @@ test "a line with very many places" {
     let many = "AAAA${",CACA".repeat(200_000)}"
     let map = read_map(std.bytes.of_str("{\"sources\":[\"a.js\"],\"mappings\":\"$many\"}"))?
     for i in [0u64, 65_535, 65_536, 65_537, 131_072, 200_000] { assert find(map, 0, i)? == "a.js $i:0" }
-    // Two at one column where the row is written in parts.
-    let twice = "AAAA${",CACA".repeat(65_534)},CACA,AACA,CACA"
-    let odd = read_map(std.bytes.of_str("{\"sources\":[\"a.js\"],\"mappings\":\"$twice\"}"))?
-    assert find(odd, 0, 65_534)? == "a.js 65534:0" && find(odd, 0, 65_535)? == "a.js 65536:0" && find(odd, 0, 65_536)? == "a.js 65537:0"
+    // Two at one column where the row is written in parts: on both sides of the edge, and just before it.
+    for before in [65_534u64, 65_533] {
+        let twice = "AAAA${",CACA".repeat(before)},CACA,AACA,CACA"
+        let odd = read_map(std.bytes.of_str("{\"sources\":[\"a.js\"],\"mappings\":\"$twice\"}"))?
+        assert find(odd, 0, before)? == "a.js $before:0"
+        assert find(odd, 0, before + 1)? == "a.js ${before + 2}:0"
+        assert find(odd, 0, before + 2)? == "a.js ${before + 3}:0"
+    }
 }
 
 test "what is no map is refused" {

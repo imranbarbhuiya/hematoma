@@ -69,7 +69,7 @@ test "text that no person wrote takes no longer than its length" {
 }
 
 test "the list is in order, whatever the text is" {
-    for text in ["k = < m = Y => { q > (a) => { } }", "k = < m = Y => { q > (a) => { } } function b() { }", "a(<{b){>c=>{(}"] {
+    for text in ["k = < m = Y => { q > (a) => { } }", "k = < m = Y => { q > (a) => { } } function b() { }", "x<ymemo():} b {async }$${>"] {
         let found = functions_in(std.bytes.of_str(text))
         for i in 1..std.num.max(found.len(), 1) { assert found[i].at > found[i - 1].at }
     }
