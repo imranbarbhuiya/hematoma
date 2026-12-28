@@ -140,6 +140,54 @@ test "the maps of a deleted project go" {
     }
 }
 
+fn add_text(text: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<Option<i64>> = [Option<i64>.None]
+    store_texts([prepare(0, [1], text)], mut ids)?
+    ids[0] ?? 0
+}
+
+test "a function is found in every block of names" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let lines: Vec<str> = []
+        for n in 0..2_000 { lines.push("function f$n() { HERE }") }
+        let id = add_text(std.text.join(lines, "\n"))?
+        assert sql"SELECT COUNT(*) FROM functions".scalar<i64>()? >= 8
+        for n in 0u64..2_000 {
+            let inside = sql.tx_with(.ReadOnly, { mut tx: sql.Tx => function_of(tx, id, position(n, 16))? })?
+            let after = sql.tx_with(.ReadOnly, { mut tx: sql.Tx => function_of(tx, id, position(n, 400))? })?
+            std.test.assert_eq_str("inside", inside, "f$n")
+            std.test.assert_eq_str("after", after, "")
+        }
+    }
+}
+
+test "made-up places can't take all the time" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let _ = upload(DEBUG_ID)?
+        let places = Places.new()
+        for n in 0..MOST_LOOKUPS { assert places.find(1, 0, n, 1_000)?.is_some() }
+        assert places.find(1, 0, 90_000, 1_999)?.is_none()
+        // One that is known still works, and so does the next second.
+        assert places.find(1, 0, 5, 1_999)?.is_some()
+        assert places.find(1, 0, 90_000, 2_000)?.is_some()
+    }
+}
+
+test "an error grows only so much" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let places = Places.new()
+        let _ = upload(DEBUG_ID, MAP.replace("// one", "a".repeat(5_000)).replace("throw", "b".repeat(5_000)))?
+        let frame = r#"{"filename":"/app/dist/a.js","lineno":1,"colno":1}"#
+        let sent = failure(DEBUG_ID, "${"$frame,".repeat(5_000)}$frame")
+        let .Some(better) = make_readable(mut places, 1, sent, 5_000)? else { fail Damaged {} }
+        assert better.body.len() > sent.len() + 500_000
+        assert better.body.len() < sent.len() + MAX_FRAMES + 10_000
+    }
+}
+
 fn cut(line: str) -> str { line[..std.num.min(line.len(), 1_000)].clone() }
 
 test "a line is found in a long text, with those around it" {
@@ -147,7 +195,7 @@ test "a line is found in a long text, with those around it" {
         begin()?
         let lines: Vec<str> = []
         for n in 0..9_000 { lines.push(if n == 4_000 { "x".repeat(5_000) } else { "line $n" }) }
-        let id = sql.tx_write({ mut tx: sql.Tx => add_text(tx, std.text.join(lines, "\n"))? })?
+        let id = add_text(std.text.join(lines, "\n"))?
         assert sql"SELECT COUNT(*) FROM text_parts".scalar<i64>()? >= 3
         for n in 0..9_000 {
             // Every place where a part ends, and some others.

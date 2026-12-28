@@ -1,0 +1,57 @@
+namespace hematoma.core
+
+fn hash_of(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..20u64 { out.push(((n >> (i % 4 * 8)) & 255).to_u8()) }
+    out
+}
+
+fn piece(n: u64, project: i64 = 1) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx: sql.Tx => add_chunk(tx, project, hash_of(n), std.bytes.of_str("no zip file, but long enough"), 0)? })?
+}
+
+fn ask_for(name: u64, pieces: Vec<u64>) needs { sql.Db } fails { sql.Error } {
+    let hashes: Vec<Vec<u8>> = []
+    for n in pieces { hashes.push(hash_of(n)) }
+    let _ = sql.tx_write { mut tx: sql.Tx => begin_upload(tx, 1, hash_of(name), hashes, 0)? }?
+}
+
+test "pieces that nobody asks for are limited" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        for n in 0..MOST_WAITING.to_u64() { assert piece(n)? }
+        assert !piece(1_000)?
+        // One that is here already needs no room.
+        assert piece(5)?
+        assert piece(1_000, 2)?
+    }
+}
+
+test "a piece stays while another upload waits for it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        begin()?
+        for n in 1..4 { let _ = piece(n)? }
+        ask_for(100, [1])?
+        ask_for(101, [2])?
+        ask_for(102, [1])?
+        for left in [3i64, 2, 1] {
+            let .Some(upload) = next_upload()? else { fail Damaged {} }
+            read_upload(upload, 0) { false }?
+            assert sql"SELECT COUNT(*) FROM chunks".scalar<i64>()? == left
+        }
+        assert next_upload()?.is_none()
+    }
+}
+
+test "an upload that was broken off is said to be" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let _ = piece(1)?
+        ask_for(100, [1])?
+        let _ = next_upload()?
+        assert upload_status(1, hash_of(100), [hash_of(1)], 1)? is .Reading
+        drop_broken_uploads()?
+        assert upload_status(1, hash_of(100), [hash_of(1)], 1)? is .Failed(_)
+        assert next_upload()?.is_none()
+    }
+}

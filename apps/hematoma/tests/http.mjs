@@ -408,12 +408,20 @@ test('a big upload comes in pieces, and what is wrong with it is said', async ()
     [randomBytes(3_000_000), /not a zip file/],
     [Buffer.from('x'), /not a zip file/],
     [bundle([{ debugId: ID, map: payMap }]).subarray(100), /./],
+    [zip([['a.map', '{"mappings":1}'], ['manifest.json', JSON.stringify({ files: { 'a.map': { type: 'source_map', url: 'x'.repeat(1e6), headers: { 'debug-id': ID } } } })]]), /^x{1,1000}[^x]{0,3}: Its mappings are no text/],
   ]
   for (const [bytes, why] of refusals) {
     const answer = await upload(server, key, bytes)
     assert.equal(answer.state, 'error', String(why))
     assert.match(answer.detail, why)
   }
+  // A file that is named twice is read once.
+  const named = { type: 'source_map', url: '~/a.map', headers: { 'debug-id': ID } }
+  const twice = `{"files":{"a.map":${JSON.stringify(named)},"a.map":${JSON.stringify(named)}}}`
+  assert.equal((await upload(server, key, zip([['a.map', JSON.stringify(payMap)], ['manifest.json', twice]]))).state, 'ok')
+  const [last] = await uploads(server, project)
+  assert.equal(last.maps, 1)
+  assert.match(last.note, /^1 could not be read/)
   // Who asks again after a failure can try again.
   assert.equal((await upload(server, key, refusals[0][0])).state, 'error')
   assert.equal((await upload(server, key, randomBytes(2_000_000), { skip: (chunk) => chunk.length < 1_048_576 })).state, 'not_found')

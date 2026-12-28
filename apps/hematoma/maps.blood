@@ -120,31 +120,34 @@ fn assemble(project: i64, req: http.Request) -> Next needs { sql.Db, std.sys.Clo
 }
 
 /// Reads what was uploaded, one at a time, and deletes maps that nothing needs any more.
-fn maps_loop(bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn maps_loop(bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let next_sweep = now_ms()
-    hematoma.core.drop_broken_uploads() catch { e => std.sys.Stdio.eprintln("Could not read the uploads: $e") }
     while !bell.is_closed() {
-        let busy = read_next(bell) catch {
-            e => {
-                std.sys.Stdio.eprintln("Could not read an upload: $e")
-                false
-            },
-        }
-        if busy { continue }
         if now_ms() >= next_sweep {
             next_sweep = now_ms() + SWEEP_EVERY_MS
             sweep_maps(bell, keep) catch { e => std.sys.Stdio.eprintln("Could not delete old source maps: $e") }
         }
-        let wait = std.num.clamp(next_sweep - now_ms(), 1, SWEEP_EVERY_MS)
+        let wait = read_next(bell) catch {
+            e => {
+                std.sys.Stdio.eprintln("Could not read an upload: $e")
+                TRY_AGAIN_MS
+            },
+        }
+        if wait == 0 { continue }
+        wait = std.num.clamp(next_sweep - now_ms(), 1, wait)
         if bell.recv_timeout(wait.to_u64() * 1_000_000) is .Err(.Closed) { return }
     }
 }
 
-/// Whether there was one.
-fn read_next(bell: std.sync.Channel<bool>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let .Some(upload) = hematoma.core.next_upload()? else { return false }
+/// The disk may be full.
+const TRY_AGAIN_MS: i64 = 10_000
+
+/// How long there is nothing more to do.
+fn read_next(bell: std.sync.Channel<bool>) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    hematoma.core.drop_broken_uploads()?
+    let .Some(upload) = hematoma.core.next_upload()? else { return SWEEP_EVERY_MS }
     hematoma.core.read_upload(upload, now_ms()) { bell.is_closed() }?
-    true
+    0
 }
 
 fn sweep_maps(bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {

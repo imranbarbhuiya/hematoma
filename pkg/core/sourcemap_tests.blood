@@ -45,8 +45,22 @@ test "places are found in every block, also when a line is not in order" {
     assert find(map, 1, 2)? == ""
 }
 
+test "several places at one spot are one" {
+    let many = "AAAA${",AACA".repeat(9_000)},CAAA"
+    let map = read_map(std.bytes.of_str("{\"sources\":[\"a.js\"],\"mappings\":\"$many\"}"))?
+    assert map.blocks.len() == 1
+    assert find(map, 0, 0)? == "a.js 9000:0"
+}
+
+test "a line with very many places" {
+    let many = "AAAA${",CACA".repeat(200_000)}"
+    let map = read_map(std.bytes.of_str("{\"sources\":[\"a.js\"],\"mappings\":\"$many\"}"))?
+    for i in [0u64, 65_535, 65_536, 65_537, 131_072, 200_000] { assert find(map, 0, i)? == "a.js $i:0" }
+}
+
 test "what is no map is refused" {
     for text in [
+        r#"{"sections":[{"offset":{"line":5,"column":0},"map":{"mappings":"A"}},{"offset":{"line":4,"column":0},"map":{"mappings":"A"}}]}"#,
         "", "[]", "{}", r#"{"mappings":5}"#, r#"{"mappings":""}"#,
         r#"{"sources":["a"],"mappings":"A?"}"#, r#"{"sources":["a"],"mappings":"AAA"}"#, r#"{"sources":["a"],"mappings":"g"}"#,
         r#"{"sources":["a"],"mappings":"ACAA"}"#, r#"{"sources":["a"],"mappings":"AADA"}"#, r#"{"sources":["a"],"mappings":"gggggggggggggB"}"#,

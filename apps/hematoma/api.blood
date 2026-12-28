@@ -119,14 +119,14 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
         LOGIN => .Reply(login(access, door, req)),
         LOGOUT => .Reply(if !from_own_page(access, req) { refused(403, "Another site sent this") } else { http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") }),
         _ => match may_enter(access, door, req, now_ms()) {
-            .Open => manage(mut places, route, req)?,
+            .Open => manage(route, req)?,
             .Refused => .Reply(refused(401, "Log in first")),
             .Later => .Reply(too_often()),
         },
     }
 }
 
-fn manage(mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
+fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
 {
     let id = std.num.parse_i64(req.param(0) ?? "0") ?? 0
     .Reply(match route {
@@ -178,7 +178,9 @@ fn manage(mut places: hematoma.core.Places, route: u32, req: http.Request) -> Ne
             out.push_str(std.json.encode(info))
             out.push_str(",\"error\":")
             out.push_bytes(body)
-            if hematoma.core.make_readable(mut places, info.project, body, now_ms())? is .Some(readable) {
+            // With places of its own, so that a flood of errors can't use up the lookups for this one.
+            let places = hematoma.core.Places.new()
+            if with_maps(mut places, info.project, body) is .Some(readable) {
                 out.push_str(",\"readable\":")
                 out.push_bytes(readable.body)
             }
@@ -225,7 +227,7 @@ fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) 
 fn with_maps(mut places: hematoma.core.Places, project: i64, error: [u8]) -> Option<hematoma.core.Readable> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     hematoma.core.make_readable(mut places, project, error, now_ms()) catch {
         _ => {
-            std.sys.Stdio.eprintln("Could not read a source map. The error is saved without it")
+            std.sys.Stdio.eprintln("Could not read a source map. The error goes on without it")
             .None
         },
     }

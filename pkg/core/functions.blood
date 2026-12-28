@@ -4,16 +4,26 @@ namespace hematoma.core
 // source text: a function reaches from its name to the end of its body. This knows enough of JavaScript,
 // TypeScript and JSX for that, and no more. What it doesn't understand is left without a name.
 
-/// Positions are a line and a column in one number, so that they compare.
-@derive(std.Json)
-pub struct Function {
+struct Function {
     from: u64
     to: u64
     name: str
 }
 
+/// From here on the code is in the function with this name, or in none. The next one ends it.
+@derive(std.Json)
+struct Stretch {
+    at: u64
+    name: str
+}
+
 /// In a bigger text no names are looked for.
 const LONGEST_SOURCE: u64 = 2_097_152
+
+/// Of a name. A longer one was made by a program.
+const LONGEST_NAME: u64 = 200
+/// How far to look back for the start of something. Real code needs less, and other text must not take long.
+const FAR: u64 = 16
 
 const WORD: u8 = 'w'
 /// A string, a template, a number or a regular expression.
@@ -53,30 +63,60 @@ struct Lexer {
     column: u64
     tokens: Vec<Token>
     open: Vec<Bracket>
+    /// How many of these are braces.
+    braces: u64
+    /// The last line on which a quote of this kind had no end, counted from 1.
+    single: u64
+    double: u64
+    slash: u64
     found: Vec<Function>
 }
 
+/// A line and a column in one number, so that they compare.
 pub fn position(line: u64, column: u64) -> u64 { line << 32 | column }
 
-/// Those with a name, in the order in which they begin. Lines and columns count from 0, columns in UTF-16.
-pub fn functions_in(text: [u8]) -> Vec<Function> {
+/// Which function each part of a text is in. Lines and columns count from 0, columns in UTF-16.
+fn functions_in(text: [u8]) -> Vec<Stretch> {
     if text.len() > LONGEST_SOURCE { return [] }
-    let r = Lexer { text, i: 0, line: 0, column: 0, tokens: [], open: [], found: [] }
+    let r = Lexer { text, i: 0, line: 0, column: 0, tokens: [], open: [], braces: 0, single: 0, double: 0, slash: 0, found: [] }
     while r.i < text.len() { r.step() }
-    while r.open.len() > 0 { r.close_top() }
+    while r.open.len() > 0 {
+        let end = position(r.line, r.column)
+        let _ = r.pop(end)
+    }
     let found = r.found
     std.slice.sort_by(mut found) { a, b => std.Ord.cmp(a.from, b.from) }
-    found
+    let all: Vec<Stretch> = []
+    // The functions around the place, from the outside in.
+    let around: Vec<u64> = []
+    for i in 0..found.len() {
+        leave(mut around, mut all, found, found[i].from)
+        enter(mut all, found[i].from, found[i].name)
+        around.push(i)
+    }
+    leave(mut around, mut all, found, std.u64.MAX)
+    all
 }
 
-/// The innermost one around this position.
-fn function_at(all: [Function], at: u64) -> str {
-    let innermost: Option<u64> = .None
-    for i in 0..all.len() {
-        if all[i].from > at { break }
-        if at < all[i].to { innermost = .Some(i) }
+/// Ends those that end at or before this place.
+fn leave(mut around: Vec<u64>, mut all: Vec<Stretch>, found: Vec<Function>, at: u64) {
+    while around.len() > 0 && found[around[around.len() - 1]].to <= at {
+        let end = found[around[around.len() - 1]].to
+        around.truncate(around.len() - 1)
+        enter(mut all, end, if around.is_empty() { "" } else { found[around[around.len() - 1]].name })
     }
-    if innermost is .Some(i) { all[i].name.clone() } else { "" }
+}
+
+/// Of several at one place only the last counts.
+fn enter(mut all: Vec<Stretch>, at: u64, name: str) {
+    if all.len() > 0 && all[all.len() - 1].at == at { all.truncate(all.len() - 1) }
+    all.push(Stretch { at, name: name.clone() })
+}
+
+fn function_at(all: [Stretch], at: u64) -> str {
+    let last: Option<u64> = .None
+    for i in 0..all.len() { if all[i].at <= at { last = .Some(i) } }
+    if last is .Some(i) { all[i].name.clone() } else { "" }
 }
 
 fn is_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b == '#' || b >= 0x80 }
@@ -98,7 +138,7 @@ fn Lexer.skip(mut r: Lexer, to: u64) { while r.i < to { r.next() } }
 fn Lexer.word(r: Lexer, i: u64) -> str {
     if i >= r.tokens.len() { return "" }
     let t = r.tokens[i]
-    if t.kind == WORD { std.text.from_utf8_lossy(r.text[t.from..t.to]) } else { "" }
+    if t.kind == WORD { std.text.from_utf8_lossy(r.text[t.from..std.num.min(t.to, t.from + LONGEST_NAME)]) } else { "" }
 }
 
 fn Lexer.kind(r: Lexer, i: u64) -> u8 { if i < r.tokens.len() { r.tokens[i].kind } else { 0 } }
@@ -177,7 +217,10 @@ fn Lexer.begins_regex(r: Lexer) -> bool {
 
 fn is_one_of(word: str, words: str) -> bool { !word.is_empty() && words.split(" ").any { w => w == word } }
 
-fn Lexer.end_of_quoted(r: Lexer, quote: u8) -> Option<u64> {
+/// Once there was no end, the rest of the line has none either.
+fn Lexer.end_of_quoted(mut r: Lexer, quote: u8) -> Option<u64> {
+    let line = r.line + 1
+    if line == (if quote == '/' { r.slash } else if quote == '"' { r.double } else { r.single }) { return .None }
     let i = r.i + 1
     let in_class = false
     while i < r.text.len() && r.text[i] != '\n' {
@@ -190,6 +233,7 @@ fn Lexer.end_of_quoted(r: Lexer, quote: u8) -> Option<u64> {
         if b == quote && !in_class { return .Some(i + 1) }
         i += 1
     }
+    if quote == '/' { r.slash = line } else if quote == '"' { r.double = line } else { r.single = line }
     .None
 }
 
@@ -203,12 +247,16 @@ fn Lexer.add(mut r: Lexer, token: Token) {
     if t.kind == '<' && i > 0 && r.kind(i - 1) == WORD && r.tokens[i - 1].to == t.from { r.open.push(Bracket { kind: '<', token: i, function: .None, class: "" }) }
     if t.kind == '>' && r.top() == '<' { let _ = r.pop(t.at) }
     match t.kind {
-        '(' | '[' | INSERT => r.open.push(Bracket { kind: t.kind, token: i, function: .None, class: "" }),
+        '(' | '[' | INSERT => {
+            if t.kind == INSERT { r.braces += 1 }
+            r.open.push(Bracket { kind: t.kind, token: i, function: .None, class: "" })
+        },
         '{' => {
             let function = if after_arrow { r.arrow(i - 1) } else { r.named(i) }
             let class = if after_arrow || function.is_some() { "" } else { r.class_name(i) }
             // Without semicolons nothing else ends them before the next method.
             if !after_arrow && function.is_some() { r.end_expressions(t.at) }
+            r.braces += 1
             r.open.push(Bracket { kind: '{', token: i, function, class })
         },
         ')' | ']' => {
@@ -222,7 +270,7 @@ fn Lexer.add(mut r: Lexer, token: Token) {
             if r.top() == opens { t.mate = r.pop(t.at) }
         },
         '}' => {
-            if r.open.any({ o => o.kind == '{' || o.kind == INSERT }) {
+            if r.braces > 0 {
                 while true {
                     let kind = r.top()
                     t.mate = r.pop(t.at)
@@ -242,7 +290,7 @@ fn Lexer.add(mut r: Lexer, token: Token) {
 /// Without a semicolon, `x => x.id` ends before a line that is not further in than the one where it began.
 fn Lexer.begins_statement(r: Lexer, t: Token) -> bool {
     if r.tokens.is_empty() || t.at >> 32 == r.tokens[r.tokens.len() - 1].at >> 32 { return false }
-    for i in 0..r.open.len() {
+    for i in 0..std.num.min(r.open.len(), FAR) {
         let kind = r.open[r.open.len() - 1 - i].kind
         if kind != '<' { return kind == EXPRESSION && (t.at & 0xffff_ffff) <= r.open[r.open.len() - 1 - i].indent }
     }
@@ -266,13 +314,9 @@ fn Lexer.end_expressions(mut r: Lexer, at: u64) { while r.top() == EXPRESSION { 
 /// Ends what was opened last. Returns the token that opened it.
 fn Lexer.pop(mut r: Lexer, at: u64) -> u64 {
     let open = r.open.pop() ?? return 0
+    if open.kind == '{' || open.kind == INSERT { r.braces -= 1 }
     if open.function is .Some(function) { r.found.push(Function { from: function.from, to: if open.kind == EXPRESSION { at } else { at + 1 }, name: function.name.clone() }) }
     open.token
-}
-
-fn Lexer.close_top(mut r: Lexer) {
-    let end = position(r.line, r.column)
-    let _ = r.pop(end)
 }
 
 /// The token before `i`, past a whole pair of brackets if it closes one.
@@ -296,7 +340,7 @@ fn Lexer.function(r: Lexer, start: u64, name: str) -> Option<Function> {
     if name.is_empty() { return .None }
     // A method of a class is known by both names.
     let class = ""
-    for i in 0..r.open.len() {
+    for i in 0..std.num.min(r.open.len(), FAR) {
         let open = r.open[r.open.len() - 1 - i]
         class = open.class.clone()
         if open.kind != EXPRESSION { break }
@@ -337,7 +381,8 @@ fn Lexer.before_generics(r: Lexer, i: u64) -> u64 {
         if r.kind(at) == '>' { depth += 1 }
         if r.kind(at) == '<' { depth -= 1 }
         if at == 0 { return i }
-        at = if depth > 0 && r.before(at) != at { r.before(at) } else { at }
+        if depth > 0 { at = r.before(at) }
+        if at == 0 { return i }
         at -= 1
         if depth == 0 { return at }
     }
@@ -369,22 +414,25 @@ const WRAPPERS: str = "useCallback memo forwardRef observer debounce throttle"
 
 /// What the function that starts at token `start` is assigned to.
 fn Lexer.assigned(r: Lexer, start: u64) -> str {
-    if start < 2 { return "" }
-    match r.kind(start - 1) {
-        ':' => {
-            let property = start - 2
-            // Otherwise it is "a ? b : () => {}".
-            if property == 0 || (r.kind(property - 1) != ',' && r.kind(property - 1) != '{') { "" } else { r.word(property) }
-        },
-        '(' => {
-            let callee = r.before_generics(start - 2)
-            if !is_one_of(r.word(callee), WRAPPERS) { return "" }
-            if callee > 1 && r.kind(callee - 1) == '.' { callee -= 2 }
-            r.assigned(callee)
-        },
-        '=' => r.assigned_variable(start - 1),
-        _ => "",
+    let at = start
+    for _ in 0..FAR {
+        if at < 2 { return "" }
+        match r.kind(at - 1) {
+            ':' => {
+                let property = at - 2
+                // Otherwise it is "a ? b : () => {}".
+                return if property == 0 || (r.kind(property - 1) != ',' && r.kind(property - 1) != '{') { "" } else { r.word(property) }
+            },
+            '=' => return r.assigned_variable(at - 1),
+            '(' => {
+                at = r.before_generics(at - 2)
+                if !is_one_of(r.word(at), WRAPPERS) { return "" }
+                if at > 1 && r.kind(at - 1) == '.' { at -= 2 }
+            },
+            _ => return "",
+        }
     }
+    ""
 }
 
 /// The name before the "=" at token `equals`, where there can be a type in between.

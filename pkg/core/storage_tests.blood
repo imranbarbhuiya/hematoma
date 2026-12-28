@@ -79,6 +79,24 @@ test "an error that is sent twice is stored once" {
     }
 }
 
+test "an error counts for the hour with what it takes on the disk" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1))?
+        let first = sql"SELECT length(first) FROM chapters".scalar<i64>()?.to_u64()
+        let one = (w.stored.get_cloned(1i64) ?? Stored {}).bytes
+        assert one > first + 2 * ROWS
+        let _ = save(mut w, sample(2))?
+        let two = (w.stored.get_cloned(1i64) ?? Stored {}).bytes
+        assert two > one + ROWS && two - one < one - first + ROWS
+        w.stored.insert(1i64, Stored { issues: 1, bytes: MOST_BYTES })
+        assert save(mut w, sample(3))? == .Counted
+        assert save(mut w, sample(3), 1_000, 2)? == .New
+        assert save(mut w, sample(3), HOUR)? == .Again
+    }
+}
+
 test "a resolved issue comes back with its next error" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?

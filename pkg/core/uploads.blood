@@ -5,6 +5,10 @@ namespace hematoma.core
 
 pub const CHUNK: u64 = 1_048_576
 pub const MOST_CHUNKS: u64 = 256
+/// Pieces of one project that can wait. Those of an upload that was broken off go after a day.
+const MOST_WAITING: i64 = 512
+/// Unpacked, all files of one upload.
+const MOST_UNPACKED: u64 = 2_147_483_648
 /// Unpacked. While it is read, a map takes about four times its size in memory.
 const MAX_MAP: u64 = 67_108_864
 /// The list of what is in the zip file.
@@ -24,8 +28,12 @@ pub fn project_of_upload_key(key: str) -> Option<i64> needs { sql.Db } fails { s
     sql"SELECT id FROM projects WHERE upload = $key".scalar_opt<i64>()?
 }
 
-pub fn add_chunk(tx: sql.Tx, project: i64, hash: Vec<u8>, body: Vec<u8>, now: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"INSERT INTO chunks(project, hash, added, body) SELECT $project, $hash, $now, $body WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE project = $project AND hash = $hash)")?
+/// Whether there was room for it.
+pub fn add_chunk(tx: sql.Tx, project: i64, hash: Vec<u8>, body: Vec<u8>, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if tx.scalar<bool>(sql"SELECT EXISTS (SELECT 1 FROM chunks WHERE project = $project AND hash = $hash)")? { return true }
+    if tx.scalar<i64>(sql"SELECT COUNT(*) FROM chunks WHERE project = $project")? >= MOST_WAITING { return false }
+    let _ = tx.exec(sql"INSERT INTO chunks(project, hash, added, body) VALUES($project, $hash, $now, $body)")?
+    true
 }
 
 pub enum UploadStatus {
@@ -89,10 +97,10 @@ pub struct Upload {
     chunks: Vec<u8>
 }
 
-/// One that was being read when the server broke down could break it again.
+/// One that was being read when the server or the database broke down could do it again. Only one is read at a time.
 pub fn drop_broken_uploads() needs { sql.Db } fails { sql.Error } {
     let _ = sql.tx_write { mut tx: sql.Tx =>
-        let _ = tx.exec(sql"UPDATE uploads SET state = $FAILED, note = 'The server broke down while it read this' WHERE state = $READING")?
+        let _ = tx.exec(sql"UPDATE uploads SET state = $FAILED, note = 'Reading it was broken off. Upload it again' WHERE state = $READING")?
     }?
 }
 
@@ -105,7 +113,7 @@ pub fn next_upload() -> Option<Upload> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Takes the maps out. If the server is to stop, it begins again after the next start.
-pub fn read_upload(upload: Upload, now: i64, stops: () -> bool) needs { sql.Db } fails { sql.Error } {
+pub fn read_upload(upload: Upload, now: i64, stops: () -> bool) needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let id = upload.id
     let (state, maps, note) = read_bundle(upload, now, stops) catch {
         BadUpload { why } => (FAILED, 0i64, why),
@@ -117,7 +125,8 @@ pub fn read_upload(upload: Upload, now: i64, stops: () -> bool) needs { sql.Db }
         if state == WAITING { return }
         for i in 0..upload.chunks.len() / 20 {
             let hash = std.slice.to_vec(upload.chunks[i * 20..i * 20 + 20])
-            let _ = tx.exec(sql"DELETE FROM chunks WHERE project = ${upload.project} AND hash = $hash")?
+            // Two builds can share a piece.
+            let _ = tx.exec(sql"DELETE FROM chunks WHERE project = ${upload.project} AND hash = $hash AND NOT EXISTS (SELECT 1 FROM uploads WHERE project = ${upload.project} AND state = $WAITING AND instr(chunks, $hash) > 0)")?
         }
     }?
 }
@@ -127,7 +136,7 @@ pub struct BadUpload { why: str }
 @derive(Copy)
 struct Stopped {}
 
-fn read_bundle(upload: Upload, now: i64, stops: () -> bool) -> (i64, i64, str) needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+fn read_bundle(upload: Upload, now: i64, stops: () -> bool) -> (i64, i64, str) needs { sql.Db, std.sys.Random } fails { sql.Error, BadUpload, Stopped } {
     let zip = open_zip(upload)?
     let manifest = zip.read("manifest.json")?
     let files = std.json.Cursor.new(manifest).field("files") ?? fail BadUpload { why: "Its manifest.json has no files" }
@@ -140,7 +149,7 @@ fn read_bundle(upload: Upload, now: i64, stops: () -> bool) -> (i64, i64, str) n
         if text(field.value, "type") != "source_map" { continue }
         if stops() { fail Stopped {} }
         let path = field.key_str() ?? continue
-        let name = or(text(field.value, "url"), path)
+        let name = short(or(text(field.value, "url"), path))
         let id = if part(field.value, "headers") is .Some(headers) { uuid_of(text(headers, "debug-id")) } else { Option<Vec<u8>>.None }
         let .Some(debug) = id else {
             nameless += 1
@@ -179,11 +188,12 @@ struct Zip {
     size: u64
     /// Where the first file would be, if nothing came before it.
     base: u64
-    entries: Map<str, Entry>
+    unpacked: u64
+    entries: std.SecureMap<str, Entry>
 }
 
-fn open_zip(upload: Upload) -> Zip needs { sql.Db } fails { sql.Error, BadUpload } {
-    let zip = Zip { project: upload.project, chunks: upload.chunks.clone(), size: 0, base: 0, entries: Map.new() }
+fn open_zip(upload: Upload) -> Zip needs { sql.Db, std.sys.Random } fails { sql.Error, BadUpload } {
+    let zip = Zip { project: upload.project, chunks: upload.chunks.clone(), size: 0, base: 0, unpacked: 0, entries: std.SecureMap.new() ?? fail BadUpload { why: "This computer gives no random numbers" } }
     let count = upload.chunks.len() / 20
     for i in 0..count {
         let hash = std.slice.to_vec(upload.chunks[i * 20..i * 20 + 20])
@@ -219,9 +229,13 @@ fn open_zip(upload: Upload) -> Zip needs { sql.Db } fails { sql.Error, BadUpload
     zip
 }
 
-fn Zip.read(zip: Zip, name: str) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
-    let .Some(entry) = zip.entries.get_cloned(name) else { fail BadUpload { why: "It has no file $name" } }
+/// Each file can be read once, or a small zip file could fill the disk by naming one of them many times.
+fn Zip.read(mut zip: Zip, name: str) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
+    let .Some(entry) = zip.entries.get_cloned(name) else { fail BadUpload { why: "It has no file ${short(name)}, or has it twice" } }
+    let _ = zip.entries.remove(name)
     if entry.unpacked > MAX_MAP || entry.size > MAX_MAP { fail BadUpload { why: "It is bigger than ${MAX_MAP / 1_048_576} MiB" } }
+    zip.unpacked += entry.unpacked
+    if zip.unpacked > MOST_UNPACKED { fail BadUpload { why: "All its files together are too big. Upload them in parts" } }
     let head = zip.bytes(zip.base + entry.at, 30)?
     let from = zip.base + entry.at + 30 + std.bytes.load_u16_le(head, 26).to_u64() + std.bytes.load_u16_le(head, 28).to_u64()
     let body = zip.bytes(from, entry.size)?

@@ -9,13 +9,20 @@ const PART: u64 = 32_768
 const LONGEST_LINE: u64 = 1_000
 /// Lines before and after the one where it happened.
 const AROUND: u64 = 5
-/// Unpacked, the names of the functions in a text of `LONGEST_SOURCE`.
-const MAX_FUNCTIONS: u64 = 268_435_456
 const MAX_PART: u64 = PART + LONGEST_LINE + 4
-/// Bytes of texts in one transaction, so that errors still get in.
-const TEXT_GROUP: u64 = 1_048_576
-/// Frames of one error that are looked up. Each takes up to four reads.
-const MOST_FRAMES: u64 = 250
+/// Texts in one transaction, and their bytes, so that errors still get in.
+const TEXT_GROUP: u64 = 200
+const TEXT_GROUP_BYTES: u64 = 1_048_576
+/// Changes of the function in one block.
+const FUNCTION_BLOCK: u64 = 256
+const MAX_FUNCTION_BLOCK: u64 = 1_048_576
+/// Frames of one error that are looked at.
+const MOST_FRAMES: u64 = 1_000
+/// Places that one worker looks up in a second. Remembered ones don't count. Real apps have fewer, and whoever
+/// makes places up can't keep the others waiting.
+const MOST_LOOKUPS: u64 = 500
+/// What the frames of one error can grow to. The code around a frame is about a kilobyte.
+const MAX_FRAMES: u64 = 2_097_152
 /// A map that no error ever needed goes after this time.
 const UNUSED_MAP: i64 = 90 * 24 * HOUR
 /// Some stacks have hundreds of files.
@@ -28,27 +35,33 @@ pub fn add_map(project: i64, debug: Vec<u8>, file: str, json: [u8], now: i64) ->
     let map = read_map(json)?
     let texts: Vec<Option<i64>> = []
     let without: u64 = 0
-    let i: u64 = 0
-    while i < map.texts.len() {
-        let from = i
-        // A failed group leaves no trace, and one that was stored without its map is found by `sweep_maps`.
-        let ids = sql.tx_write { mut tx: sql.Tx =>
-            let ids: Vec<Option<i64>> = []
-            let size: u64 = 0
-            while from + ids.len() < map.texts.len() && size < TEXT_GROUP {
-                let at = map.texts[from + ids.len()]
-                let text = if at == 0 { "" } else { std.json.Cursor.new(json[at..]).as_str() ?? "" }
-                size += text.len()
-                ids.push(if at == 0 { Option<i64>.None } else { .Some(add_text(tx, text)?) })
-            }
-            ids
-        }?
-        i += ids.len()
-        for id in ids {
-            if id.is_none() { without += 1 }
-            texts.push(id)
+    let group: Vec<Prepared> = []
+    let size: u64 = 0
+    for i in 0..map.texts.len() {
+        if map.texts[i] == 0 {
+            texts.push(.None)
+            without += 1
+            continue
+        }
+        let text = std.json.Cursor.new(json[map.texts[i]..]).as_str() ?? ""
+        let hash = std.slice.to_vec(std.crypto.sha256(std.bytes.of_str(text)))
+        // Many releases have the same text, so it is stored once.
+        if sql"SELECT id FROM texts WHERE hash = $hash".scalar_opt<i64>()? is .Some(id) {
+            texts.push(.Some(id))
+            continue
+        }
+        // Filled in when the group is stored.
+        texts.push(.Some(0))
+        size += text.len()
+        // Before the transaction, because it takes the longest.
+        group.push(prepare(i, hash, text))
+        if group.len() >= TEXT_GROUP || size >= TEXT_GROUP_BYTES {
+            store_texts(group, mut texts)?
+            group = []
+            size = 0
         }
     }
+    store_texts(group, mut texts)?
     sql.tx_write { mut tx: sql.Tx =>
         // The same build again.
         if tx.scalar_opt<i64>(sql"SELECT id FROM maps WHERE project = $project AND debug = $debug")? is .Some(old) { remove_map(tx, old)? }
@@ -59,19 +72,23 @@ pub fn add_map(project: i64, debug: Vec<u8>, file: str, json: [u8], now: i64) ->
     without
 }
 
-/// Many releases have the same text, so it is stored once.
-fn add_text(tx: sql.Tx, text: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let bytes = std.bytes.of_str(text)
-    let hash = std.slice.to_vec(std.crypto.sha256(bytes))
-    if tx.scalar_opt<i64>(sql"SELECT id FROM texts WHERE hash = $hash")? is .Some(id) { return id }
-    let functions = std.compress.zstd.compress(std.bytes.of_str(std.json.encode(functions_in(bytes))))
-    let id = tx.scalar<i64>(sql"INSERT INTO texts(hash, functions) VALUES($hash, $functions) RETURNING id")?
+/// A text as it goes into the database.
+struct Prepared {
+    /// Its number in the map.
+    source: u64
+    hash: Vec<u8>
+    parts: Vec<Block>
+    functions: Vec<Block>
+}
+
+fn prepare(source: u64, hash: Vec<u8>, text: str) -> Prepared {
+    let p = Prepared { source, hash: hash.clone(), parts: [], functions: [] }
     let part = std.bytes.Bytes.new()
-    let first: i64 = 0
-    let line: i64 = 0
-    for row in text.split("\n") {
+    let first: u64 = 0
+    let line: u64 = 0
+    for row in std.text.split_views(text, "\n") {
         if part.len() > PART {
-            add_part(tx, id, first, part)?
+            p.parts.push(Block { at: first, body: std.compress.zstd.compress(part) })
             part.truncate(0)
             first = line
         }
@@ -79,13 +96,35 @@ fn add_text(tx: sql.Tx, text: str) -> i64 needs { sql.Db } fails { sql.Error } {
         part.push_byte('\n')
         line += 1
     }
-    add_part(tx, id, first, part)?
-    id
+    p.parts.push(Block { at: first, body: std.compress.zstd.compress(part) })
+    let all = functions_in(std.bytes.of_str(text))
+    let i: u64 = 0
+    while i < all.len() {
+        let block = std.slice.to_vec(all[i..std.num.min(i + FUNCTION_BLOCK, all.len())])
+        p.functions.push(Block { at: all[i].at, body: std.compress.zstd.compress(std.bytes.of_str(std.json.encode(block))) })
+        i += FUNCTION_BLOCK
+    }
+    p
 }
 
-fn add_part(tx: sql.Tx, text: i64, line: i64, part: [u8]) needs { sql.Db } fails { sql.Error } {
-    let body = std.compress.zstd.compress(part)
-    let _ = tx.exec(sql"INSERT INTO text_parts(text, line, body) VALUES($text, $line, $body)")?
+/// If the map is never stored, `sweep_uploads` finds them.
+fn store_texts(group: Vec<Prepared>, mut texts: Vec<Option<i64>>) needs { sql.Db } fails { sql.Error } {
+    let ids = sql.tx_write { mut tx: sql.Tx =>
+        let ids: Vec<i64> = []
+        for p in group {
+            // The same text can be twice in a group.
+            if tx.scalar_opt<i64>(sql"SELECT id FROM texts WHERE hash = ${p.hash}")? is .Some(id) {
+                ids.push(id)
+                continue
+            }
+            let id = tx.scalar<i64>(sql"INSERT INTO texts(hash) VALUES(${p.hash}) RETURNING id")?
+            for b in p.parts { let _ = tx.exec(sql"INSERT INTO text_parts(text, line, body) VALUES($id, ${b.at.to_i64()}, ${b.body})")? }
+            for b in p.functions { let _ = tx.exec(sql"INSERT INTO functions(text, at, body) VALUES($id, ${b.at.to_i64()}, ${b.body})")? }
+            ids.push(id)
+        }
+        ids
+    }?
+    for i in 0..group.len() { texts[group[i].source] = .Some(ids[i]) }
 }
 
 // Deleting
@@ -104,6 +143,7 @@ fn remove_map(tx: sql.Tx, map: i64) needs { sql.Db } fails { sql.Error } {
 fn remove_unused_text(tx: sql.Tx, text: i64) needs { sql.Db } fails { sql.Error } {
     if tx.scalar_opt<i64>(sql"SELECT map FROM map_sources WHERE text = $text LIMIT 1")?.is_some() { return }
     let _ = tx.exec(sql"DELETE FROM text_parts WHERE text = $text")?
+    let _ = tx.exec(sql"DELETE FROM functions WHERE text = $text")?
     let _ = tx.exec(sql"DELETE FROM texts WHERE id = $text")?
 }
 
@@ -165,13 +205,15 @@ pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64) -> 
     if images.is_empty() || sql"SELECT id FROM maps WHERE project = $project LIMIT 1".scalar_opt<i64>()?.is_none() { return .None }
     let pieces: Vec<Piece> = []
     let left = MOST_FRAMES
+    let grown: u64 = 0
     if list(root, "exception") is .Some(found) {
         let all = found
         while next_place(mut all) is .Some((exception, before)) {
             let frames = frames(exception) ?? continue
-            while left > 0 && next_place(mut frames) is .Some((frame, at)) {
+            while left > 0 && grown < MAX_FRAMES && next_place(mut frames) is .Some((frame, at)) {
                 left -= 1
-                let .Some(better) = original_frame(mut places, project, frame, mut images)? else { continue }
+                let .Some(better) = original_frame(mut places, project, frame, mut images, now)? else { continue }
+                grown += better.len()
                 let from = before + at
                 pieces.push(Piece { from, to: from + (frame.raw() ?? continue).len(), frame: better })
             }
@@ -205,7 +247,7 @@ fn images_of(root: std.json.Cursor) -> Vec<Image> {
 
 fn whole_number(c: std.json.Cursor, key: str) -> u64 { c.u64_or(key, 0) ?? 0 }
 
-fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
+fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
     // Both count from 1.
     let line = whole_number(frame, "lineno")
     let column = std.num.max(whole_number(frame, "colno"), 1)
@@ -219,7 +261,7 @@ fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut 
             images[i].map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug".query_opt<MapRow>()?)
         }
         let .Some(.Some(row)) = images[i].map else { return .None }
-        let .Some(written) = places.find(row.id, line - 1, column - 1)? else { return .None }
+        let .Some(written) = places.find(row.id, line - 1, column - 1, now)? else { return .None }
         return .Some(write_frame(frame, written))
     }
     .None
@@ -238,18 +280,36 @@ struct Written {
 
 /// What was looked up lately. An app that crashes in a loop asks for the same few places thousands of times. An
 /// entry is never wrong, because a map doesn't change and its id is never used twice.
-pub struct Places { known: Map<str, Option<Written>> }
+pub struct Places {
+    known: Map<str, Option<Written>>
+    size: u64
+    /// Lookups in this second.
+    second: i64
+    lookups: u64
+}
 
-/// Each takes about a kilobyte.
 const MOST_PLACES: u64 = 1_000
+/// Their bytes, about.
+const MAX_PLACES: u64 = 2_097_152
 
-pub fn Places.new() -> Places { Places { known: Map.new() } }
+pub fn Places.new() -> Places { Places { known: Map.new(), size: 0, second: 0, lookups: 0 } }
 
-fn Places.find(mut p: Places, map: i64, line: u64, column: u64) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+fn Places.find(mut p: Places, map: i64, line: u64, column: u64, now: i64) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     let key = "$map $line $column"
     if p.known.get_cloned(key) is .Some(known) { return known }
+    if p.second != now / 1_000 {
+        p.second = now / 1_000
+        p.lookups = 0
+    }
+    if p.lookups >= MOST_LOOKUPS { return .None }
+    p.lookups += 1
     let written = look_up(map, line, column)?
-    if p.known.len() >= MOST_PLACES { p.known.clear() }
+    let size = if written is .Some(w) { w.file.len() + w.context.len() + (w.function ?? "").len() + 100 } else { 100 }
+    if p.known.len() >= MOST_PLACES || p.size + size > MAX_PLACES {
+        p.known.clear()
+        p.size = 0
+    }
+    p.size += size
     p.known.insert(key, written.clone())
     written
 }
@@ -269,13 +329,17 @@ fn look_up(map: i64, line: u64, column: u64) -> Option<Written> needs { sql.Db }
         let .Some(source) = tx.query_opt<SourceRow>(sql"SELECT name, text FROM map_sources WHERE map = $map AND source = ${o.source.to_i64()}")? else { return .None }
         let written = Written { file: source.name.clone(), line: o.line, column: o.column, function: .None, context: "" }
         if source.text is .Some(text) {
-            let functions = tx.query_one<Body>(sql"SELECT functions AS body FROM texts WHERE id = $text")?
-            let all = std.compress.zstd.decompress(functions.body, MAX_FUNCTIONS) ?? fail Damaged {}
-            written.function = .Some(function_at(std.json.decode_bytes<Vec<Function>>(all) ?? fail Damaged {}, position(o.line, o.column)))
+            written.function = .Some(function_of(tx, text, position(o.line, o.column))?)
             written.context = context_of(tx, text, o.line)?
         }
         .Some(written)
     }?
+}
+
+fn function_of(tx: sql.Tx, text: i64, at: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } {
+    let .Some(block) = tx.query_opt<Body>(sql"SELECT body FROM functions WHERE text = $text AND at <= ${at.to_i64()} ORDER BY at DESC LIMIT 1")? else { return "" }
+    let all = std.compress.zstd.decompress(block.body, MAX_FUNCTION_BLOCK) ?? fail Damaged {}
+    function_at(std.json.decode_bytes<Vec<Stretch>>(all) ?? fail Damaged {}, at)
 }
 
 fn write_frame(frame: std.json.Cursor, written: Written) -> std.bytes.Bytes {

@@ -52,7 +52,25 @@ test "without semicolons a short function ends with its line" {
 
 test "columns count like JavaScript does" {
     let found = functions_in(std.bytes.of_str("/* é😀 */ function pay() { }"))
-    assert found.len() == 1
-    assert found[0].from == position(0, 19)
-    assert found[0].to == position(0, 28)
+    assert found.len() == 2
+    assert found[0].at == position(0, 19) && found[0].name == "pay"
+    assert found[1].at == position(0, 28) && found[1].name == ""
+}
+
+test "text that no person wrote takes no longer than its length" {
+    // Far more than a stack holds, and minutes for anything that looks back to the start each time.
+    for piece in [
+        "=/[", "(", "{", "}", "a=b=>", "a<\n", "\\'", "'", "\\\"", "`$${", "memo(", "x=memo(", "class a{", "a:(", "=>", "[", "*/", "/*", ")", "a?b:", "<a>",
+        "class a{b=", "a=>{", "(a)>(b)=>", "x<y,", "{a(){", "`", "/", "a.b=c=>",
+    ] {
+        for end in ["", "()=>{}", "}"] { let _ = functions_in(std.bytes.of_str("${piece.repeat(300_000 / piece.len())}$end")) }
+    }
+    assert functions_in(std.bytes.of_str("(a)>(b)=>c")).is_empty()
+}
+
+test "a long name is cut" {
+    let long = "n".repeat(100_000)
+    let found = functions_in(std.bytes.of_str("class $long { $long() { a } $long() { b } }"))
+    assert found.len() > 1
+    for f in found { assert f.name.len() <= 401 }
 }

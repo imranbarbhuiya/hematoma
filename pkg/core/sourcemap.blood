@@ -38,11 +38,15 @@ struct Segment {
 
 const BLOCK: u64 = 4_096
 const MOST_SOURCES: u64 = 100_000
+/// Of the path of a source, before it is made readable.
+const LONGEST_PATH: u64 = 2_000
+/// Places of one line that can be put in order. A line can have a million, but then they have to be in order.
+const ROW: u64 = 65_536
 /// Lines, columns and the number of a source. More is no real map.
 const FARTHEST: i64 = 0x7fff_ffff
 
 pub fn read_map(json: [u8]) -> SourceMap fails { BadMap } {
-    let b = Builder { map: SourceMap { sources: [], texts: [], blocks: [] }, out: std.bytes.Bytes.new(), count: 0, first: 0, line: 0, last: Segment { column: 0, source: 0, line: 0, source_column: 0 } }
+    let b = Builder { map: SourceMap { sources: [], texts: [], blocks: [] }, out: std.bytes.Bytes.new(), count: 0, first: 0, end: .None, line: 0, last: Segment { column: 0, source: 0, line: 0, source_column: 0 } }
     let root = std.json.Cursor.new(json)
     if part(root, "sections") is .Some(all) {
         let sections = all
@@ -63,6 +67,8 @@ struct Builder {
     out: std.bytes.Bytes
     count: u64
     first: u64
+    /// The last place that was written, and nothing at first.
+    end: Option<u64>
     /// Of the segment before.
     line: i64
     last: Segment
@@ -70,12 +76,12 @@ struct Builder {
 
 fn Builder.read(mut b: Builder, map: std.json.Cursor, map_at: u64, first_line: i64, first_column: i64) fails { BadMap } {
     let before = b.map.sources.len().to_i64()
-    let root = text(map, "sourceRoot")
+    let root = cut_path(text(map, "sourceRoot"))
     if part(map, "sources") is .Some(found) {
         let all = found
         while next(mut all) is .Some(source) {
             if b.map.sources.len() >= MOST_SOURCES { fail BadMap { why: "It has too many sources" } }
-            b.map.sources.push(readable_path(root, source.as_str() ?? ""))
+            b.map.sources.push(readable_path(root, cut_path(source.as_str() ?? "")))
             b.map.texts.push(0)
         }
     }
@@ -101,7 +107,7 @@ fn Builder.read(mut b: Builder, map: std.json.Cursor, map_at: u64, first_line: i
     while i < codes.len() {
         let c = codes[i]
         if c == ';' {
-            b.end_row(line, mut row)
+            b.end_row(line, mut row)?
             line += 1
             column = 0
             i += 1
@@ -112,6 +118,7 @@ fn Builder.read(mut b: Builder, map: std.json.Cursor, map_at: u64, first_line: i
             i += 1
             continue
         }
+        if row.len() >= ROW { b.end_row(line, mut row)? }
         column = moved(column, read_vlq(codes, mut i)?)?
         if i >= codes.len() || codes[i] == ',' || codes[i] == ';' {
             row.push(Segment { column, source: -1, line: 0, source_column: 0 })
@@ -125,7 +132,7 @@ fn Builder.read(mut b: Builder, map: std.json.Cursor, map_at: u64, first_line: i
         if source >= sources { fail BadMap { why: "It points to a source that it doesn't have" } }
         row.push(Segment { column, source: before + source, line: source_line, source_column })
     }
-    b.end_row(line, mut row)
+    b.end_row(line, mut row)?
 }
 
 fn moved(from: i64, by: i64) -> i64 fails { BadMap } {
@@ -156,14 +163,24 @@ fn digit_of(c: u8) -> u8 {
     if c == '+' { 62 } else if c == '/' { 63 } else { 255 }
 }
 
-fn Builder.end_row(mut b: Builder, line: i64, mut row: Vec<Segment>) {
+/// Writes the places of a line, or some of them if there are many.
+fn Builder.end_row(mut b: Builder, line: i64, mut row: Vec<Segment>) fails { BadMap } {
     let sorted = true
     for i in 1..std.num.max(row.len(), 1) { if row[i].column < row[i - 1].column { sorted = false } }
     if !sorted { std.slice.sort_by(mut row) { x, y => std.Ord.cmp(x.column, y.column) } }
-    for s in row {
+    for i in 0..row.len() {
+        let s = row[i]
+        // Of several at one place only the last counts.
+        if i + 1 < row.len() && row[i + 1].column == s.column { continue }
+        let at = position(line.to_u64(), s.column.to_u64())
+        if b.end is .Some(end) {
+            if at == end { continue }
+            if at < end { fail BadMap { why: "Its places are not in order" } }
+        }
+        b.end = .Some(at)
         if b.count == BLOCK { b.end_block() }
         if b.count == 0 {
-            b.first = position(line.to_u64(), s.column.to_u64())
+            b.first = at
             b.line = 0
             b.last = Segment { column: 0, source: 0, line: 0, source_column: 0 }
         }
@@ -244,6 +261,8 @@ fn readable_path(root: str, source: str) -> str {
     while path.starts_with("./") || path.starts_with("../") { path = after(path, "/") }
     short(path)
 }
+
+fn cut_path(path: str) -> str { path[..path.floor_char_boundary(std.num.min(path.len(), LONGEST_PATH))].clone() }
 
 fn after(s: str, mark: str) -> str {
     let at = s.find(mark) ?? return s.clone()

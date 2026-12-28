@@ -60,13 +60,15 @@ Two more tables cost space on purpose. `people` finds the errors of a person by 
 
 A map is matched by its debug id, which the build puts into the minified file and the map, and the SDK into the error. A name of a release is no match, because two builds can have the same one. So a map without a debug id is of no use, and the upload says so.
 
-**The way in** is the part of Sentry's API that `sentry-cli` and the plugins of bundlers use, because builds have these already. It is a zip file in pieces of 1 MiB, at most 256 of them. They wait in the database. When all are there, one task reads the maps out of it one by one, and errors get in meanwhile. Each project has a key for this, made when it is first asked for. Unlike the project's key it is a secret, and it can do nothing else.
+**The way in** is the part of Sentry's API that `sentry-cli` and the plugins of bundlers use, because builds have these already. It is a zip file in pieces of 1 MiB, at most 256 of them. They wait in the database. When all are there, one task reads the maps out of it one by one, and errors get in meanwhile. Of one project at most 512 pieces wait. Each project has a key for this, made when it is first asked for. Unlike the project's key it is a secret, and it can do nothing else.
 
 **What is kept** is not the map but what is looked up in it. Its places are stored in compressed blocks of 4,096, so one block is unpacked and not megabytes of JSON. Each source text is stored once, however many releases have it, in parts of 32 KB.
 
-**The name of the function** is not in a map. What the map calls names are those of what is called at a place. So the source text is read for where each function begins and ends. The reader knows only as much of JavaScript, TypeScript and JSX as that takes. What it doesn't understand gets no name, and then the function around it counts.
+**The name of the function** is not in a map. What the map calls names are those of what is called at a place. So the source text is read for where each function begins and ends. The reader knows only as much of JavaScript, TypeScript and JSX as that takes. What it doesn't understand gets no name, and then the function around it counts. The list of a file's functions is made when its map is uploaded, and is stored in blocks, so an error reads only a small part of it.
 
 **When** an error arrives, its frames are looked up before it is grouped, so the title, the place and the fingerprint come from the code that was written, and an issue stays one issue in the next build. The error is stored as it was sent. The dashboard looks its frames up again. So maps have to be there before the errors: one that came earlier can be read afterwards, but stays in the issue of its minified code.
+
+The key of a project is public, so anyone can send errors with made-up places. Each worker looks up at most 500 places a second that it doesn't remember, and an error gets at most 2 MiB of code. Frames beyond that are grouped as they were sent. The dashboard does not share this limit, so a flood hides nothing there.
 
 A map goes 90 days after its upload if no error ever needed it. One that was needed stays, or goes after twice the time of `--keep`. A project takes its maps along.
 

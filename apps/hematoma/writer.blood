@@ -153,8 +153,7 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                 .DeleteAlert(id) => done(hematoma.core.delete_alert(tx, id)?),
                 .AddUploadKey { project, key } => if hematoma.core.set_upload_key(tx, project, key)? { http.Response.json(201, UploadKey { key: key.clone() }) } else { missing() },
                 .AddChunk { project, hash, body } => {
-                    hematoma.core.add_chunk(tx, project, hash, body, now)?
-                    http.Response.text(200, "")
+                    if hematoma.core.add_chunk(tx, project, hash, body, now)? { http.Response.text(200, "") } else { refused(429, "Too many pieces of other uploads are waiting. They are deleted after a day") }
                 },
                 .BeginUpload { project, hash, chunks } => {
                     uploaded = true
