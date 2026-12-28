@@ -4,7 +4,7 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 
 ## What it is, and is not
 
-- It keeps every error, exactly as it was sent. Trackers often keep only some of the errors once there are many of one kind, because each one is about 10 KB. The one you need, from the customer who wrote to you, may be among the dropped ones.
+- It keeps every error, exactly as it was sent, unless [far too many](#too-many-errors) come at once. Trackers often keep only some of the errors once there are many of one kind, because each one is about 10 KB. The one you need, from the customer who wrote to you, may be among the dropped ones.
 - The Sentry SDKs are a way in, not the design. Hematoma reads the errors in their envelopes and leaves out everything else in them. If that format ever stands in the way of something better, the better thing wins.
 - Its own way in is one JSON object, with every part optional, so that anything that can send HTTP can report an error.
 - Not planned: tracing, session replay and crashes of native mobile apps.
@@ -27,6 +27,18 @@ Errors are one issue when these match:
 
 A new error of a resolved issue opens it again and marks that it came back.
 
+## Too many errors
+
+Every error is kept, with one exception. The key of a project is public, and an app that crashes in a loop sends the same error for hours, so there are limits for each clock hour:
+
+- 10,000 errors of one issue, or what `--limit` says. The rest are only counted. The issue says how many.
+- 500 new issues in a project. Errors that would begin another one go to one issue for all of them, and are kept there.
+- 256 MiB on the disk from one project. After that, its errors are only counted.
+
+The first is counted in the database. The others are in memory, so a restart begins them anew.
+
+An error that is only counted still gets a 200, or the SDK would send it again. It can still open its issue again and send an alert.
+
 ## Storage
 
 Errors of one kind are nearly the same text.
@@ -43,6 +55,22 @@ What the measurements decided:
 It helps little when an issue has only a few errors, or when they are all different.
 
 Two more tables cost space on purpose. `people` finds the errors of a person by their exact id or email address. `hours` counts errors for the chart without reading them.
+
+## Source maps
+
+A map is matched by its debug id, which the build puts into the minified file and the map, and the SDK into the error. A name of a release is no match, because two builds can have the same one. So a map without a debug id is of no use, and the upload says so.
+
+**The way in** is the part of Sentry's API that `sentry-cli` and the plugins of bundlers use, because builds have these already. It is a zip file in pieces of 1 MiB, at most 256 of them. They wait in the database. When all are there, one task reads the maps out of it one by one, and errors get in meanwhile. Each project has a key for this, made when it is first asked for. Unlike the project's key it is a secret, and it can do nothing else.
+
+**What is kept** is not the map but what is looked up in it. Its places are stored in compressed blocks of 4,096, so one block is unpacked and not megabytes of JSON. Each source text is stored once, however many releases have it, in parts of 32 KB.
+
+**The name of the function** is not in a map. What the map calls names are those of what is called at a place. So the source text is read for where each function begins and ends. The reader knows only as much of JavaScript, TypeScript and JSX as that takes. What it doesn't understand gets no name, and then the function around it counts.
+
+**When** an error arrives, its frames are looked up before it is grouped, so the title, the place and the fingerprint come from the code that was written, and an issue stays one issue in the next build. The error is stored as it was sent. The dashboard looks its frames up again. So maps have to be there before the errors: one that came earlier can be read afterwards, but stays in the issue of its minified code.
+
+A map goes 90 days after its upload if no error ever needed it. One that was needed stays, or goes after twice the time of `--keep`. A project takes its maps along.
+
+An app that crashes in a loop asks for the same places again and again, so each worker remembers the last 1,000.
 
 ## Deleting
 
@@ -83,5 +111,5 @@ There is no TLS. Put a proxy in front of it. A request has 20 seconds to arrive,
 ## Steps
 
 1. **0.1.** Taking errors in, issues, the dashboard, search, resolve and "it came back", alerts, deleting.
-2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop.
+2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop. This is where it is.
 3. **0.3.** An MCP server and user accounts.

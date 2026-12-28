@@ -157,7 +157,7 @@ async function deleteIssue(id) {
 async function showIssue(id, errorId) {
   const { issue, hours, newest } = await api(`issues/${id}`)
   // Whatever is wrong with one error, its issue can still be read, resolved and deleted.
-  const { info, error } = await api(`errors/${errorId || newest}`).catch((problem) => {
+  const { info, error, readable = error } = await api(`errors/${errorId || newest}`).catch((problem) => {
     if (problem instanceof LoggedOut) throw problem
     return { info: { at: issue.last_seen }, error: { message: problem.message } }
   })
@@ -181,10 +181,11 @@ async function showIssue(id, errorId) {
     h('dl', { class: 'facts' },
       fact('Errors', number.format(issue.count)), fact('First', ago(issue.first_seen), moment.format(issue.first_seen)), fact('Last', ago(issue.last_seen), moment.format(issue.last_seen)),
       several ? fact('Project', state.projects.find((project) => project.id === issue.project)?.name ?? '') : null),
+    issue.skipped ? h('p', { class: 'soft small' }, `${number.format(issue.skipped)} of them were only counted, because too many came within an hour.`) : '',
     days(hours, issue.last_seen),
     h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
-      step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, error)) }, 'Copy as text')),
-    ...readable(error),
+      step('Older', info.older), step('Newer', info.newer), h('button', { onclick: (event) => copy(event.target, asText(issue, readable)) }, 'Copy as text')),
+    ...drawError(readable, error),
     removal('Delete issue', 'This deletes the issue and all of its errors for good. The next one like them starts a new issue.', () => deleteIssue(id)))
 }
 
@@ -246,10 +247,10 @@ function section(title, content) { return content ? [h('h2', {}, title), content
 const asSent = (error) => h('details', { class: 'frame cause' }, h('summary', {}, 'The error as it was sent'), h('pre', { class: 'raw' }, JSON.stringify(error, null, 2)))
 
 /** A stranger who finds a shape that `errorParts` can't draw must not take the whole issue away. */
-function readable(error) {
-  try { return errorParts(error) } catch (problem) {
+function drawError(error, sent) {
+  try { return [...errorParts(error), asSent(sent)] } catch (problem) {
     console.error(problem)
-    return [h('p', { class: 'wrong' }, 'This error has a shape that can’t be shown here.'), asSent(error)]
+    return [h('p', { class: 'wrong' }, 'This error has a shape that can’t be shown here.'), asSent(sent)]
   }
 }
 
@@ -272,7 +273,6 @@ function errorParts(error) {
     ...section('Tags', isObject(error.tags) || Array.isArray(error.tags) ? pairs(error.tags) : null),
     ...section('More', pairs({ ...(isObject(error.extra) ? error.extra : {}), ...rest })),
     ...section('Machine', contexts.length ? pairs(Object.fromEntries(contexts.map(([name, value]) => [name, [value.name, value.version].filter(Boolean).map(show).join(' ') || show(value)]))) : null),
-    asSent(error),
   ]
 }
 
@@ -294,13 +294,50 @@ function asText(issue, error) {
 
 // Projects
 
+const line = (text) => h('pre', { class: 'raw' }, text)
+
+function uploadRow({ added, state, maps, note }) {
+  const files = `${number.format(maps)} ${maps === 1 ? 'map' : 'maps'}`
+  const what = { reading: 'It is being read', failed: 'It failed', done: files }[state]
+  return h('li', {}, h('p', {}, h('strong', {}, ago(added)), ` ${what}`), note ? h('p', { class: state === 'failed' ? 'wrong small' : 'soft small' }, `${note}.`) : null)
+}
+
+/** Opened only by who needs it, because most projects are not minified. */
+function sourceMaps(project) {
+  const holder = h('div', { class: 'maps' })
+  const wrong = h('p', { class: 'wrong', role: 'alert' })
+  const newKey = async (event) => {
+    event.target.disabled = true
+    try {
+      project.upload = (await post(`projects/${project.id}/upload-key`)).key
+      await draw()
+    } catch (error) {
+      if (error instanceof LoggedOut) return drawLogin()
+      event.target.disabled = false
+      wrong.textContent = error.message
+    }
+  }
+  const draw = async () => {
+    const uploads = await api(`projects/${project.id}/uploads`)
+    if (!project.upload) return holder.replaceChildren(h('p', {}, 'For minified JavaScript, let your build upload its source maps. Errors then show the code you wrote.'), h('button', { onclick: newKey }, 'Make an upload key'), wrong)
+    holder.replaceChildren(
+      h('p', {}, 'Give the build these. The plugins of the Sentry SDKs for Vite, webpack, Next.js and others read them too.'),
+      line(`export SENTRY_URL=${location.origin}\nexport SENTRY_AUTH_TOKEN=${project.upload}\nexport SENTRY_ORG=hematoma SENTRY_PROJECT=${project.id}`),
+      h('p', {}, 'Without a plugin, run this after each build and before you deploy its files:'),
+      line('npx @sentry/cli sourcemaps inject dist\nnpx @sentry/cli sourcemaps upload dist'),
+      uploads.length ? h('ul', { class: 'uploads' }, uploads.map(uploadRow)) : h('p', { class: 'soft small' }, 'Nothing was uploaded yet.'),
+      removal('Replace the key', 'Builds with the old key can’t upload any more.', () => newKey({ target: {} })), wrong)
+  }
+  return h('details', { class: 'frame', ontoggle: (event) => event.target.open && run(draw) }, h('summary', {}, 'Source maps'), holder)
+}
+
 function setup(project) {
   const dsn = `${location.protocol}//${project.key}@${location.host}/${project.id}`
-  const line = (text) => h('pre', { class: 'raw' }, text)
   return h('section', { class: 'setup' }, h('h2', {}, project.name),
     h('p', {}, 'If the app has a Sentry SDK, give it this DSN. Nothing else changes.'), line(dsn),
     h('p', {}, 'From anything else, send JSON:'),
     line(`curl ${location.origin}/v1/errors -H 'Authorization: Bearer ${project.key}' \\\n  -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com"}'`),
+    sourceMaps(project),
     removal('Delete project', `This deletes ${project.name} and all of its errors for good. Its key stops working.`, async () => {
       await remove(`projects/${project.id}`)
       if (state.project === project.id) state.project = 0

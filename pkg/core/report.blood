@@ -43,6 +43,13 @@ fn part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { c.opt_field(k
 
 fn next(mut c: std.json.Cursor) -> Option<std.json.Cursor> { c.next_elem() ?? .None }
 
+/// The same, and how many bytes come before it. An element counts them from its own start, but its list doesn't.
+fn next_place(mut c: std.json.Cursor) -> Option<(std.json.Cursor, u64)> {
+    let element = next(mut c) ?? return .None
+    let size = (element.raw() ?? return .None).len()
+    .Some((element, c.offset() - size))
+}
+
 /// A string, or a number as text: user ids are often numbers.
 fn text(c: std.json.Cursor, key: str) -> str {
     let .Some(value) = part(c, key) else { return "" }
@@ -89,8 +96,13 @@ fn heading(root: std.json.Cursor) -> (str, str, str) {
         let message = ""
         let place = ""
         while next(mut all) is .Some(exception) {
-            title = or(text(exception, "type"), "Error")
+            title = text(exception, "type")
             message = text(exception, "value")
+            // A message that was sent with a stack. The SDK makes an exception of it, without a type.
+            if title.is_empty() {
+                title = or(message, "Error")
+                message = ""
+            }
             place = place_of(exception)
         }
         if !title.is_empty() { return (title, message, or(place, text(root, "transaction"))) }

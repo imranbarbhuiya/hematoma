@@ -1,0 +1,247 @@
+namespace hematoma.core
+
+// Source maps arrive as `sentry-cli` sends them: a zip file in pieces, each named by its SHA-1. The pieces wait
+// in the database until all are there. Then one task takes the maps out, one by one, and deletes the pieces.
+
+pub const CHUNK: u64 = 1_048_576
+pub const MOST_CHUNKS: u64 = 256
+/// Unpacked. While it is read, a map takes about four times its size in memory.
+const MAX_MAP: u64 = 67_108_864
+/// The list of what is in the zip file.
+const MAX_LIST: u64 = 33_554_432
+/// The same build can be uploaded twice in a row. After this time its maps may be deleted, so it is read again.
+const REMEMBERED: i64 = HOUR
+
+const WAITING: i64 = 0
+const READING: i64 = 1
+const DONE: i64 = 2
+const FAILED: i64 = 3
+/// Failed, and the build knows. If it asks again, it wants to try again.
+const TOLD: i64 = 4
+
+pub fn project_of_upload_key(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if key.is_empty() { return .None }
+    sql"SELECT id FROM projects WHERE upload = $key".scalar_opt<i64>()?
+}
+
+pub fn add_chunk(tx: sql.Tx, project: i64, hash: Vec<u8>, body: Vec<u8>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO chunks(project, hash, added, body) SELECT $project, $hash, $now, $body WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE project = $project AND hash = $hash)")?
+}
+
+pub enum UploadStatus {
+    Missing(Vec<Vec<u8>>)
+    /// All of it is here, but nobody has asked to read it.
+    Complete
+    Reading
+    Done
+    Failed(str)
+}
+
+@derive(sql.Row)
+struct StateRow {
+    state: i64
+    note: str
+}
+
+pub fn upload_status(project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>>, now: i64) -> UploadStatus needs { sql.Db } fails { sql.Error } {
+    let since = now - REMEMBERED
+    if sql"SELECT state, note FROM uploads WHERE project = $project AND hash = $hash AND added > $since".query_opt<StateRow>()? is .Some(row) {
+        if row.state == DONE { return .Done }
+        if row.state == FAILED { return .Failed(row.note) }
+        if row.state != TOLD { return .Reading }
+    }
+    let missing: Vec<Vec<u8>> = []
+    for chunk in chunks { if sql"SELECT id FROM chunks WHERE project = $project AND hash = $chunk".scalar_opt<i64>()?.is_none() { missing.push(chunk.clone()) } }
+    if missing.is_empty() { .Complete } else { .Missing(missing) }
+}
+
+pub fn begin_upload(tx: sql.Tx, project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM uploads WHERE project = $project AND hash = $hash")?
+    let joined: Vec<u8> = []
+    for chunk in chunks { joined.push_bytes(chunk) }
+    let _ = tx.exec(sql"INSERT INTO uploads(project, hash, chunks, added, state, maps, note) VALUES($project, $hash, $joined, $now, $WAITING, 0, '')")?
+}
+
+pub fn failure_told(tx: sql.Tx, project: i64, hash: Vec<u8>) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE uploads SET state = $TOLD WHERE project = $project AND hash = $hash AND state = $FAILED")?
+}
+
+@derive(sql.Row, std.Json)
+pub struct UploadInfo {
+    added: i64
+    state: str
+    maps: i64
+    /// What went wrong, or what is not as good as it could be.
+    note: str
+}
+
+/// The latest first.
+pub fn list_uploads(project: i64) -> Vec<UploadInfo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT added, CASE WHEN state = $DONE THEN 'done' WHEN state >= $FAILED THEN 'failed' ELSE 'reading' END AS state, maps, note FROM uploads WHERE project = $project ORDER BY id DESC LIMIT 5".query_as<UploadInfo>()?
+}
+
+// Reading one
+
+@derive(sql.Row)
+pub struct Upload {
+    id: i64
+    project: i64
+    chunks: Vec<u8>
+}
+
+/// One that was being read when the server broke down could break it again.
+pub fn drop_broken_uploads() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"UPDATE uploads SET state = $FAILED, note = 'The server broke down while it read this' WHERE state = $READING")?
+    }?
+}
+
+pub fn next_upload() -> Option<Upload> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let next = tx.query_opt<Upload>(sql"SELECT id, project, chunks FROM uploads WHERE state = $WAITING ORDER BY id LIMIT 1")?
+        if next is .Some(upload) { let _ = tx.exec(sql"UPDATE uploads SET state = $READING WHERE id = ${upload.id}")? }
+        next
+    }?
+}
+
+/// Takes the maps out. If the server is to stop, it begins again after the next start.
+pub fn read_upload(upload: Upload, now: i64, stops: () -> bool) needs { sql.Db } fails { sql.Error } {
+    let id = upload.id
+    let (state, maps, note) = read_bundle(upload, now, stops) catch {
+        BadUpload { why } => (FAILED, 0i64, why),
+        Stopped {} => (WAITING, 0i64, ""),
+        _ => ?
+    }
+    let _ = sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"UPDATE uploads SET state = $state, maps = $maps, note = $note WHERE id = $id")?
+        if state == WAITING { return }
+        for i in 0..upload.chunks.len() / 20 {
+            let hash = std.slice.to_vec(upload.chunks[i * 20..i * 20 + 20])
+            let _ = tx.exec(sql"DELETE FROM chunks WHERE project = ${upload.project} AND hash = $hash")?
+        }
+    }?
+}
+
+pub struct BadUpload { why: str }
+
+@derive(Copy)
+struct Stopped {}
+
+fn read_bundle(upload: Upload, now: i64, stops: () -> bool) -> (i64, i64, str) needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+    let zip = open_zip(upload)?
+    let manifest = zip.read("manifest.json")?
+    let files = std.json.Cursor.new(manifest).field("files") ?? fail BadUpload { why: "Its manifest.json has no files" }
+    let maps: i64 = 0
+    let failed: i64 = 0
+    let nameless: i64 = 0
+    let without: u64 = 0
+    let first = ""
+    while (files.next_field() ?? .None) is .Some(field) {
+        if text(field.value, "type") != "source_map" { continue }
+        if stops() { fail Stopped {} }
+        let path = field.key_str() ?? continue
+        let name = or(text(field.value, "url"), path)
+        let id = if part(field.value, "headers") is .Some(headers) { uuid_of(text(headers, "debug-id")) } else { Option<Vec<u8>>.None }
+        let .Some(debug) = id else {
+            nameless += 1
+            continue
+        }
+        let why = try { without += add_map(upload.project, debug, name, zip.read(path)?, now)?; "" } catch {
+            BadMap { why } => why,
+            BadUpload { why } => why,
+            _ => ?
+        }
+        if why.is_empty() { maps += 1 } else {
+            failed += 1
+            if first.is_empty() { first = "$name: $why" }
+        }
+    }
+    if maps + failed == 0 { fail BadUpload { why: if nameless == 0 { "There are no source maps in it" } else { "Its source maps have no debug id. Run sentry-cli sourcemaps inject on the files before you upload and deploy them" } } }
+    if maps == 0 { fail BadUpload { why: first } }
+    let notes: Vec<str> = []
+    if failed > 0 { notes.push("$failed could not be read. $first") }
+    if nameless > 0 { notes.push("$nameless have no debug id, so they can't be used") }
+    if without > 0 { notes.push("$without sources came without their text, so their errors show no code") }
+    (DONE, maps, std.text.join(notes, ". "))
+}
+
+@derive(Copy)
+struct Entry {
+    packed: bool
+    at: u64
+    size: u64
+    unpacked: u64
+}
+
+struct Zip {
+    project: i64
+    chunks: Vec<u8>
+    size: u64
+    /// Where the first file would be, if nothing came before it.
+    base: u64
+    entries: Map<str, Entry>
+}
+
+fn open_zip(upload: Upload) -> Zip needs { sql.Db } fails { sql.Error, BadUpload } {
+    let zip = Zip { project: upload.project, chunks: upload.chunks.clone(), size: 0, base: 0, entries: Map.new() }
+    let count = upload.chunks.len() / 20
+    for i in 0..count {
+        let hash = std.slice.to_vec(upload.chunks[i * 20..i * 20 + 20])
+        let size = sql"SELECT length(body) FROM chunks WHERE project = ${upload.project} AND hash = $hash".scalar_opt<i64>()? ?? fail BadUpload { why: "A part of it is gone. Upload it again" }
+        if i + 1 < count && size.to_u64() != CHUNK { fail BadUpload { why: "Its parts have the wrong size" } }
+        zip.size += size.to_u64()
+    }
+    let bad = "It is not a zip file that can be read"
+    // The list is at the end, after which only a comment can follow.
+    let tail = zip.bytes(if zip.size > 65_557 { zip.size - 65_557 } else { 0 }, std.num.min(zip.size, 65_557))?
+    if tail.len() < 22 { fail BadUpload { why: bad } }
+    let end = tail.len() - 22
+    while std.bytes.load_u32_le(tail, end) != 0x0605_4b50 { if end == 0 { fail BadUpload { why: bad } } else { end -= 1 } }
+    let count = std.bytes.load_u16_le(tail, end + 10).to_u64()
+    let list_size = std.bytes.load_u32_le(tail, end + 12).to_u64()
+    let list_at = std.bytes.load_u32_le(tail, end + 16).to_u64()
+    let end_at = zip.size - tail.len() + end
+    if count == 0xffff || list_size > MAX_LIST { fail BadUpload { why: "It has too many files" } }
+    if list_at + list_size > end_at { fail BadUpload { why: bad } }
+    // `sentry-cli` puts eight bytes in front, and may or may not count them.
+    zip.base = end_at - list_size - list_at
+    let list = zip.bytes(zip.base + list_at, list_size)?
+    let i: u64 = 0
+    for _ in 0..count {
+        if i + 46 > list.len() || std.bytes.load_u32_le(list, i) != 0x0201_4b50 { fail BadUpload { why: bad } }
+        let name_end = i + 46 + std.bytes.load_u16_le(list, i + 28).to_u64()
+        if name_end > list.len() { fail BadUpload { why: bad } }
+        let method = std.bytes.load_u16_le(list, i + 10)
+        let entry = Entry { packed: method == 8, at: std.bytes.load_u32_le(list, i + 42).to_u64(), size: std.bytes.load_u32_le(list, i + 20).to_u64(), unpacked: std.bytes.load_u32_le(list, i + 24).to_u64() }
+        if method == 0 || method == 8 { zip.entries.insert(std.text.from_utf8_lossy(list[i + 46..name_end]), entry) }
+        i = name_end + std.bytes.load_u16_le(list, i + 30).to_u64() + std.bytes.load_u16_le(list, i + 32).to_u64()
+    }
+    zip
+}
+
+fn Zip.read(zip: Zip, name: str) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
+    let .Some(entry) = zip.entries.get_cloned(name) else { fail BadUpload { why: "It has no file $name" } }
+    if entry.unpacked > MAX_MAP || entry.size > MAX_MAP { fail BadUpload { why: "It is bigger than ${MAX_MAP / 1_048_576} MiB" } }
+    let head = zip.bytes(zip.base + entry.at, 30)?
+    let from = zip.base + entry.at + 30 + std.bytes.load_u16_le(head, 26).to_u64() + std.bytes.load_u16_le(head, 28).to_u64()
+    let body = zip.bytes(from, entry.size)?
+    if !entry.packed { return body }
+    std.compress.deflate.inflate_raw(body, entry.unpacked) ?? fail BadUpload { why: "It can't be unpacked" }
+}
+
+fn Zip.bytes(zip: Zip, from: u64, count: u64) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
+    if from + count > zip.size { fail BadUpload { why: "It is cut off" } }
+    let out: Vec<u8> = []
+    let at = from
+    while at < from + count {
+        let i = at / CHUNK
+        let hash = std.slice.to_vec(zip.chunks[i * 20..i * 20 + 20])
+        let skip = at % CHUNK
+        let take = std.num.min(CHUNK - skip, from + count - at)
+        let part = sql"SELECT substr(body, ${skip.to_i64() + 1}, ${take.to_i64()}) AS body FROM chunks WHERE project = ${zip.project} AND hash = $hash".query_opt<Body>()? ?? fail BadUpload { why: "A part of it is gone. Upload it again" }
+        if part.body.len() != take { fail BadUpload { why: "It is cut off" } }
+        out.push_bytes(part.body)
+        at += take
+    }
+    out
+}

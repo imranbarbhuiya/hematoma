@@ -1,0 +1,153 @@
+namespace hematoma.app
+
+// The part of Sentry's API that `sentry-cli` and the plugins of bundlers use to upload source maps. The key says
+// which project it is, so the names of the organization and the project in a request don't matter.
+
+/// A piece, and the lines around it in the form.
+const MAX_FORM: u64 = hematoma.core.CHUNK + 65_536
+
+const SHA1: u64 = 20
+
+@derive(std.Json)
+struct Organization {
+    id: str
+    slug: str
+    name: str
+}
+
+@derive(std.Json)
+struct UploadOptions {
+    url: str
+    chunkSize: u64
+    chunksPerRequest: u64
+    maxFileSize: u64
+    maxRequestSize: u64
+    concurrency: u64
+    hashAlgorithm: str
+    compression: Vec<str>
+    accept: Vec<str>
+}
+
+@derive(std.Json)
+struct Assembled {
+    state: str
+    missingChunks: Vec<str>
+    detail: Option<str>
+}
+
+fn assembled(state: str, missing: Vec<str> = [], detail: Option<str> = .None) -> http.Response { http.Response.json(200, Assembled { state: state.clone(), missingChunks: missing.clone(), detail: detail.clone() }) }
+
+fn upload_maps(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(project) = hematoma.core.project_of_upload_key(bearer(req) ?? "")? else { return .Reply(refused(401, "The key for uploading source maps is missing or wrong")) }
+    match route {
+        ORGANIZATION => {
+            let slug = req.param(0) ?? ""
+            .Reply(http.Response.json(200, Organization { id: "1", slug: slug.clone(), name: slug }))
+        },
+        // Hematoma knows a release only from its errors, so there is nothing to do.
+        RELEASE => .Reply(http.Response.bytes(200, std.bytes.of_str("{\"version\":\"\",\"projects\":[]}")).with_content_type("application/json")),
+        UPLOAD_OPTIONS => .Reply(http.Response.json(200, UploadOptions {
+            url: "${own_address(req)}/api/0/organizations/${req.param(0) ?? ""}/chunk-upload/",
+            chunkSize: hematoma.core.CHUNK,
+            chunksPerRequest: 1,
+            maxFileSize: hematoma.core.CHUNK * hematoma.core.MOST_CHUNKS,
+            maxRequestSize: hematoma.core.CHUNK,
+            concurrency: 2,
+            hashAlgorithm: "sha1",
+            compression: ["gzip"],
+            accept: ["artifact_bundles", "artifact_bundles_v2"],
+        })),
+        CHUNK => take_chunk(project, req),
+        _ => assemble(project, req)?,
+    }
+}
+
+/// The plugins of bundlers take only a whole address. A proxy that names the caller but not how it came is
+/// taken for one with TLS.
+fn own_address(req: http.Request) -> str {
+    let told = after_last_comma(req.header("x-forwarded-proto") ?? "")
+    let scheme = if told == "https" || (told.is_empty() && req.header("x-forwarded-for").is_some()) { "https" } else { "http" }
+    "$scheme://${req.header("host") ?? "127.0.0.1"}"
+}
+
+fn take_chunk(project: i64, req: http.Request) -> Next {
+    let .Some((from, to, name)) = file_in_form(req.body_bytes(), req.header("content-type") ?? "") else { return .Reply(refused(400, "The form has no file")) }
+    let file = req.body_bytes()[from..to]
+    let body = if name == "file_gzip" { std.compress.gzip.decompress(file, hematoma.core.CHUNK) ?? return .Reply(refused(400, "The piece is not valid gzip, or bigger than 1 MiB")) } else { std.slice.to_vec(file) }
+    if body.len() > hematoma.core.CHUNK { return .Reply(refused(413, "The piece is bigger than 1 MiB")) }
+    .Change(.AddChunk { project, hash: std.slice.to_vec(std.crypto.sha1(body)), body })
+}
+
+/// Where the first file in a form begins and ends, and the name of its field.
+fn file_in_form(form: [u8], content_type: str) -> Option<(u64, u64, str)> {
+    let mark = content_type.find("boundary=") ?? return .None
+    let rest = content_type[mark + 9..].clone()
+    let boundary = rest[..rest.find(";") ?? rest.len()].trim().replace("\"", "")
+    if boundary.is_empty() || boundary.len() > 200 { return .None }
+    let head_end = std.bytes.find(form, 0, form.len(), std.bytes.of_str("\r\n\r\n"))
+    if head_end == form.len() { return .None }
+    let from = head_end + 4
+    let to = std.bytes.find(form, from, form.len(), std.bytes.of_str("\r\n--$boundary"))
+    if to == form.len() { return .None }
+    let head = std.text.from_utf8_lossy(form[0..head_end])
+    .Some((from, to, if head.contains("name=\"file_gzip\"") { "file_gzip" } else { "file" }))
+}
+
+fn assemble(project: i64, req: http.Request) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let root = std.json.Cursor.new(req.body_bytes())
+    let hash = std.enc.hex_decode_vec(root.str_or("checksum", "") ?? "") ?? []
+    let chunks: Vec<Vec<u8>> = []
+    if (root.opt_field("chunks") ?? .None) is .Some(found) {
+        let all = found
+        while (all.next_elem() ?? .None) is .Some(chunk) {
+            let name = std.enc.hex_decode_vec(chunk.as_str() ?? "") ?? []
+            if name.len() != SHA1 || chunks.len() >= hematoma.core.MOST_CHUNKS { return .Reply(refused(400, "An upload can have at most ${hematoma.core.MOST_CHUNKS} pieces, each named by its SHA-1")) }
+            chunks.push(name)
+        }
+    }
+    if hash.len() != SHA1 || chunks.is_empty() { return .Reply(refused(400, "The checksum or the list of pieces is missing")) }
+    match hematoma.core.upload_status(project, hash, chunks, now_ms())? {
+        .Missing(missing) => {
+            let names: Vec<str> = []
+            for chunk in missing { names.push(std.enc.hex_str(chunk)) }
+            .Reply(assembled("not_found", names))
+        },
+        .Reading => .Reply(assembled("assembling")),
+        .Done => .Reply(assembled("ok")),
+        .Failed(why) => .Change(.TellFailure { project, hash, why }),
+        .Complete => .Change(.BeginUpload { project, hash, chunks }),
+    }
+}
+
+/// Reads what was uploaded, one at a time, and deletes maps that nothing needs any more.
+fn maps_loop(bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let next_sweep = now_ms()
+    hematoma.core.drop_broken_uploads() catch { e => std.sys.Stdio.eprintln("Could not read the uploads: $e") }
+    while !bell.is_closed() {
+        let busy = read_next(bell) catch {
+            e => {
+                std.sys.Stdio.eprintln("Could not read an upload: $e")
+                false
+            },
+        }
+        if busy { continue }
+        if now_ms() >= next_sweep {
+            next_sweep = now_ms() + SWEEP_EVERY_MS
+            sweep_maps(bell, keep) catch { e => std.sys.Stdio.eprintln("Could not delete old source maps: $e") }
+        }
+        let wait = std.num.clamp(next_sweep - now_ms(), 1, SWEEP_EVERY_MS)
+        if bell.recv_timeout(wait.to_u64() * 1_000_000) is .Err(.Closed) { return }
+    }
+}
+
+/// Whether there was one.
+fn read_next(bell: std.sync.Channel<bool>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(upload) = hematoma.core.next_upload()? else { return false }
+    hematoma.core.read_upload(upload, now_ms()) { bell.is_closed() }?
+    true
+}
+
+fn sweep_maps(bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    while !bell.is_closed() && hematoma.core.sweep_map(keep, now_ms())? {}
+    hematoma.core.sweep_uploads(now_ms())?
+}

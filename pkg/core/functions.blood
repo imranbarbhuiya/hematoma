@@ -1,0 +1,439 @@
+namespace hematoma.core
+
+// Minified code calls a function `t`, and a source map doesn't say what it was. So its name is read from the
+// source text: a function reaches from its name to the end of its body. This knows enough of JavaScript,
+// TypeScript and JSX for that, and no more. What it doesn't understand is left without a name.
+
+/// Positions are a line and a column in one number, so that they compare.
+@derive(std.Json)
+pub struct Function {
+    from: u64
+    to: u64
+    name: str
+}
+
+/// In a bigger text no names are looked for.
+const LONGEST_SOURCE: u64 = 2_097_152
+
+const WORD: u8 = 'w'
+/// A string, a template, a number or a regular expression.
+const VALUE: u8 = 'v'
+const ARROW: u8 = 'A'
+/// Operators of several characters that end in "=".
+const OPERATOR: u8 = 'o'
+/// In a template, from "${" to "}".
+const INSERT: u8 = 'T'
+/// A function like `x => x.id`, which has no braces to end it.
+const EXPRESSION: u8 = 'X'
+
+/// Punctuation has its own character as its kind.
+@derive(Copy)
+struct Token {
+    kind: u8
+    at: u64
+    from: u64
+    to: u64
+    /// Of a closing bracket, the token that opens it. Otherwise itself.
+    mate: u64
+}
+
+struct Bracket {
+    kind: u8
+    token: u64
+    function: Option<Function>
+    class: str
+    /// Only of an expression.
+    indent: u64 = 0
+}
+
+struct Lexer {
+    text: [u8]
+    i: u64
+    line: u64
+    column: u64
+    tokens: Vec<Token>
+    open: Vec<Bracket>
+    found: Vec<Function>
+}
+
+pub fn position(line: u64, column: u64) -> u64 { line << 32 | column }
+
+/// Those with a name, in the order in which they begin. Lines and columns count from 0, columns in UTF-16.
+pub fn functions_in(text: [u8]) -> Vec<Function> {
+    if text.len() > LONGEST_SOURCE { return [] }
+    let r = Lexer { text, i: 0, line: 0, column: 0, tokens: [], open: [], found: [] }
+    while r.i < text.len() { r.step() }
+    while r.open.len() > 0 { r.close_top() }
+    let found = r.found
+    std.slice.sort_by(mut found) { a, b => std.Ord.cmp(a.from, b.from) }
+    found
+}
+
+/// The innermost one around this position.
+fn function_at(all: [Function], at: u64) -> str {
+    let innermost: Option<u64> = .None
+    for i in 0..all.len() {
+        if all[i].from > at { break }
+        if at < all[i].to { innermost = .Some(i) }
+    }
+    if innermost is .Some(i) { all[i].name.clone() } else { "" }
+}
+
+fn is_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b == '#' || b >= 0x80 }
+
+fn Lexer.peek(r: Lexer, ahead: u64) -> u8 { if r.i + ahead < r.text.len() { r.text[r.i + ahead] } else { 0 } }
+
+fn Lexer.next(mut r: Lexer) {
+    let b = r.text[r.i]
+    r.i += 1
+    if b == '\n' {
+        r.line += 1
+        r.column = 0
+    } else if b >= 0xf0 { r.column += 2 } else if b & 0xc0 != 0x80 { r.column += 1 }
+}
+
+fn Lexer.skip(mut r: Lexer, to: u64) { while r.i < to { r.next() } }
+
+/// The body of a function is looked at before its "{" is among the tokens, so `i` can be one too far.
+fn Lexer.word(r: Lexer, i: u64) -> str {
+    if i >= r.tokens.len() { return "" }
+    let t = r.tokens[i]
+    if t.kind == WORD { std.text.from_utf8_lossy(r.text[t.from..t.to]) } else { "" }
+}
+
+fn Lexer.kind(r: Lexer, i: u64) -> u8 { if i < r.tokens.len() { r.tokens[i].kind } else { 0 } }
+
+fn Lexer.step(mut r: Lexer) {
+    let b = r.text[r.i]
+    let from = r.i
+    let at = position(r.line, r.column)
+    let kind = b
+    if b <= ' ' {
+        r.next()
+        return
+    }
+    if b == '/' && r.peek(1) == '/' {
+        while r.i < r.text.len() && r.text[r.i] != '\n' { r.next() }
+        return
+    }
+    if b == '/' && r.peek(1) == '*' {
+        r.skip(r.i + 2)
+        while r.i < r.text.len() && !(r.text[r.i] == '*' && r.peek(1) == '/') { r.next() }
+        r.skip(std.num.min(r.i + 2, r.text.len()))
+        return
+    }
+    if is_name(b) {
+        while r.i < r.text.len() && is_name(r.text[r.i]) { r.next() }
+        kind = if std.text.is_ascii_digit(b) { VALUE } else { WORD }
+    } else if b == '\'' || b == '"' || (b == '/' && r.begins_regex()) {
+        // Without an end on this line it is an apostrophe in JSX, or a division.
+        if r.end_of_quoted(b) is .Some(end) {
+            r.skip(end)
+            kind = VALUE
+        } else { r.next() }
+    } else if b == '`' {
+        r.next()
+        r.template(at, from)
+        return
+    } else if b == '=' && r.peek(1) == '>' {
+        r.skip(r.i + 2)
+        kind = ARROW
+    } else if (b == '=' || b == '!' || b == '<' || b == '>') && r.peek(1) == '=' {
+        while r.i < r.text.len() && (r.i == from || r.text[r.i] == '=') { r.next() }
+        kind = OPERATOR
+    } else { r.next() }
+    r.add(Token { kind, at, from, to: r.i, mate: r.tokens.len() })
+}
+
+/// From the character after "`" or after the "}" of an insert.
+fn Lexer.template(mut r: Lexer, at: u64, from: u64) {
+    while r.i < r.text.len() {
+        let b = r.text[r.i]
+        if b == '\\' {
+            r.skip(std.num.min(r.i + 2, r.text.len()))
+            continue
+        }
+        if b == '$' && r.peek(1) == '{' {
+            r.skip(r.i + 2)
+            r.add(Token { kind: INSERT, at, from, to: r.i, mate: r.tokens.len() })
+            return
+        }
+        r.next()
+        if b == '`' { break }
+    }
+    r.add(Token { kind: VALUE, at, from, to: r.i, mate: r.tokens.len() })
+}
+
+/// Whether "/" can't be a division here.
+fn Lexer.begins_regex(r: Lexer) -> bool {
+    if r.tokens.is_empty() { return true }
+    let last = r.tokens.len() - 1
+    match r.kind(last) {
+        '(' | ',' | '=' | ':' | '[' | '!' | '&' | '|' | '?' | '{' | ';' | '+' | OPERATOR | ARROW => true,
+        WORD => is_one_of(r.word(last), "return typeof case in of delete void throw"),
+        _ => false,
+    }
+}
+
+fn is_one_of(word: str, words: str) -> bool { !word.is_empty() && words.split(" ").any { w => w == word } }
+
+fn Lexer.end_of_quoted(r: Lexer, quote: u8) -> Option<u64> {
+    let i = r.i + 1
+    let in_class = false
+    while i < r.text.len() && r.text[i] != '\n' {
+        let b = r.text[i]
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if quote == '/' && (b == '[' || b == ']') { in_class = b == '[' }
+        if b == quote && !in_class { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+fn Lexer.add(mut r: Lexer, token: Token) {
+    let i = r.tokens.len()
+    let after_arrow = i > 0 && r.kind(i - 1) == ARROW
+    let t = token
+    if t.kind == ';' || r.begins_statement(t) { r.drop_angles() }
+    if t.kind == ',' || t.kind == ';' || r.begins_statement(t) { r.end_expressions(t.at) }
+    if after_arrow && t.kind != '{' && r.arrow(i - 1) is .Some(function) { r.open.push(Bracket { kind: EXPRESSION, token: i, function: .Some(function), class: "", indent: r.indent(r.arrow_start(i - 1)) }) }
+    if t.kind == '<' && i > 0 && r.kind(i - 1) == WORD && r.tokens[i - 1].to == t.from { r.open.push(Bracket { kind: '<', token: i, function: .None, class: "" }) }
+    if t.kind == '>' && r.top() == '<' { let _ = r.pop(t.at) }
+    match t.kind {
+        '(' | '[' | INSERT => r.open.push(Bracket { kind: t.kind, token: i, function: .None, class: "" }),
+        '{' => {
+            let function = if after_arrow { r.arrow(i - 1) } else { r.named(i) }
+            let class = if after_arrow || function.is_some() { "" } else { r.class_name(i) }
+            // Without semicolons nothing else ends them before the next method.
+            if !after_arrow && function.is_some() { r.end_expressions(t.at) }
+            r.open.push(Bracket { kind: '{', token: i, function, class })
+        },
+        ')' | ']' => {
+            r.drop_angles()
+            while r.top() == EXPRESSION {
+                r.end_expressions(t.at)
+                r.drop_angles()
+            }
+            let opens = if t.kind == ')' { '(' } else { '[' }
+            // A lone one can be a smile in JSX.
+            if r.top() == opens { t.mate = r.pop(t.at) }
+        },
+        '}' => {
+            if r.open.any({ o => o.kind == '{' || o.kind == INSERT }) {
+                while true {
+                    let kind = r.top()
+                    t.mate = r.pop(t.at)
+                    if kind == INSERT {
+                        r.template(t.at, t.from)
+                        return
+                    }
+                    if kind == '{' { break }
+                }
+            }
+        },
+        _ => (),
+    }
+    r.tokens.push(t)
+}
+
+/// Without a semicolon, `x => x.id` ends before a line that is not further in than the one where it began.
+fn Lexer.begins_statement(r: Lexer, t: Token) -> bool {
+    if r.tokens.is_empty() || t.at >> 32 == r.tokens[r.tokens.len() - 1].at >> 32 { return false }
+    for i in 0..r.open.len() {
+        let kind = r.open[r.open.len() - 1 - i].kind
+        if kind != '<' { return kind == EXPRESSION && (t.at & 0xffff_ffff) <= r.open[r.open.len() - 1 - i].indent }
+    }
+    false
+}
+
+fn Lexer.top(r: Lexer) -> u8 { if r.open.is_empty() { 0 } else { r.open[r.open.len() - 1].kind } }
+
+/// Those of "a < b", which nothing closes.
+fn Lexer.drop_angles(mut r: Lexer) { while r.top() == '<' { let _ = r.pop(0) } }
+
+/// How far in the line of token `i` begins.
+fn Lexer.indent(r: Lexer, i: u64) -> u64 {
+    let first = i
+    while first > 0 && i - first < 64 && r.tokens[first - 1].at >> 32 == r.tokens[i].at >> 32 { first -= 1 }
+    r.tokens[first].at & 0xffff_ffff
+}
+
+fn Lexer.end_expressions(mut r: Lexer, at: u64) { while r.top() == EXPRESSION { let _ = r.pop(at) } }
+
+/// Ends what was opened last. Returns the token that opened it.
+fn Lexer.pop(mut r: Lexer, at: u64) -> u64 {
+    let open = r.open.pop() ?? return 0
+    if open.function is .Some(function) { r.found.push(Function { from: function.from, to: if open.kind == EXPRESSION { at } else { at + 1 }, name: function.name.clone() }) }
+    open.token
+}
+
+fn Lexer.close_top(mut r: Lexer) {
+    let end = position(r.line, r.column)
+    let _ = r.pop(end)
+}
+
+/// The token before `i`, past a whole pair of brackets if it closes one.
+fn Lexer.before(r: Lexer, i: u64) -> u64 { r.tokens[i].mate }
+
+/// A function whose arrow is token `arrow`.
+fn Lexer.arrow(r: Lexer, arrow: u64) -> Option<Function> {
+    if arrow == 0 { return .None }
+    let start = r.arrow_start(arrow)
+    r.function(start, r.assigned(start))
+}
+
+/// The first token of its parameters, or the "async" before them.
+fn Lexer.arrow_start(r: Lexer, arrow: u64) -> u64 {
+    let start = if r.parameters(arrow) is .Some(end) { r.before(end) } else { arrow - 1 }
+    if start > 0 && r.kind(start - 1) == '>' { start = r.before_generics(start - 1) + 1 }
+    if start > 0 && r.word(start - 1) == "async" { start - 1 } else { start }
+}
+
+fn Lexer.function(r: Lexer, start: u64, name: str) -> Option<Function> {
+    if name.is_empty() { return .None }
+    // A method of a class is known by both names.
+    let class = ""
+    for i in 0..r.open.len() {
+        let open = r.open[r.open.len() - 1 - i]
+        class = open.class.clone()
+        if open.kind != EXPRESSION { break }
+    }
+    .Some(Function { from: r.tokens[start].at, to: 0, name: if class.is_empty() { name.clone() } else { "$class.$name" } })
+}
+
+/// The ")" of the parameters before token `end`, where there can be a type in between.
+fn Lexer.parameters(r: Lexer, end: u64) -> Option<u64> {
+    let i = end - 1
+    if r.kind(i) == ')' { return .Some(i) }
+    // No type ends like this.
+    if r.kind(i) == ',' || r.kind(i) == '.' || r.kind(i) == '<' { return .None }
+    for _ in 0..64 {
+        match r.kind(i) {
+            ':' => {
+                if i == 0 || i + 1 == end || r.kind(i - 1) != ')' { return .None }
+                // "? f(x) : <div>{" is JSX.
+                return if r.kind(i + 1) == '<' { .None } else { .Some(i - 1) }
+            },
+            ')' | ']' | '}' => { i = r.before(i) },
+            WORD => { if is_one_of(r.word(i), "class interface enum namespace module function const let var return export if else try finally do") { return .None } },
+            VALUE | '.' | '<' | '>' | '|' | '&' | ',' | ARROW => (),
+            _ => return .None,
+        }
+        if i == 0 { return .None }
+        i -= 1
+    }
+    .None
+}
+
+/// Past the type parameters that end at token `i`.
+fn Lexer.before_generics(r: Lexer, i: u64) -> u64 {
+    if r.kind(i) != '>' { return i }
+    let depth: u64 = 0
+    let at = i
+    for _ in 0..64 {
+        if r.kind(at) == '>' { depth += 1 }
+        if r.kind(at) == '<' { depth -= 1 }
+        if at == 0 { return i }
+        at = if depth > 0 && r.before(at) != at { r.before(at) } else { at }
+        at -= 1
+        if depth == 0 { return at }
+    }
+    i
+}
+
+/// A function or method whose body begins at token `body`.
+fn Lexer.named(r: Lexer, body: u64) -> Option<Function> {
+    if body < 3 { return .None }
+    let end = r.parameters(body)?
+    let opens = r.before(end)
+    if opens == 0 || opens == end { return .None }
+    let at = r.before_generics(opens - 1)
+    let name = r.word(at)
+    let before = if at > 0 { r.word(at - 1) } else { "" }
+    let star = r.kind(at) == '*' || (at > 0 && r.kind(at - 1) == '*')
+    if name == "function" || (r.kind(at) == '*' && before == "function") {
+        let start = if name == "function" { at } else { at - 1 }
+        if start > 0 && r.word(start - 1) == "async" { start -= 1 }
+        return r.function(start, r.assigned(start))
+    }
+    if name.is_empty() || is_one_of(name, "if for while switch catch with await return function super do else new throw in of typeof") { return .None }
+    if before == "function" || (star && at > 1 && r.word(at - 2) == "function") { return r.function(at, name) }
+    if at > 0 && (r.kind(at - 1) == '.' || before == "new") { return .None }
+    r.function(at, name)
+}
+
+const WRAPPERS: str = "useCallback memo forwardRef observer debounce throttle"
+
+/// What the function that starts at token `start` is assigned to.
+fn Lexer.assigned(r: Lexer, start: u64) -> str {
+    if start < 2 { return "" }
+    match r.kind(start - 1) {
+        ':' => {
+            let property = start - 2
+            // Otherwise it is "a ? b : () => {}".
+            if property == 0 || (r.kind(property - 1) != ',' && r.kind(property - 1) != '{') { "" } else { r.word(property) }
+        },
+        '(' => {
+            let callee = r.before_generics(start - 2)
+            if !is_one_of(r.word(callee), WRAPPERS) { return "" }
+            if callee > 1 && r.kind(callee - 1) == '.' { callee -= 2 }
+            r.assigned(callee)
+        },
+        '=' => r.assigned_variable(start - 1),
+        _ => "",
+    }
+}
+
+/// The name before the "=" at token `equals`, where there can be a type in between.
+fn Lexer.assigned_variable(r: Lexer, equals: u64) -> str {
+    let name = ""
+    let i = equals
+    let line = r.tokens[equals].at >> 32
+    for _ in 0..48 {
+        if i == 0 { break }
+        i -= 1
+        if r.tokens[i].at >> 32 != line { break }
+        match r.kind(i) {
+            WORD => {
+                let word = r.word(i)
+                if is_one_of(word, "const let var") { break }
+                if name.is_empty() { name = word }
+            },
+            ':' => { if i > 0 && r.kind(i - 1) == WORD { return r.word(i - 1) } },
+            ')' | ']' | '}' => {
+                i = r.before(i)
+                line = r.tokens[i].at >> 32
+            },
+            ';' | '{' | '(' | ',' | '=' => break,
+            _ => (),
+        }
+    }
+    name
+}
+
+/// The class whose body begins at token `body`, or "".
+fn Lexer.class_name(r: Lexer, body: u64) -> str {
+    let i = body
+    let types: i64 = 0
+    for _ in 0..48 {
+        if i == 0 { return "" }
+        i -= 1
+        match r.kind(i) {
+            WORD => {
+                if r.word(i) != "class" || (i > 0 && r.kind(i - 1) == '.') { continue }
+                let name = r.word(i + 1)
+                return if name.is_empty() || name == "extends" { r.assigned(i) } else { name }
+            },
+            ')' | ']' | '}' => { if r.before(i) == i { return "" } else { i = r.before(i) } },
+            '>' => { types += 1 },
+            '<' => { types -= 1 },
+            '=' => { if types == 0 { return "" } },
+            ';' | '{' | '(' => return "",
+            _ => (),
+        }
+    }
+    ""
+}

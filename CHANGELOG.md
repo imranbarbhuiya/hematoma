@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- **Source maps.** Errors of minified JavaScript show the code you wrote, and stay one issue from build to build. `sentry-cli` and the plugins for Vite, webpack and others upload the maps. The project's page says how.
+- **Limits for an app that crashes in a loop.** At most 10,000 errors of one issue are kept in an hour, and the rest are counted. `--limit N` changes that, and `--limit 0` keeps all. At most 500 new issues and 256 MiB an hour come from one project.
+- A message that is sent with a stack has the message as its title, not "Error".
+- It upgrades the file of 0.1 when it starts. 0.1 can't open it after that, so make a copy first if you may want to go back.
+
 ## 0.1.0
 
 The first release.

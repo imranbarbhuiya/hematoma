@@ -24,6 +24,13 @@ const PAGE: u32 = 20
 const SCRIPT: u32 = 21
 const STYLE: u32 = 22
 const HEALTH: u32 = 23
+const ADD_UPLOAD_KEY: u32 = 25
+const UPLOADS: u32 = 26
+const ORGANIZATION: u32 = 27
+const RELEASE: u32 = 28
+const UPLOAD_OPTIONS: u32 = 29
+const CHUNK: u32 = 30
+const ASSEMBLE: u32 = 31
 
 const DAY_MS: i64 = 24 * 3_600_000
 
@@ -44,6 +51,15 @@ pub layer Routes: http.Exchange {
         }
         b.add_with_plan(.Post, "/v1/errors", REPORT, large)?
         b.add_with_plan(.Options, "/v1/errors", PREFLIGHT, small)?
+        let sentry = "/api/0/organizations/{organization}"
+        b.add_with_plan(.Get, "$sentry/", ORGANIZATION, small)?
+        b.add_with_plan(.Get, "$sentry/chunk-upload/", UPLOAD_OPTIONS, small)?
+        b.add_with_plan(.Post, "$sentry/chunk-upload/", CHUNK, http.BodyPlan.Worker { max_bytes: .Some(MAX_FORM) })?
+        b.add_with_plan(.Post, "$sentry/artifactbundle/assemble/", ASSEMBLE, small)?
+        b.add_with_plan(.Post, "$sentry/releases/", RELEASE, large)?
+        b.add_with_plan(.Put, "$sentry/releases/{release}/", RELEASE + 100, large)?
+        b.add_with_plan(.Post, "/v1/projects/{id}/upload-key", ADD_UPLOAD_KEY, small)?
+        b.add_with_plan(.Get, "/v1/projects/{id}/uploads", UPLOADS, small)?
         b.add_with_plan(.Post, "/v1/login", LOGIN, small)?
         b.add_with_plan(.Post, "/v1/logout", LOGOUT, small)?
         b.add_with_plan(.Get, "/v1/projects", PROJECTS, small)?
@@ -87,11 +103,12 @@ enum Next {
     Change(Change)
 }
 
-fn answer(access: Access, door: std.sync.Mutex<Door>, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
+fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
 {
     match route {
-        ENVELOPE | STORE | REPORT => take_errors(route, req)?,
+        ENVELOPE | STORE | REPORT => take_errors(mut places, route, req)?,
         PREFLIGHT => .Reply(http.Response.no_content()),
+        ORGANIZATION | RELEASE | UPLOAD_OPTIONS | CHUNK | ASSEMBLE => upload_maps(route, req)?,
         PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8")),
         SCRIPT => .Reply(asset(APP_JS, "text/javascript; charset=utf-8")),
         STYLE => .Reply(asset(APP_CSS, "text/css; charset=utf-8")),
@@ -102,14 +119,14 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, route: u32, req: http.Requ
         LOGIN => .Reply(login(access, door, req)),
         LOGOUT => .Reply(if !from_own_page(access, req) { refused(403, "Another site sent this") } else { http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") }),
         _ => match may_enter(access, door, req, now_ms()) {
-            .Open => manage(route, req)?,
+            .Open => manage(mut places, route, req)?,
             .Refused => .Reply(refused(401, "Log in first")),
             .Later => .Reply(too_often()),
         },
     }
 }
 
-fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
+fn manage(mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, hematoma.core.Damaged }
 {
     let id = std.num.parse_i64(req.param(0) ?? "0") ?? 0
     .Reply(match route {
@@ -136,6 +153,11 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
         },
         RESOLVE | REOPEN => return .Change(.Resolve { issue: id, resolved: route == RESOLVE }),
         DELETE_ISSUE => return .Change(.DeleteIssue(id)),
+        ADD_UPLOAD_KEY => {
+            let random = std.sys.Random.bytes(32) ?? return .Reply(busy())
+            return .Change(.AddUploadKey { project: id, key: std.enc.hex_str(random) })
+        },
+        UPLOADS => http.Response.json(200, hematoma.core.list_uploads(id)?),
         DELETE_PROJECT => return .Change(.DeleteProject(id)),
         ALERTS => http.Response.json(200, hematoma.core.list_alerts()?),
         ADD_ALERT => {
@@ -156,6 +178,10 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
             out.push_str(std.json.encode(info))
             out.push_str(",\"error\":")
             out.push_bytes(body)
+            if hematoma.core.make_readable(mut places, info.project, body, now_ms())? is .Some(readable) {
+                out.push_str(",\"readable\":")
+                out.push_bytes(readable.body)
+            }
             out.push_byte('}')
             http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("application/json")
         },
@@ -169,7 +195,7 @@ fn missing() -> http.Response { refused(404, "There is no such thing") }
 @derive(std.Json)
 struct Taken { id: str }
 
-fn take_errors(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Random } fails { sql.Error } {
+fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     let .Some(project) = hematoma.core.project_of(project_key(req))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
     if route != REPORT && req.param(0) != .Some("$project") { return .Reply(refused(401, "The key belongs to another project")) }
     let arrivals: Vec<hematoma.core.Arrival> = []
@@ -179,9 +205,10 @@ fn take_errors(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Ra
         for (from, to) in if route == ENVELOPE { errors_in(body)? } else { whole } {
             if to - from > hematoma.core.MAX_ERROR { fail Refusal.TooLarge }
             let error = body.slice(from, to)
-            let report = hematoma.core.read_report(error)?
+            let readable = with_maps(mut places, project, error)
+            let report = hematoma.core.read_report(if readable is .Some(r) { r.body } else { error })?
             if report.uuid.is_empty() { report.uuid = std.sys.Random.bytes(16) ?? return .Reply(busy()) }
-            arrivals.push(hematoma.core.Arrival { project, report, body: error })
+            arrivals.push(hematoma.core.Arrival { project, report, body: error, maps: if readable is .Some(r) { r.maps } else { [] } })
         }
     } catch {
         std.json.Bad { .. } => return .Reply(refused(400, "An error must be one JSON object")),
@@ -192,6 +219,16 @@ fn take_errors(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Ra
     // Sessions, traces and the like are not kept, and the SDK need not know.
     if arrivals.is_empty() { return .Reply(http.Response.json(200, Taken { id: "" })) }
     .Change(.Save { id: std.enc.hex_str(arrivals[0].report.uuid), arrivals })
+}
+
+/// Whatever is wrong with the maps, the error is saved.
+fn with_maps(mut places: hematoma.core.Places, project: i64, error: [u8]) -> Option<hematoma.core.Readable> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    hematoma.core.make_readable(mut places, project, error, now_ms()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Could not read a source map. The error is saved without it")
+            .None
+        },
+    }
 }
 
 fn login(access: Access, door: std.sync.Mutex<Door>, req: http.Request) -> http.Response needs { std.sys.Clock } {

@@ -1,7 +1,7 @@
 namespace hematoma.core
 
 /// The format of the database, in `user_version`.
-pub const FORMAT: i64 = 3
+pub const FORMAT: i64 = 4
 /// Loose errors of one issue are packed together once there are this many.
 pub const PACK: u64 = 32
 pub const MAX_ERROR: u64 = 1_048_576
@@ -43,6 +43,25 @@ const SCHEMA: str = """
     CREATE INDEX notices_of ON notices(issue);
     """
 
+/// What 0.2 added to the format of 0.1. A new file takes both steps, so there is one way to get here.
+const SINCE_3: str = """
+    ALTER TABLE projects ADD COLUMN upload TEXT;
+    CREATE UNIQUE INDEX projects_upload ON projects(upload);
+    ALTER TABLE issues ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE maps(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, debug BLOB NOT NULL, file TEXT NOT NULL, added INTEGER NOT NULL, used INTEGER);
+    CREATE UNIQUE INDEX maps_debug ON maps(project, debug);
+    CREATE TABLE map_blocks(map INTEGER NOT NULL, at INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(map, at)) WITHOUT ROWID;
+    CREATE TABLE map_sources(map INTEGER NOT NULL, source INTEGER NOT NULL, name TEXT NOT NULL, text INTEGER, PRIMARY KEY(map, source)) WITHOUT ROWID;
+    CREATE INDEX map_sources_text ON map_sources(text);
+    CREATE TABLE texts(id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL, functions BLOB NOT NULL);
+    CREATE UNIQUE INDEX texts_hash ON texts(hash);
+    CREATE TABLE text_parts(text INTEGER NOT NULL, line INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(text, line)) WITHOUT ROWID;
+    CREATE TABLE chunks(id INTEGER PRIMARY KEY, project INTEGER NOT NULL, hash BLOB NOT NULL, added INTEGER NOT NULL, body BLOB NOT NULL);
+    CREATE UNIQUE INDEX chunks_hash ON chunks(project, hash);
+    CREATE TABLE uploads(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, hash BLOB NOT NULL, chunks BLOB NOT NULL, added INTEGER NOT NULL, state INTEGER NOT NULL, maps INTEGER NOT NULL, note TEXT NOT NULL);
+    CREATE UNIQUE INDEX uploads_hash ON uploads(project, hash);
+    """
+
 @derive(Copy)
 pub struct WrongFormat { found: i64 }
 
@@ -57,8 +76,9 @@ fn expand(body: [u8], first: std.compress.zstd.Dict, most: u64) -> Vec<u8> fails
 pub fn initialize() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
     let found = sql.sqlite.Sqlite.pragma_i64("user_version")?
     if found == FORMAT { return }
-    if found != 0 { fail WrongFormat { found } }
-    sql.exec_script("BEGIN;$SCHEMA;PRAGMA user_version = $FORMAT;COMMIT")?
+    if found != 0 && found != 3 { fail WrongFormat { found } }
+    let steps = if found == 0 { "$SCHEMA;$SINCE_3" } else { SINCE_3 }
+    sql.exec_script("BEGIN;$steps;PRAGMA user_version = $FORMAT;COMMIT")?
 }
 
 /// What sessions are signed with, besides the password. The first call decides it.
@@ -87,10 +107,28 @@ pub struct Writer {
     size: u64
     /// How long errors are kept, or 0 for ever.
     keep: i64
+    /// How many errors of one issue are kept in an hour, or 0 for all.
+    limit: i64
+    /// What each project stored in this hour. Lost with a restart, which only allows more.
+    hour: i64
+    stored: Map<i64, Stored>
     sweep: Sweep
 }
 
-pub fn Writer.new(keep: i64 = 0) -> Writer { Writer { open: Map.new(), size: 0, keep, sweep: Sweep {} } }
+pub const LIMIT: i64 = 10_000
+
+@derive(Copy)
+struct Stored {
+    issues: u64 = 0
+    bytes: u64 = 0
+}
+
+/// The key of a project is public, so anybody can send errors. More than this in an hour is no app.
+const MOST_ISSUES: u64 = 500
+/// As they are on the disk.
+const MOST_BYTES: u64 = 268_435_456
+
+pub fn Writer.new(keep: i64 = 0, limit: i64 = LIMIT) -> Writer { Writer { open: Map.new(), size: 0, keep, limit, hour: 0, stored: Map.new(), sweep: Sweep {} } }
 
 /// A chapter goes once all of its errors are too old, so it must not run for long.
 fn Writer.longest_chapter(w: Writer) -> i64 { if w.keep == 0 { std.i64.MAX } else { std.num.max(w.keep / 4, 24 * HOUR) } }
@@ -122,6 +160,8 @@ pub enum Saved {
     CameBack
     /// It was here already, so nothing was stored.
     Known
+    /// There are too many like it in this hour.
+    Counted
     /// Its project was deleted while it was on its way.
     Unwanted
 }
@@ -130,7 +170,12 @@ pub struct Arrival {
     project: i64
     report: Report
     body: Vec<u8>
+    /// Source maps that it took to read it.
+    maps: Vec<i64> = []
 }
+
+/// Where errors go that would be yet another issue.
+const MIXED: str = "Too many different errors"
 
 @derive(sql.Row, Copy)
 struct Found {
@@ -153,13 +198,26 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     let project = arrival.project
     // An app can send the same error to two projects. As a join this would read every error there is.
     if tx.scalar_opt<i64>(sql"SELECT id FROM errors e WHERE uuid = $uuid AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue AND i.project = $project) LIMIT 1")?.is_some() { return .Known }
-    let fingerprint = report.fingerprint
+    let hour = now / HOUR
+    if w.hour != hour {
+        w.hour = hour
+        w.stored.clear()
+    }
+    let stored = w.stored.get_cloned(project) ?? Stored {}
+    let fingerprint = report.fingerprint.clone()
     let found = tx.query_opt<Found>(sql"SELECT id, resolved FROM issues WHERE project = $project AND fingerprint = $fingerprint")?
+    let mixed = found.is_none() && stored.issues >= MOST_ISSUES
+    let shown = report.clone()
+    if mixed {
+        fingerprint = std.bytes.of_str(MIXED)
+        shown = Report { title: MIXED, message: "This app sent more than $MOST_ISSUES new kinds of errors in an hour. The rest of them are here.", place: "", ..report.clone() }
+        found = tx.query_opt<Found>(sql"SELECT id, resolved FROM issues WHERE project = $project AND fingerprint = $fingerprint")?
+    }
     let saved = Saved.Again
     let issue: i64 = if found is .Some(known) {
         let id = known.id
         // The newest error speaks for the issue in lists.
-        let _ = tx.exec(sql"UPDATE issues SET count = count + 1, last_seen = $now, title = ${report.title}, message = ${report.message}, place = ${report.place}, level = ${report.level} WHERE id = $id")?
+        let _ = tx.exec(sql"UPDATE issues SET count = count + 1, last_seen = $now, title = ${shown.title}, message = ${shown.message}, place = ${shown.place}, level = ${shown.level} WHERE id = $id")?
         if known.resolved.is_some() {
             let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = $now WHERE id = $id")?
             saved = .CameBack
@@ -168,15 +226,23 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     } else {
         if tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return .Unwanted }
         saved = .New
+        stored.issues += 1
         tx.scalar<i64>(
-            sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES($project, $fingerprint, ${report.title}, ${report.message}, ${report.place}, ${report.level}, $now, $now, 1) RETURNING id",
+            sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES($project, $fingerprint, ${shown.title}, ${shown.message}, ${shown.place}, ${shown.level}, $now, $now, 1) RETURNING id",
         )?
+    }
+    let count = tx.scalar<i64>(sql"INSERT INTO hours(issue, hour, count) VALUES($issue, $hour, 1) ON CONFLICT(issue, hour) DO UPDATE SET count = count + 1 RETURNING count")?
+    // Even then it can be new, or have come back.
+    if saved != .Again { notify(tx, project, issue, saved == .CameBack)? }
+    if (w.limit > 0 && count > w.limit) || stored.bytes >= MOST_BYTES {
+        let _ = tx.exec(sql"UPDATE issues SET skipped = skipped + 1 WHERE id = $issue")?
+        w.stored.insert(project, stored)
+        return if saved == .Again { .Counted } else { saved }
     }
     let error = tx.scalar<i64>(sql"INSERT INTO errors(uuid, issue, at) VALUES($uuid, $issue, $now) RETURNING id")?
     // Two long names can be the same once they are cut.
     for name in report.people { let _ = tx.exec(sql"INSERT OR IGNORE INTO people(name, error) VALUES($name, $error)")? }
-    let hour = now / HOUR
-    let _ = tx.exec(sql"INSERT INTO hours(issue, hour, count) VALUES($issue, $hour, 1) ON CONFLICT(issue, hour) DO UPDATE SET count = count + 1")?
+    for map in arrival.maps { let _ = tx.exec(sql"UPDATE maps SET used = $now WHERE id = $map")? }
     let open = w.chapter_for(tx, issue, error, arrival.body, now)?
     let chapter = open.chapter
     let body = std.compress.zstd.compress_with_dict(arrival.body, open.first)
@@ -188,7 +254,8 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
         open.loose = 0
     }
     w.put(issue, move open)
-    if saved != .Again { notify(tx, project, issue, saved == .CameBack)? }
+    stored.bytes += body.len()
+    w.stored.insert(project, stored)
     saved
 }
 

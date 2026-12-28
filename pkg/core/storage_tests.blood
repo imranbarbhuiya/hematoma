@@ -138,3 +138,70 @@ test "names that are the same once they are cut don't refuse the error" {
         assert count("people")? == 1
     }
 }
+
+test "an issue that comes too often is only counted, until the next hour" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new(0, 10)
+        for n in 0..10 { assert save(mut w, sample(n))? != .Counted }
+        for n in 10..13 { assert save(mut w, sample(n))? == .Counted }
+        // Another issue has a limit of its own.
+        assert save(mut w, sample(100, "RangeError"))? == .New
+        assert count("errors")? == 11
+        let issue = list_issues(IssueFilter { words: "TypeError" })?.issues[0].clone()
+        assert issue.count == 13 && issue.skipped == 3
+        assert issue.message == "value 12"
+        assert save(mut w, sample(13), HOUR)? == .Again
+        // What was counted before a restart counts after it.
+        let again = Writer.new(0, 10)
+        for n in 20..29 { assert save(mut again, sample(n), HOUR)? == .Again }
+        assert save(mut again, sample(30), HOUR)? == .Counted
+        let all = Writer.new(0, 0)
+        assert save(mut all, sample(31), HOUR)? == .Again
+    }
+}
+
+test "a resolved issue comes back even if it is only counted" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new(0, 1)
+        let _ = save(mut w, sample(1))?
+        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
+        assert save(mut w, sample(2))? == .CameBack
+        assert count("errors")? == 1
+        assert save(mut w, sample(3))? == .Counted
+    }
+}
+
+test "too many new kinds of errors become one issue" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..500 { assert save(mut w, sample(n, "Kind${"a".repeat(n)}"))? == .New }
+        assert save(mut w, sample(501, "One more"))? == .New
+        assert save(mut w, sample(502, "And another"))? == .Again
+        // A known one still gets to its own issue, and so does another project's.
+        assert save(mut w, sample(503, "Kind"))? == .Again
+        assert save(mut w, sample(504, "One more"), 1_000, 2)? == .New
+        assert count("issues")? == 502
+        let mixed = list_issues(IssueFilter { words: MIXED })?.issues[0].clone()
+        assert mixed.count == 2 && mixed.skipped == 0
+        assert std.text.from_utf8(read_error(502)? ?? [])? == sample(502, "And another")
+        assert save(mut w, sample(505, "One more"), HOUR)? == .New
+    }
+}
+
+test "a database of 0.1 is brought up to date" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("BEGIN;$SCHEMA;PRAGMA user_version = 3;COMMIT")?
+        let _ = sql"INSERT INTO projects(name, key, created) VALUES('shop', 'k', 1)".exec()?
+        let _ = sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES(1, x'00', 'T', '', '', 'error', 1, 1, 7)".exec()?
+        initialize()?
+        initialize()?
+        assert list_projects()?[0].upload.is_none()
+        let issue = list_issues(IssueFilter {})?.issues[0].clone()
+        assert issue.count == 7 && issue.skipped == 0
+        let w = Writer.new()
+        assert save(mut w, sample(1))? == .New
+    }
+}

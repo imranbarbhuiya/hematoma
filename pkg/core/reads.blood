@@ -8,6 +8,8 @@ pub struct Project {
     name: str
     key: str
     created: i64
+    /// The key for uploading source maps, if there is one.
+    upload: Option<str>
 }
 
 @derive(sql.Row, std.Json)
@@ -21,6 +23,8 @@ pub struct Issue {
     first_seen: i64
     last_seen: i64
     count: i64
+    /// Of these, the ones that were only counted.
+    skipped: i64
     resolved: Option<i64>
     came_back: Option<i64>
 }
@@ -55,7 +59,7 @@ pub struct IssueFilter {
 }
 
 pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, key, created FROM projects ORDER BY name, id".query_as<Project>()?
+    sql"SELECT id, name, key, created, upload FROM projects ORDER BY name, id".query_as<Project>()?
 }
 
 pub fn project_of(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
@@ -70,7 +74,7 @@ pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sq
     let before_id = filter.before_id
     let resolved: i64 = if filter.resolved { 1 } else { 0 }
     let limit = PAGE + 1
-    let found = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, resolved, came_back FROM issues WHERE ($project = 0 OR project = $project) AND (resolved IS NOT NULL) = $resolved AND ($words = '' OR instr(lower(title || ' ' || message || ' ' || place), lower($words)) > 0) AND (last_seen < $before OR (last_seen = $before AND id < $before_id)) ORDER BY last_seen DESC, id DESC LIMIT $limit"
+    let found = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, skipped, resolved, came_back FROM issues WHERE ($project = 0 OR project = $project) AND (resolved IS NOT NULL) = $resolved AND ($words = '' OR instr(lower(title || ' ' || message || ' ' || place), lower($words)) > 0) AND (last_seen < $before OR (last_seen = $before AND id < $before_id)) ORDER BY last_seen DESC, id DESC LIMIT $limit"
         .query_as<Issue>()?
     let more = found.len() > PAGE.to_u64()
     if more { found.truncate(PAGE.to_u64()) }
@@ -78,7 +82,7 @@ pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sq
 }
 
 pub fn read_issue(id: i64, since: i64) -> Option<Watched> needs { sql.Db } fails { sql.Error } {
-    let .Some(issue) = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, resolved, came_back FROM issues WHERE id = $id".query_opt<Issue>()? else { return .None }
+    let .Some(issue) = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, skipped, resolved, came_back FROM issues WHERE id = $id".query_opt<Issue>()? else { return .None }
     .Some(Watched { hours: hours_of(id, since)?, newest: newest_error(id)?, issue })
 }
 
@@ -92,13 +96,14 @@ fn hours_of(issue: i64, since: i64) -> Vec<Hour> needs { sql.Db } fails { sql.Er
 pub struct ErrorInfo {
     id: i64
     issue: i64
+    project: i64
     at: i64
     newer: Option<i64>
     older: Option<i64>
 }
 
 pub fn error_info(id: i64) -> Option<ErrorInfo> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, issue, at, (SELECT MIN(n.id) FROM errors n WHERE n.issue = e.issue AND n.id > e.id) AS newer, (SELECT MAX(o.id) FROM errors o WHERE o.issue = e.issue AND o.id < e.id) AS older FROM errors e WHERE id = $id AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue)"
+    sql"SELECT id, issue, (SELECT project FROM issues p WHERE p.id = e.issue) AS project, at, (SELECT MIN(n.id) FROM errors n WHERE n.issue = e.issue AND n.id > e.id) AS newer, (SELECT MAX(o.id) FROM errors o WHERE o.issue = e.issue AND o.id < e.id) AS older FROM errors e WHERE id = $id AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue)"
         .query_opt<ErrorInfo>()?
 }
 
@@ -150,7 +155,12 @@ pub fn find_errors(what: str, before: i64) -> HitPage needs { sql.Db } fails { s
 
 pub fn add_project(tx: sql.Tx, name: str, key: str, now: i64) -> Project needs { sql.Db } fails { sql.Error } {
     let id = tx.scalar<i64>(sql"INSERT INTO projects(name, key, created) VALUES($name, $key, $now) RETURNING id")?
-    Project { id, name: name.clone(), key: key.clone(), created: now }
+    Project { id, name: name.clone(), key: key.clone(), created: now, upload: .None }
+}
+
+/// The new key replaces the old one. Whether there is such a project.
+pub fn set_upload_key(tx: sql.Tx, project: i64, key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"UPDATE projects SET upload = $key WHERE id = $project")? == 1
 }
 
 /// Whether there is such an issue.

@@ -2,7 +2,7 @@
 
 An error tracker that keeps every error. It is one program of 7 to 8 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
 
-**Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you about new ones. It has no source maps yet, and one password for everybody. [docs/design.md](docs/design.md) has the plan.
+**Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you about new ones. It has one password for everybody. [docs/design.md](docs/design.md) has the plan.
 
 ## Try it
 
@@ -35,17 +35,38 @@ To let others reach it, set a password of at least twelve characters, choose an 
 HEMATOMA_PASSWORD='change-me' ./hematoma --address 0.0.0.0 --port 7718 --data /var/lib/hematoma.db
 ```
 
-Caddy needs no settings. nginx needs these two, or you can't log in:
+Caddy needs no settings. nginx needs these settings, or you can't log in or upload source maps:
 
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:7718;
     proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 2m;
 }
 ```
 
-The second one lets Hematoma tell apart who guesses passwords and who doesn't. Always set a password when there is a proxy, also for a server that only listens on 127.0.0.1: without one, whoever reaches the proxy may be let in. Hematoma holds 1,024 connections at once, so let the proxy limit how many one address can have.
+`X-Forwarded-For` lets Hematoma tell apart who guesses passwords and who doesn't. Always set a password when there is a proxy, also for a server that only listens on 127.0.0.1: without one, whoever reaches the proxy may be let in. Hematoma holds 1,024 connections at once, so let the proxy limit how many one address can have.
+
+## Source maps
+
+Errors of minified JavaScript show the code you wrote once your build uploads its source maps. Open the project, choose **Source maps** and make an upload key. Then give your build what it shows:
+
+```sh
+export SENTRY_URL=https://errors.example.com
+export SENTRY_AUTH_TOKEN=KEY
+export SENTRY_ORG=hematoma SENTRY_PROJECT=1
+```
+
+The plugins of the Sentry SDKs for Vite, webpack, esbuild and others then upload to Hematoma. Without one, run this after each build, and deploy the files that `inject` changed:
+
+```sh
+npx @sentry/cli sourcemaps inject dist
+npx @sentry/cli sourcemaps upload dist
+```
+
+Upload before you deploy: an error that comes before its map can be read later, but stays in an issue of its own. Maps are matched by the debug id that `inject` or the plugin adds, not by release. One map can be up to 64 MB, and reading it takes about four times that in memory.
 
 ## Alerts
 
@@ -63,7 +84,8 @@ The file doesn't get smaller by itself, but new errors use the space again, and 
 
 ## What you get
 
-- **Every error, exactly as it was sent.** An error that was answered with 200 is on the disk.
+- **Every error, exactly as it was sent.** An error that was answered with 200 is on the disk. Only when over 10,000 of one issue come in an hour, the rest of them are just counted. `--limit 0` keeps those too.
+- **Your code, not the minified one.** With source maps, every frame shows the file, the function and the lines around it.
 - **Issues that stay together.** Another line number, another customer or another depth of recursion does not make a new issue.
 - **Search by person.** Type the id or email address of the customer who wrote to you, and get their errors.
 - **Alerts** in Slack, Discord or anything that takes JSON.

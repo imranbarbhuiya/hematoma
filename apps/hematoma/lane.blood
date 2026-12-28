@@ -63,10 +63,11 @@ fn turn_away(move asked: Asked) {
 fn busy() -> http.Response { refused(503, "The server is busy").with_header("Retry-After", "1") }
 
 fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, access: Access, door: std.sync.Mutex<Door>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let places = hematoma.core.Places.new()
     while true {
         let asked = line.recv() catch { std.sync.ChannelClosed {} => return }
         let Asked { route, req, job } = move asked
-        let next = answer(access, door, route, req) catch {
+        let next = answer(access, door, mut places, route, req) catch {
             hematoma.core.Damaged {} => .Reply(refused(500, "The stored error is damaged")),
             e => {
                 std.sys.Stdio.eprintln("Could not read the database: $e")

@@ -1,0 +1,180 @@
+namespace hematoma.core
+
+const DEBUG_ID: str = "e382d319-0000-4000-8000-000000000001"
+
+/// Line 1, column 1 of the minified code is the "throw" in `pay`, on line 3.
+const PAY: str = "// one\\nexport function pay(cart) {\\n  throw new Error(cart.id)\\n}\\n"
+const MAP: str = "{\"sources\":[\"webpack://shop/./src/pay.ts\",\"node_modules/lib/a.js\"],\"sourcesContent\":[\"$PAY\",null],\"mappings\":\"AAEE,UCAA\"}"
+
+fn failure(debug: str = DEBUG_ID, frames: str = r#"{"filename":"/app/dist/a.js","module":"a","function":"t","lineno":1,"colno":1,"in_app":true,"vars":{"x":1}}"#) -> Vec<u8> {
+    std.slice.to_vec(std.bytes.of_str("{\"exception\":{\"values\":[{\"type\":\"First\"}, {\"type\":\"Error\",\"stacktrace\":{\"frames\":[ {\"function\":\"native\"},$frames ]},\"value\":\"no\"}]},\"debug_meta\":{\"images\":[{\"type\":\"sourcemap\",\"code_file\":\"/app/dist/a.js\",\"debug_id\":\"$debug\"}]},\"last\":true}"))
+}
+
+fn begin() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
+    initialize()?
+    let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "shop", 0)? })?
+}
+
+fn upload(debug: str, json: str = MAP, now: i64 = 1_000) -> u64 needs { sql.Db } fails { sql.Error, BadMap } {
+    add_map(1, uuid_of(debug) ?? [], "~/a.js.map", std.bytes.of_str(json), now)?
+}
+
+test "a frame becomes the code that was written, and the rest stays" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let places = Places.new()
+        assert upload(DEBUG_ID)? == 1
+        let sent = failure()
+        let readable = make_readable(mut places, 1, sent, 5_000)?
+        let .Some(better) = readable else { fail Damaged {} }
+        let expected = "{\"exception\":{\"values\":[{\"type\":\"First\"}, {\"type\":\"Error\",\"stacktrace\":{\"frames\":[ {\"function\":\"native\"},{\"filename\":\"src/pay.ts\",\"lineno\":3,\"colno\":3,\"in_app\":true,\"function\":\"pay\",\"pre_context\":[\"// one\",\"export function pay(cart) {\"],\"context_line\":\"  throw new Error(cart.id)\",\"post_context\":[\"}\",\"\"],\"vars\":{\"x\":1}} ]},\"value\":\"no\"}]},\"debug_meta\""
+        std.test.assert_eq_str("the error", std.text.from_utf8(better.body)?[..expected.len()], expected)
+        assert better.maps.len() == 1
+        assert read_report(better.body)?.place == "pay in src/pay.ts"
+    }
+}
+
+test "without a text the name from the minified code stays, and libraries are not the app" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let places = Places.new()
+        let _ = upload(DEBUG_ID)?
+        let readable = make_readable(mut places, 1, failure(DEBUG_ID, r#"{"filename":"/app/dist/a.js","function":"t","lineno":1,"colno":11,"in_app":true}"#), 5_000)?
+        let .Some(better) = readable else { fail Damaged {} }
+        assert std.text.from_utf8(better.body)?.contains(r#"{"filename":"node_modules/lib/a.js","lineno":3,"colno":3,"in_app":false,"function":"t"}"#)
+    }
+}
+
+test "without a map nothing changes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let places = Places.new()
+        assert make_readable(mut places, 1, failure(), 5_000)?.is_none()
+        let _ = upload(DEBUG_ID)?
+        for sent in [
+            failure("e382d319-0000-4000-8000-000000000002"),
+            failure(DEBUG_ID, r#"{"filename":"/app/dist/b.js","lineno":1,"colno":1}"#),
+            failure(DEBUG_ID, r#"{"filename":"/app/dist/a.js","lineno":9,"colno":1}"#),
+            failure(DEBUG_ID, r#"{"filename":"/app/dist/a.js","lineno":"x","colno":[]}"#),
+            failure(DEBUG_ID, r#"{"filename":"/app/dist/a.js","lineno":99999999999999,"colno":1}"#),
+            failure(DEBUG_ID, "5,null,[]"),
+        ] { assert make_readable(mut places, 1, sent, 5_000)?.is_none() }
+        // The map belongs to the other project.
+        assert make_readable(mut places, 2, failure(), 5_000)?.is_none()
+    }
+}
+
+test "two releases of the same code are one issue" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let places = Places.new()
+        let next = "e382d319-0000-4000-8000-000000000002"
+        let _ = upload(DEBUG_ID)?
+        // The same source, two lines further down and at another place of the file.
+        let _ = upload(next, MAP.replace("// one", "// one\\n\\n").replace("AAEE", "SAIE"))?
+        let first = make_readable(mut places, 1, failure(), 5_000)?
+        let second = make_readable(mut places, 1, failure(next, r#"{"filename":"/app/dist/a.js","module":"b","function":"q","lineno":1,"colno":10,"in_app":true}"#), 5_000)?
+        let .Some(a) = first else { fail Damaged {} }
+        let .Some(b) = second else { fail Damaged {} }
+        assert read_report(a.body)?.fingerprint == read_report(b.body)?.fingerprint
+        assert read_report(failure())?.fingerprint != read_report(a.body)?.fingerprint
+    }
+}
+
+fn rows() -> str needs { sql.Db } fails { sql.Error } {
+    let maps = sql"SELECT COUNT(*) FROM maps".scalar<i64>()?
+    let blocks = sql"SELECT COUNT(*) FROM map_blocks".scalar<i64>()?
+    let sources = sql"SELECT COUNT(*) FROM map_sources".scalar<i64>()?
+    let texts = sql"SELECT COUNT(*) FROM texts".scalar<i64>()?
+    let parts = sql"SELECT COUNT(*) FROM text_parts".scalar<i64>()?
+    "$maps $blocks $sources $texts $parts"
+}
+
+test "a text is stored once, and goes with the last map that has it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let day = 24 * HOUR
+        let _ = upload(DEBUG_ID, MAP, day)?
+        let _ = upload("e382d319-0000-4000-8000-000000000002", MAP, 50 * day)?
+        std.test.assert_eq_str("two maps", rows()?, "2 2 4 1 1")
+        // The same build again takes the place of the first.
+        let _ = upload(DEBUG_ID, MAP, day)?
+        std.test.assert_eq_str("again", rows()?, "2 2 4 1 1")
+        assert !sweep_map(0, 90 * day)?
+        assert sweep_map(0, 92 * day)?
+        assert !sweep_map(0, 92 * day)?
+        std.test.assert_eq_str("one is old", rows()?, "1 1 2 1 1")
+        assert sweep_map(0, 141 * day)?
+        std.test.assert_eq_str("both are old", rows()?, "0 0 0 0 0")
+    }
+}
+
+test "a map that an error needed stays as long as errors do" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let places = Places.new()
+        let day = 24 * HOUR
+        let _ = upload(DEBUG_ID, MAP, day)?
+        let sent = failure()
+        let .Some(readable) = make_readable(mut places, 1, sent, 2 * day)? else { fail Damaged {} }
+        let w = Writer.new()
+        let arrival = Arrival { project: 1, report: read_report(readable.body)?, body: sent.clone(), maps: readable.maps }
+        let _ = sql.tx_write({ mut tx: sql.Tx => w.save(tx, arrival, 2 * day)? })?
+        // Noted for today already, so the next error writes nothing.
+        let .Some(again) = make_readable(mut places, 1, sent, 2 * day + 1)? else { fail Damaged {} }
+        assert again.maps.is_empty()
+        assert !sweep_map(0, 5_000 * day)?
+        assert !sweep_map(30 * day, 62 * day)?
+        assert sweep_map(30 * day, 63 * day)?
+    }
+}
+
+test "the maps of a deleted project go" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let _ = upload(DEBUG_ID)?
+        let w = Writer.new()
+        let _ = sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 1)? })?
+        assert sweep_map(0, 2_000)?
+        std.test.assert_eq_str("nothing is left", rows()?, "0 0 0 0 0")
+    }
+}
+
+fn cut(line: str) -> str { line[..std.num.min(line.len(), 1_000)].clone() }
+
+test "a line is found in a long text, with those around it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let lines: Vec<str> = []
+        for n in 0..9_000 { lines.push(if n == 4_000 { "x".repeat(5_000) } else { "line $n" }) }
+        let id = sql.tx_write({ mut tx: sql.Tx => add_text(tx, std.text.join(lines, "\n"))? })?
+        assert sql"SELECT COUNT(*) FROM text_parts".scalar<i64>()? >= 3
+        for n in 0..9_000 {
+            // Every place where a part ends, and some others.
+            if n % 97 != 0 && n > 5 && n < 8_990 && sql"SELECT COUNT(*) FROM text_parts WHERE line > ${n.to_i64() - 7} AND line < ${n.to_i64() + 7}".scalar<i64>()? == 0 { continue }
+            let json = sql.tx_with(.ReadOnly, { mut tx: sql.Tx => context_of(tx, id, n)? })?
+            let before: Vec<str> = []
+            let after: Vec<str> = []
+            for i in 1..6 {
+                if n + i >= 6 { before.push(cut(lines[n + i - 6])) }
+                if n + i < 9_000 { after.push(cut(lines[n + i])) }
+            }
+            let here = cut(lines[n])
+            std.test.assert_eq_str("line $n", json, "{\"pre_context\":${std.json.encode(before)},\"context_line\":\"$here\",\"post_context\":${std.json.encode(after)}}")
+        }
+    }
+}
+
+test "the right block is read for the places at its ends" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let many = "AAAA${",EACA".repeat(9_999)}"
+        let _ = upload(DEBUG_ID, "{\"sources\":[\"a.js\"],\"mappings\":\"$many\"}")?
+        for i in [0u64, 4_095, 4_096, 8_191, 8_192, 9_999] {
+            for right in 0u64..2 {
+                let .Some(written) = look_up(1, 0, i * 2 + right)? else { fail Damaged {} }
+                assert written.line == i
+            }
+        }
+    }
+}

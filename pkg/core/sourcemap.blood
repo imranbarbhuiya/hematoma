@@ -1,0 +1,251 @@
+namespace hematoma.core
+
+// A source map says for places in minified code where they come from. It is read once, when it is uploaded, and
+// kept in blocks of its places, so that looking one up later unpacks one block and not megabytes of JSON.
+
+@derive(Show)
+pub struct BadMap { why: str }
+
+pub struct SourceMap {
+    /// The paths of the sources, made readable.
+    sources: Vec<str>
+    /// Where the text of each begins in the JSON, or 0.
+    texts: Vec<u64>
+    blocks: Vec<Block>
+}
+
+/// Places in the minified code, in order. `at` is the first of them.
+struct Block {
+    at: u64
+    body: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+struct Original {
+    source: u64
+    line: u64
+    column: u64
+}
+
+@derive(Copy)
+struct Segment {
+    column: i64
+    /// -1 for code that comes from no source.
+    source: i64
+    line: i64
+    source_column: i64
+}
+
+const BLOCK: u64 = 4_096
+const MOST_SOURCES: u64 = 100_000
+/// Lines, columns and the number of a source. More is no real map.
+const FARTHEST: i64 = 0x7fff_ffff
+
+pub fn read_map(json: [u8]) -> SourceMap fails { BadMap } {
+    let b = Builder { map: SourceMap { sources: [], texts: [], blocks: [] }, out: std.bytes.Bytes.new(), count: 0, first: 0, line: 0, last: Segment { column: 0, source: 0, line: 0, source_column: 0 } }
+    let root = std.json.Cursor.new(json)
+    if part(root, "sections") is .Some(all) {
+        let sections = all
+        while next_place(mut sections) is .Some((section, at)) {
+            let offset = part(section, "offset") ?? fail BadMap { why: "A section has no offset" }
+            let map = part(section, "map") ?? fail BadMap { why: "A section has no map" }
+            b.read(map, at, offset.i64_or("line", 0) ?? 0, offset.i64_or("column", 0) ?? 0)?
+        }
+    } else { b.read(root, 0, 0, 0)? }
+    b.end_block()
+    if b.map.blocks.is_empty() { fail BadMap { why: "It maps nothing" } }
+    b.map
+}
+
+struct Builder {
+    map: SourceMap
+    /// The block that is being written.
+    out: std.bytes.Bytes
+    count: u64
+    first: u64
+    /// Of the segment before.
+    line: i64
+    last: Segment
+}
+
+fn Builder.read(mut b: Builder, map: std.json.Cursor, map_at: u64, first_line: i64, first_column: i64) fails { BadMap } {
+    let before = b.map.sources.len().to_i64()
+    let root = text(map, "sourceRoot")
+    if part(map, "sources") is .Some(found) {
+        let all = found
+        while next(mut all) is .Some(source) {
+            if b.map.sources.len() >= MOST_SOURCES { fail BadMap { why: "It has too many sources" } }
+            b.map.sources.push(readable_path(root, source.as_str() ?? ""))
+            b.map.texts.push(0)
+        }
+    }
+    if part(map, "sourcesContent") is .Some(found) {
+        let all = found
+        let i = before.to_u64()
+        while next_place(mut all) is .Some((source, at)) {
+            if i < b.map.texts.len() && (source.kind() ?? .Null) is .Str { b.map.texts[i] = map_at + at }
+            i += 1
+        }
+    }
+    let mappings = part(map, "mappings") ?? fail BadMap { why: "It has no mappings" }
+    let codes = mappings.as_str_raw() ?? fail BadMap { why: "Its mappings are no text" }
+    if first_line < 0 || first_column < 0 || first_line > FARTHEST || first_column > FARTHEST { fail BadMap { why: "A section begins nowhere" } }
+    let sources = b.map.sources.len().to_i64() - before
+    let i: u64 = 0
+    let line = first_line
+    let column = first_column
+    let source: i64 = 0
+    let source_line: i64 = 0
+    let source_column: i64 = 0
+    let row: Vec<Segment> = []
+    while i < codes.len() {
+        let c = codes[i]
+        if c == ';' {
+            b.end_row(line, mut row)
+            line += 1
+            column = 0
+            i += 1
+            if line > FARTHEST { fail BadMap { why: "It has too many lines" } }
+            continue
+        }
+        if c == ',' {
+            i += 1
+            continue
+        }
+        column = moved(column, read_vlq(codes, mut i)?)?
+        if i >= codes.len() || codes[i] == ',' || codes[i] == ';' {
+            row.push(Segment { column, source: -1, line: 0, source_column: 0 })
+            continue
+        }
+        source = moved(source, read_vlq(codes, mut i)?)?
+        source_line = moved(source_line, read_vlq(codes, mut i)?)?
+        source_column = moved(source_column, read_vlq(codes, mut i)?)?
+        // The name of what is called there. It says nothing about the function that this place is in.
+        if i < codes.len() && codes[i] != ',' && codes[i] != ';' { let _ = read_vlq(codes, mut i)? }
+        if source >= sources { fail BadMap { why: "It points to a source that it doesn't have" } }
+        row.push(Segment { column, source: before + source, line: source_line, source_column })
+    }
+    b.end_row(line, mut row)
+}
+
+fn moved(from: i64, by: i64) -> i64 fails { BadMap } {
+    let to = from + by
+    if to < 0 || to > FARTHEST { fail BadMap { why: "It points to a place that can't be" } }
+    to
+}
+
+/// A number of the format: six bits in each character, the lowest first, and the lowest bit is the sign.
+fn read_vlq(codes: [u8], mut i: u64) -> i64 fails { BadMap } {
+    let value: i64 = 0
+    let shift: i64 = 0
+    while i < codes.len() && shift <= 30 {
+        let digit = digit_of(codes[i])
+        if digit > 63 { break }
+        i += 1
+        value |= (digit & 31).to_i64() << shift
+        if digit < 32 { return if value & 1 == 1 { 0 - (value >> 1) } else { value >> 1 } }
+        shift += 5
+    }
+    fail BadMap { why: "Its mappings are cut off or damaged" }
+}
+
+fn digit_of(c: u8) -> u8 {
+    if std.text.is_ascii_upper(c) { return c - 'A' }
+    if std.text.is_ascii_lower(c) { return c - 'a' + 26 }
+    if std.text.is_ascii_digit(c) { return c - '0' + 52 }
+    if c == '+' { 62 } else if c == '/' { 63 } else { 255 }
+}
+
+fn Builder.end_row(mut b: Builder, line: i64, mut row: Vec<Segment>) {
+    let sorted = true
+    for i in 1..std.num.max(row.len(), 1) { if row[i].column < row[i - 1].column { sorted = false } }
+    if !sorted { std.slice.sort_by(mut row) { x, y => std.Ord.cmp(x.column, y.column) } }
+    for s in row {
+        if b.count == BLOCK { b.end_block() }
+        if b.count == 0 {
+            b.first = position(line.to_u64(), s.column.to_u64())
+            b.line = 0
+            b.last = Segment { column: 0, source: 0, line: 0, source_column: 0 }
+        }
+        put_number(mut b.out, line - b.line)
+        put_number(mut b.out, if line == b.line { s.column - b.last.column } else { s.column })
+        put_number(mut b.out, s.source - b.last.source)
+        put_number(mut b.out, s.line - b.last.line)
+        put_number(mut b.out, s.source_column - b.last.source_column)
+        b.line = line
+        b.last = s
+        b.count += 1
+    }
+    row.clear()
+}
+
+fn Builder.end_block(mut b: Builder) {
+    if b.count == 0 { return }
+    b.map.blocks.push(Block { at: b.first, body: std.compress.zstd.compress(b.out) })
+    b.out.truncate(0)
+    b.count = 0
+}
+
+/// Seven bits in each byte, the lowest first. Negative numbers are the odd ones.
+fn put_number(mut out: std.bytes.Bytes, n: i64) {
+    let left = (if n < 0 { 0 - n * 2 - 1 } else { n * 2 }).to_u64()
+    while left >= 128 {
+        out.push_byte((left & 127 | 128).to_u8())
+        left >>= 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+fn take_number(bytes: [u8], mut i: u64) -> i64 fails { Damaged } {
+    let value: i64 = 0
+    let shift: i64 = 0
+    while i < bytes.len() && shift <= 35 {
+        let b = bytes[i]
+        i += 1
+        value |= (b & 127).to_i64() << shift
+        if b < 128 { return if value & 1 == 1 { 0 - (value + 1) / 2 } else { value / 2 } }
+        shift += 7
+    }
+    fail Damaged {}
+}
+
+/// Where the code at this place comes from. The place before it on the same line counts for it.
+fn find_original(block: [u8], line: u64, column: u64) -> Option<Original> fails { Damaged } {
+    let places = std.compress.zstd.decompress(block, BLOCK * 25) ?? fail Damaged {}
+    let at: i64 = 0
+    let s = Segment { column: 0, source: 0, line: 0, source_column: 0 }
+    let found: Option<Segment> = .None
+    let i: u64 = 0
+    while i < places.len() {
+        let down = take_number(places, mut i)?
+        let right = take_number(places, mut i)?
+        at += down
+        s.column = if down == 0 { s.column + right } else { right }
+        s.source += take_number(places, mut i)?
+        s.line += take_number(places, mut i)?
+        s.source_column += take_number(places, mut i)?
+        if at > line.to_i64() || (at == line.to_i64() && s.column > column.to_i64()) { break }
+        found = if at == line.to_i64() { .Some(s) } else { .None }
+    }
+    let .Some(o) = found else { return .None }
+    if o.source < 0 { return .None }
+    .Some(Original { source: o.source.to_u64(), line: o.line.to_u64(), column: o.source_column.to_u64() })
+}
+
+/// "webpack://shop/./src/pay.ts?a1b2" and "../../src/pay.ts" are both "src/pay.ts" to a reader.
+fn readable_path(root: str, source: str) -> str {
+    let path = if root.is_empty() || source.contains("://") || source.starts_with("/") { source.clone() } else { "$root/$source".replace("//", "/") }
+    if path.starts_with("file://") { path = after(path, "file://") } else if path.contains("://") {
+        // What comes first is the name of the build, or nothing.
+        path = after(after(path, "://"), "/")
+    }
+    if path.starts_with("[project]/") { path = after(path, "/") }
+    path = path[..path.find("?") ?? path.len()].clone()
+    while path.starts_with("./") || path.starts_with("../") { path = after(path, "/") }
+    short(path)
+}
+
+fn after(s: str, mark: str) -> str {
+    let at = s.find(mark) ?? return s.clone()
+    s[at + mark.len()..].clone()
+}

@@ -12,6 +12,10 @@ enum Change {
     AddAlert { project: i64, url: str, home: str }
     TestAlert(i64)
     DeleteAlert(i64)
+    AddUploadKey { project: i64, key: str }
+    AddChunk { project: i64, hash: Vec<u8>, body: Vec<u8> }
+    BeginUpload { project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>> }
+    TellFailure { project: i64, hash: Vec<u8>, why: str }
 }
 
 struct Write {
@@ -22,13 +26,19 @@ struct Write {
 /// How many requests one commit can hold.
 const GROUP: u64 = 256
 
-/// Bytes of errors that can wait for the disk. A small request can unpack to a lot of them.
+/// Bytes of errors and uploads that can wait for the disk. A small request can unpack to a lot of them.
 const MOST_HELD: u64 = 67_108_864
 
 fn size_of(change: Change) -> u64 {
-    let size: u64 = 0
-    if change is .Save { arrivals, .. } { for arrival in arrivals { size += arrival.body.len() } }
-    size
+    match change {
+        .Save { arrivals, .. } => {
+            let size: u64 = 0
+            for arrival in arrivals { size += arrival.body.len() }
+            size
+        },
+        .AddChunk { body, .. } => body.len(),
+        _ => 0,
+    }
 }
 
 fn turn_back(move write: Write) {
@@ -38,15 +48,15 @@ fn turn_back(move write: Write) {
 
 const SWEEP_EVERY_MS: i64 = 3_600_000
 
-fn write_loop(writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, bell: std.sync.Channel<bool>, keep: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    let writer = hematoma.core.Writer.new(keep)
+fn write_loop(writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, keep: i64, limit: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let writer = hematoma.core.Writer.new(keep, limit)
     let next_sweep = now_ms() + SWEEP_EVERY_MS
     while true {
         // Deleting is done in small steps, and what waits to be saved goes first.
         let wait = if writer.is_sweeping() { 0 } else { std.num.clamp(next_sweep - now_ms(), 0, SWEEP_EVERY_MS) }
         match move writes.recv_timeout(wait.to_u64() * 1_000_000) {
             .Ok(first) => {
-                let size = write_group(mut writer, writes, bell, move first)
+                let size = write_group(mut writer, writes, alerts, uploads, move first)
                 let _ = held.fetch_sub(size, .AcqRel)
             },
             .Err(.Closed) => return,
@@ -72,7 +82,7 @@ fn sweep(mut writer: hematoma.core.Writer) needs { sql.Db, std.sys.Clock, std.sy
 }
 
 /// Returns how many bytes of errors it is done with.
-fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, bell: std.sync.Channel<bool>, move first: Write) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, move first: Write) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let changes: Vec<Change> = []
     let jobs = Vec.new_linear<Job>()
     let Write { change, job } = move first
@@ -88,11 +98,11 @@ fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>
             .Err(_) => break,
         }
     }
-    let together = try commit(mut writer, bell, changes)
+    let together = try commit(mut writer, alerts, uploads, changes)
     let i: u64 = 0
     for job in move jobs {
         // If the group failed, one change may be to blame. The others still get in.
-        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, bell, changes[i]) }
+        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, alerts, uploads, changes[i]) }
         job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
         i += 1
     }
@@ -101,8 +111,8 @@ fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>
     size
 }
 
-fn commit_one(mut writer: hematoma.core.Writer, bell: std.sync.Channel<bool>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    match try commit(mut writer, bell, [change.clone()]) {
+fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match try commit(mut writer, alerts, uploads, [change.clone()]) {
         .Ok(all) => all.get_cloned(0),
         .Err(e) => {
             std.sys.Stdio.eprintln("Could not write to the database: $e")
@@ -111,10 +121,11 @@ fn commit_one(mut writer: hematoma.core.Writer, bell: std.sync.Channel<bool>, ch
     }
 }
 
-fn commit(mut writer: hematoma.core.Writer, bell: std.sync.Channel<bool>, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let ok = false
     let news = false
+    let uploaded = false
     defer { if !ok { writer.forget() } }
     let all = sql.tx_write { mut tx: sql.Tx =>
         let answers: Vec<http.Response> = []
@@ -140,15 +151,33 @@ fn commit(mut writer: hematoma.core.Writer, bell: std.sync.Channel<bool>, change
                     done(hematoma.core.test_alert(tx, id)?)
                 },
                 .DeleteAlert(id) => done(hematoma.core.delete_alert(tx, id)?),
+                .AddUploadKey { project, key } => if hematoma.core.set_upload_key(tx, project, key)? { http.Response.json(201, UploadKey { key: key.clone() }) } else { missing() },
+                .AddChunk { project, hash, body } => {
+                    hematoma.core.add_chunk(tx, project, hash, body, now)?
+                    http.Response.text(200, "")
+                },
+                .BeginUpload { project, hash, chunks } => {
+                    uploaded = true
+                    hematoma.core.begin_upload(tx, project, hash, chunks, now)?
+                    assembled("created")
+                },
+                .TellFailure { project, hash, why } => {
+                    hematoma.core.failure_told(tx, project, hash)?
+                    assembled("error", [], .Some(why.clone()))
+                },
             })
         }
         answers
     }?
     ok = true
-    // If it is full, the courier will look anyway.
-    if news { let _ = bell.try_send(true) }
+    // They wake the tasks that send alerts and read uploads. If one is full, its task will look anyway.
+    if news { let _ = alerts.try_send(true) }
+    if uploaded { let _ = uploads.try_send(true) }
     all
 }
+
+@derive(std.Json)
+struct UploadKey { key: str }
 
 fn done(found: bool) -> http.Response { if found { http.Response.no_content() } else { missing() } }
 

@@ -1,0 +1,58 @@
+namespace hematoma.core
+
+/// The name of the function around the first "HERE" in the text.
+fn around(text: str) -> str {
+    let before = text[..text.find("HERE") ?? 0].clone()
+    let lines = before.split("\n")
+    function_at(functions_in(std.bytes.of_str(text)), position(lines.len() - 1, lines[lines.len() - 1].len()))
+}
+
+test "the ways to write a function" {
+    for (text, name) in [
+        ("function pay(cart) { HERE }", "pay"),
+        ("async function* pay<T>(cart: T): AsyncGenerator<T> { HERE }", "pay"),
+        ("const pay = function () { HERE }", "pay"),
+        ("export const pay = async (cart: Cart): Promise<{ id: string }> => { HERE }", "pay"),
+        ("const pay: Handler<Cart> = <T,>(cart: T) => HERE.id", "pay"),
+        ("module.exports.pay = cart => { HERE }", "pay"),
+        ("const api = { pay(cart) { HERE } }", "pay"),
+        ("const api = { pay: async (cart) => { HERE } }", "pay"),
+        ("class Cashier extends Base<Cart> { static async pay(cart) { HERE } }", "Cashier.pay"),
+        ("class Cashier { #pay = (cart) => { HERE } }", "Cashier.#pay"),
+        ("class Cashier { get total() { HERE } }", "Cashier.total"),
+        ("const pay = React.useCallback(async () => { HERE }, [])", "pay"),
+        ("function pay() { return carts.map((cart) => { HERE }) }", "pay"),
+        ("function pay() { if (a) { while (b) { HERE } } }", "pay"),
+        ("function pay() {} HERE", ""),
+        ("const a = x => x.id, b = HERE", ""),
+        ("const total = carts.map((cart) => { HERE })", ""),
+        ("const a = b ? c : () => { HERE }", ""),
+    ] { std.test.assert_eq_str(text, around(text), name) }
+}
+
+test "braces that are no code" {
+    for text in [
+        "function pay() { const a = '}'; HERE }",
+        "function pay() { const a = \"}\"; HERE }",
+        "function pay() { /* } */ // }\n HERE }",
+        "function pay() { const a = /[/}]\\/}/g; HERE }",
+        "function pay() { const a = `} $${b(`}`)} }`; HERE }",
+        "function pay() { return <p>Don't {list.map(x => {\n return x })} HERE</p> }",
+        "function pay() { return <p>:) {a}</p>; HERE }",
+        "function pay() { return a ? render(b) : <div>{HERE}</div> }",
+        "function pay() { const a = b / c; const d = e / f; HERE }",
+    ] { std.test.assert_eq_str(text, around(text), "pay") }
+}
+
+test "without semicolons a short function ends with its line" {
+    std.test.assert_eq_str("next line", around("const pay = (cart) =>\n  cart.id\nconst b = HERE"), "")
+    std.test.assert_eq_str("still in it", around("const pay = (cart) =>\n  cart\n    .map(HERE)"), "pay")
+    std.test.assert_eq_str("next method", around("class A {\n  a = () => 1\n  b() {\n    HERE\n  }\n}"), "A.b")
+}
+
+test "columns count like JavaScript does" {
+    let found = functions_in(std.bytes.of_str("/* é😀 */ function pay() { }"))
+    assert found.len() == 1
+    assert found[0].from == position(0, 19)
+    assert found[0].to == position(0, 28)
+}

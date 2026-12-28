@@ -74,6 +74,13 @@ test "a message is found wherever an SDK puts it" {
     assert !same(object, object.replace("no %s", "bad %s"))?
 }
 
+test "a message that was sent with a stack is its own title" {
+    let report = read_report(node_error("5", "The stock is low").replace("\"type\":\"TypeError\",", ""))?
+    assert report.title == "The stock is low" && report.message == ""
+    assert report.place == "total in /app/cart.js"
+    assert read_report(node_error("5", "").replace("\"type\":\"TypeError\",", ""))?.title == "Error"
+}
+
 test "odd parts are left out and the error is kept" {
     for body in [
         "{}",

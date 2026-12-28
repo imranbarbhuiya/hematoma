@@ -8,6 +8,7 @@ import { connect } from 'node:net'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import zlib from 'node:zlib'
+import { bundle, upload, vlq, zip } from './bundle.mjs'
 import { addProject, newFolder, PASSWORD, start } from './server.mjs'
 
 const binary = resolve(process.argv[2])
@@ -343,5 +344,112 @@ test('a session needs more than the password', async () => {
   // The same password with another database.
   server = await start(binary, join(newFolder(), 'b.db'))
   assert.equal(await get(session), 401)
+  await server.stop()
+})
+
+const uploadKey = async (server, project) => (await (await server.api(`/v1/projects/${project.id}/upload-key`, { method: 'POST' })).json()).key
+const uploads = async (server, project) => (await server.api(`/v1/projects/${project.id}/uploads`)).json()
+const ID = '45c91285-4c87-504c-89ac-006bff858d1a'
+/** The first character of the minified file is the `throw` of `pay`. */
+const payMap = { version: 3, sources: ['../src/pay.ts'], sourcesContent: ['export const pay = (cart: Cart) => {\n  throw new Error()\n}\n'], mappings: vlq(0, 0, 1, 2) }
+const minified = (debugId = ID, name = 't') => ({
+  event_id: hex(16),
+  exception: { values: [{ type: 'Error', value: 'no', stacktrace: { frames: [{ filename: 'https://shop.test/a.js', function: name, lineno: 1, colno: 1, in_app: true }] } }] },
+  debug_meta: { images: [{ type: 'sourcemap', code_file: 'https://shop.test/a.js', debug_id: debugId }] },
+})
+
+test('an uploaded source map makes errors readable, and leaves them as they were sent', async () => {
+  const data = join(newFolder(), 'a.db')
+  let server = await start(binary, data)
+  const project = await addProject(server, 'shop')
+  const other = await addProject(server, 'blog')
+  const key = await uploadKey(server, project)
+  assert.deepEqual(await upload(server, key, bundle([{ debugId: ID, map: payMap }])), { state: 'ok', missingChunks: [], detail: null })
+  assert.deepEqual((await uploads(server, project)).map(({ state, maps, note }) => ({ state, maps, note })), [{ state: 'done', maps: 1, note: '' }])
+  const sent = minified()
+  await send(server, project, envelope(sent))
+  await send(server, other, envelope(minified()))
+  const [theirs, ours] = await issues(server)
+  assert.equal(ours.place, 'pay in src/pay.ts')
+  assert.equal(theirs.place, 't in https://shop.test/a.js')
+  // The next build has other names and another map.
+  const next = hex(16)
+  await upload(server, key, bundle([{ debugId: next, map: { ...payMap, version: 4 } }]))
+  await send(server, project, envelope(minified(next, 'q')))
+  assert.equal((await issues(server, `project=${project.id}`)).length, 1)
+  assert.equal(await server.stop(), 0)
+  server = await start(binary, data)
+  const { error, readable } = await (await server.api('/v1/errors/1')).json()
+  assert.deepEqual(error, sent)
+  const [frame] = readable.exception.values[0].stacktrace.frames
+  assert.deepEqual(frame, { filename: 'src/pay.ts', lineno: 2, colno: 3, in_app: true, pre_context: ['export const pay = (cart: Cart) => {'], context_line: '  throw new Error()', post_context: ['}', ''], function: 'pay' })
+  assert.equal((await (await server.api('/v1/errors/2')).json()).readable, undefined)
+  await server.stop()
+})
+
+test('a big upload comes in pieces, and what is wrong with it is said', async () => {
+  const server = await start(binary, join(newFolder(), 'a.db'))
+  const project = await addProject(server, 'shop')
+  const key = await uploadKey(server, project)
+  // Text that hardly gets smaller, so that the zip file needs several pieces.
+  const big = { ...payMap, sources: ['big.ts'], sourcesContent: [randomBytes(2_500_000).toString('base64')] }
+  const maps = [{ debugId: hex(16), map: big }, { debugId: ID, map: payMap }, { debugId: hex(16), map: '{"mappings":"?"}' }, { debugId: '', map: payMap }]
+  assert.equal((await upload(server, key, bundle(maps))).state, 'ok')
+  const [first] = await uploads(server, project)
+  assert.equal(first.maps, 2)
+  assert.equal(first.note, "1 could not be read. ~/2.js.map: Its mappings are cut off or damaged. 1 have no debug id, so they can't be used")
+  await send(server, project, envelope(minified()))
+  assert.equal((await issues(server))[0].place, 'pay in src/pay.ts')
+  const refusals = [
+    [bundle([{ debugId: '', map: payMap }]), /no debug id.*inject/],
+    [bundle([]), /no source maps/],
+    [bundle([{ debugId: ID, map: 'x' }]), /0\.js\.map: It has no mappings/],
+    [zip([['a', 'b']]), /no file manifest\.json/],
+    [randomBytes(3_000_000), /not a zip file/],
+    [Buffer.from('x'), /not a zip file/],
+    [bundle([{ debugId: ID, map: payMap }]).subarray(100), /./],
+  ]
+  for (const [bytes, why] of refusals) {
+    const answer = await upload(server, key, bytes)
+    assert.equal(answer.state, 'error', String(why))
+    assert.match(answer.detail, why)
+  }
+  // Who asks again after a failure can try again.
+  assert.equal((await upload(server, key, refusals[0][0])).state, 'error')
+  assert.equal((await upload(server, key, randomBytes(2_000_000), { skip: (chunk) => chunk.length < 1_048_576 })).state, 'not_found')
+  assert.equal((await fetch(`${server.url}/health`)).status, 200)
+  await server.stop()
+})
+
+test('only the upload key uploads, and it does nothing else', async () => {
+  const server = await start(binary, join(newFolder(), 'a.db'))
+  const project = await addProject(server, 'shop')
+  const options = (key, headers = {}) => fetch(`${server.url}/api/0/organizations/any/chunk-upload/`, { headers: { authorization: `Bearer ${key}`, ...headers } })
+  assert.equal((await options('')).status, 401)
+  assert.equal((await options(project.key)).status, 401)
+  assert.equal((await options(PASSWORD)).status, 401)
+  const key = await uploadKey(server, project)
+  assert.match(key, /^[0-9a-f]{64}$/)
+  assert.equal((await options(key)).status, 200)
+  assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { authorization: `Bearer ${key}` } })).status, 401)
+  assert.equal((await fetch(`${server.url}/v1/projects/${project.id}/upload-key`, { method: 'POST' })).status, 401)
+  assert.equal((await fetch(`${server.url}/v1/errors`, { method: 'POST', body: '{}', headers: { authorization: `Bearer ${key}` } })).status, 401)
+  const address = async (headers) => new URL((await (await options(key, headers)).json()).url).protocol
+  assert.equal(await address({}), 'http:')
+  assert.equal(await address({ 'x-forwarded-for': '10.0.0.1' }), 'https:')
+  assert.equal(await address({ 'x-forwarded-for': '10.0.0.1', 'x-forwarded-proto': 'http' }), 'http:')
+  const second = await uploadKey(server, project)
+  assert.equal((await options(key)).status, 401)
+  assert.equal((await options(second)).status, 200)
+  assert.equal((await server.api('/v1/projects/99/upload-key', { method: 'POST' })).status, 404)
+  await server.stop()
+})
+
+test('an app that crashes in a loop is counted, not kept', async () => {
+  const server = await start(binary, join(newFolder(), 'a.db'), { args: ['--limit', '5'] })
+  const project = await addProject(server, 'shop')
+  for (let i = 0; i < 8; i++) assert.equal((await send(server, project, envelope(event()))).status, 200)
+  const [issue] = await issues(server)
+  assert.deepEqual([issue.count, issue.skipped], [8, 3])
   await server.stop()
 })
