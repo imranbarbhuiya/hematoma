@@ -11,7 +11,7 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 
 ## Taking an error in
 
-A worker unpacks the request, finds the project by its key, and reads what the lists need. A part with an odd shape is left out, and the error is still kept. Only what is not one JSON object, is nested deeper than 127 levels, or is over 1 MiB, is refused.
+A worker unpacks the request, finds the project by its key, and reads what the lists need. As it checks the JSON it remembers the first value of each field it needs, even if that value is null or the name is escaped. A part with an odd shape is left out, and the error is still kept. Only what is not one JSON object, is nested deeper than 127 levels, or is over 1 MiB, is refused.
 
 One task writes. After each request it takes the next one in line into the same transaction, until the line is empty or it has 256 requests. It never waits to fill a batch. It flushes the transaction to disk and only then answers. So an error that got a 200 survives a crash. A small request can unpack to a big one, so an envelope can hold at most 10 errors, and at most 64 MiB of errors wait for the disk. Then the server answers 503.
 

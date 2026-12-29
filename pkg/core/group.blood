@@ -2,7 +2,7 @@ namespace hematoma.core
 
 /// Errors belong together when their types and their own code match. Line numbers and values are left
 /// out, so a release that moves the code, or another customer's id, does not make a new issue.
-fn fingerprint(root: std.json.Cursor, plain: bool) -> Vec<u8> {
+fn fingerprint(root: ReportFields, plain: bool) -> Vec<u8> {
     let key = std.bytes.Bytes.new()
     if !chosen_key(root, plain, mut key) { default_key(root, plain, mut key) }
     let hash = std.crypto.sha256(key)
@@ -11,19 +11,19 @@ fn fingerprint(root: std.json.Cursor, plain: bool) -> Vec<u8> {
     id
 }
 
-fn default_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) {
+fn default_key(root: ReportFields, plain: bool, mut key: std.bytes.Bytes) {
     if plain { plain_key(root, mut key) } else { exception_key(root, mut key) }
 }
 
 /// An app can choose: `fingerprint` of the Sentry SDKs, or `group` in Hematoma's own format.
-fn chosen_key(root: std.json.Cursor, plain: bool, mut key: std.bytes.Bytes) -> bool {
-    let group = text(root, "group")
+fn chosen_key(root: ReportFields, plain: bool, mut key: std.bytes.Bytes) -> bool {
+    let group = root.text("group")
     if !group.is_empty() {
         add(mut key, "chosen")
         add(mut key, group)
         return true
     }
-    let .Some(parts) = list(root, "fingerprint") else { return false }
+    let .Some(parts) = root.list("fingerprint") else { return false }
     let look = parts
     let own = false
     while next(mut look) is .Some(part) { if !is_default(part.as_str() ?? continue) { own = true } }
@@ -70,11 +70,11 @@ fn Lines.add(mut lines: Lines, line: str, mut key: std.bytes.Bytes) {
 
 fn Lines.end(lines: Lines, mut key: std.bytes.Bytes) { if lines.last != lines.added { add(mut key, lines.last) } }
 
-fn exception_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
+fn exception_key(root: ReportFields, mut key: std.bytes.Bytes) {
     let framed = false
     let any = false
     let message = ""
-    if list(root, "exception") is .Some(found) {
+    if root.list("exception") is .Some(found) {
         let all = found
         while next(mut all) is .Some(exception) {
             any = true
@@ -90,9 +90,9 @@ fn exception_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
         return
     }
     add(mut key, "message")
-    add(mut key, text(root, "logger"))
+    add(mut key, root.text("logger"))
     // The template before its values were filled in, if the app logs that way.
-    let template = if said(root) is .Some(entry) { or(text(entry, "message"), text(entry, "formatted")) } else { text(root, "message") }
+    let template = if said(root) is .Some(entry) { or(text(entry, "message"), text(entry, "formatted")) } else { root.text("message") }
     add(mut key, steady(template))
 }
 
@@ -115,12 +115,12 @@ fn frames_key(exception: std.json.Cursor, mut key: std.bytes.Bytes) -> bool {
     any
 }
 
-fn plain_key(root: std.json.Cursor, mut key: std.bytes.Bytes) {
+fn plain_key(root: ReportFields, mut key: std.bytes.Bytes) {
     add(mut key, "plain")
-    add(mut key, text(root, "type"))
-    let stack = text(root, "stack")
+    add(mut key, root.text("type"))
+    let stack = root.text("stack")
     if stack.trim().is_empty() {
-        add(mut key, steady(text(root, "message")))
+        add(mut key, steady(root.text("message")))
         return
     }
     let lines = stack.lines()

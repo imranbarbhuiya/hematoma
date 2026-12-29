@@ -18,24 +18,53 @@ pub struct Report {
 
 const LONGEST: u64 = 400
 
-/// Everything after this is lenient. A part with an odd shape is left out, and the error is kept.
+// Keep only what the report needs as the JSON is validated. The first occurrence
+// wins, even when it is null. Unknown keys take no space.
+const REPORT_NAMES: [str; 14] = [
+    "event_id", "exception", "logentry", "message", "type", "stack", "group", "fingerprint",
+    "level", "release", "environment", "transaction", "logger", "user",
+]
+
+struct ReportFields { values: [Option<std.json.Cursor>; 14] }
+
+fn ReportFields.part(root: ReportFields, key: str) -> Option<std.json.Cursor> {
+    for i in 0..REPORT_NAMES.len() {
+        if REPORT_NAMES[i] != key { continue }
+        let .Some(value) = root.values[i] else { return .None }
+        return if (value.kind() ?? .Null) is .Null { .None } else { .Some(value) }
+    }
+    .None
+}
+
+fn ReportFields.text(root: ReportFields, key: str) -> str { text_value(root.part(key)) }
+
+fn ReportFields.list(root: ReportFields, key: str) -> Option<std.json.Cursor> { list_value(root.part(key)) }
+
 pub fn read_report(body: [u8]) -> Report fails { std.json.Bad } {
-    let root = std.json.Cursor.new(body)
-    let end = root
-    end.skip_value()?
-    if !end.at_end() || !(root.kind()? is .Object) { fail std.json.Bad { at: end.offset(), expected: "one JSON object", found: .Other } }
-    let plain = part(root, "exception") is .None && said(root) is .None
+    let all = std.json.Cursor.new(body)
+    let absent: Option<std.json.Cursor> = .None
+    let root = ReportFields { values: [absent; 14] }
+    while all.next_field()? is .Some(field) {
+        for i in 0..REPORT_NAMES.len() {
+            if !field.key_eq(REPORT_NAMES[i]) { continue }
+            if root.values[i].is_none() { root.values[i] = .Some(field.value) }
+            break
+        }
+    }
+    if !all.at_end() { fail std.json.Bad { at: all.offset(), expected: "one JSON object", found: .Other } }
+    // Everything after this is lenient. A part with an odd shape is left out, and the error is kept.
+    let plain = root.part("exception") is .None && said(root) is .None
     let (title, message, place) = if plain { plain_heading(root) } else { heading(root) }
     Report {
-        uuid: uuid_of(text(root, "event_id")) ?? [],
+        uuid: uuid_of(root.text("event_id")) ?? [],
         fingerprint: fingerprint(root, plain),
         title: short(title),
         message: short(message),
         place: short(place),
-        level: short(or(text(root, "level"), "error")),
-        release: short(text(root, "release")),
-        environment: short(text(root, "environment")),
-        people: people(root),
+        level: short(or(root.text("level"), "error")),
+        release: short(root.text("release")),
+        environment: short(root.text("environment")),
+        people: people_in(root.part("user")),
     }
 }
 
@@ -51,8 +80,10 @@ fn next_place(mut c: std.json.Cursor) -> Option<(std.json.Cursor, u64)> {
 }
 
 /// A string, or a number as text: user ids are often numbers.
-fn text(c: std.json.Cursor, key: str) -> str {
-    let .Some(value) = part(c, key) else { return "" }
+fn text(c: std.json.Cursor, key: str) -> str { text_value(part(c, key)) }
+
+fn text_value(field: Option<std.json.Cursor>) -> str {
+    let .Some(value) = field else { return "" }
     match value.kind() ?? .Null {
         .Str => value.as_str() ?? "",
         .Number => std.text.from_utf8_lossy(value.raw() ?? []),
@@ -69,8 +100,10 @@ fn short(s: str) -> str {
 }
 
 /// The Sentry SDKs send a list either as it is or inside `values`.
-fn list(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    let .Some(found) = part(c, key) else { return .None }
+fn list(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { list_value(part(c, key)) }
+
+fn list_value(field: Option<std.json.Cursor>) -> Option<std.json.Cursor> {
+    let .Some(found) = field else { return .None }
     if (found.kind() ?? .Null) is .Array { .Some(found) } else { part(found, "values") }
 }
 
@@ -82,15 +115,15 @@ fn frames(exception: std.json.Cursor) -> Option<std.json.Cursor> {
 fn is_own(frame: std.json.Cursor) -> bool { frame.bool_or("in_app", false) ?? false }
 
 /// What was logged and its template, if it isn't plain text. Some SDKs send it as `logentry`, and others as `message`.
-fn said(root: std.json.Cursor) -> Option<std.json.Cursor> {
-    if part(root, "logentry") is .Some(entry) { return .Some(entry) }
-    let .Some(entry) = part(root, "message") else { return .None }
+fn said(root: ReportFields) -> Option<std.json.Cursor> {
+    if root.part("logentry") is .Some(entry) { return .Some(entry) }
+    let .Some(entry) = root.part("message") else { return .None }
     if (entry.kind() ?? .Null) is .Object { .Some(entry) } else { .None }
 }
 
 /// The last exception is the one that was thrown, and its last frame is where.
-fn heading(root: std.json.Cursor) -> (str, str, str) {
-    if list(root, "exception") is .Some(found) {
+fn heading(root: ReportFields) -> (str, str, str) {
+    if root.list("exception") is .Some(found) {
         let all = found
         let title = ""
         let message = ""
@@ -105,10 +138,10 @@ fn heading(root: std.json.Cursor) -> (str, str, str) {
             }
             place = place_of(exception)
         }
-        if !title.is_empty() { return (title, message, or(place, text(root, "transaction"))) }
+        if !title.is_empty() { return (title, message, or(place, root.text("transaction"))) }
     }
-    let message = if said(root) is .Some(entry) { or(text(entry, "formatted"), text(entry, "message")) } else { text(root, "message") }
-    (or(message, "Error"), "", or(text(root, "transaction"), text(root, "logger")))
+    let message = if said(root) is .Some(entry) { or(text(entry, "formatted"), text(entry, "message")) } else { root.text("message") }
+    (or(message, "Error"), "", or(root.text("transaction"), root.text("logger")))
 }
 
 fn place_of(exception: std.json.Cursor) -> str {
@@ -127,19 +160,21 @@ fn place_of(exception: std.json.Cursor) -> str {
 }
 
 /// Hematoma's own format: `type`, `message` and `stack`, all optional.
-fn plain_heading(root: std.json.Cursor) -> (str, str, str) {
-    let kind = text(root, "type")
-    let message = text(root, "message")
-    let place = or(text(root, "transaction"), "")
+fn plain_heading(root: ReportFields) -> (str, str, str) {
+    let kind = root.text("type")
+    let message = root.text("message")
+    let place = or(root.text("transaction"), "")
     if kind.is_empty() { (or(message, "Error"), "", place) } else { (kind, message, place) }
 }
 
 /// Deleting an error asks this again, to find what `people` has of it. So what it finds may only change together
 /// with the format of the database.
-fn people(root: std.json.Cursor) -> Vec<str> {
+fn people(root: std.json.Cursor) -> Vec<str> { people_in(part(root, "user")) }
+
+fn people_in(field: Option<std.json.Cursor>) -> Vec<str> {
     let found: Vec<str> = []
-    if part(root, "user") is .Some(user) {
-        let names = [text(root, "user"), text(user, "id"), text(user, "email")]
+    if field is .Some(user) {
+        let names = [text_value(field), text(user, "id"), text(user, "email")]
         for name in names { if !name.is_empty() && name != HIDDEN && !found.contains(name) { found.push(short(name)) } }
         if found.is_empty() {
             let name = or(text(user, "username"), text(user, "ip_address"))
