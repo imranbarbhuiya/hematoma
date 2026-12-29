@@ -1,0 +1,40 @@
+namespace hematoma.core
+
+fn connect(code: str, token: str, now: i64) -> Connected needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx: sql.Tx => connect_agent(tx, code, "cli", token, now)? })?
+}
+
+test "a code works once and for an hour" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        for code in ["a", "b"] { assert sql.tx_write({ mut tx: sql.Tx => add_code(tx, code, "https://errors.example", 0)? })? == CODE_MS }
+        assert connect("c", "token-0001", 1)? == .WrongCode
+        assert connect("a", "token-0002", 1)? == .Yes
+        assert connect("a", "token-0003", 1)? == .WrongCode
+        assert connect("b", "token-0004", CODE_MS)? == .WrongCode
+        let agents = list_agents()?
+        assert agents.len() == 1 && agents[0].end == "0002" && agents[0].used.is_none()
+        assert agent_of("token-0003")?.is_none() && agent_of("")?.is_none()
+        let .Some(known) = agent_of("token-0002")? else { fail sql.Error.Internal }
+        assert known.home == "https://errors.example" && known.is_stale(USED_MS) && agent_exists(known.id)?
+        agent_used(known.id, USED_MS)?
+        let .Some(used) = agent_of("token-0002")? else { fail sql.Error.Internal }
+        assert !used.is_stale(USED_MS + 1) && used.is_stale(2 * USED_MS)
+        assert sql.tx_write({ mut tx: sql.Tx => delete_agent(tx, known.id)? })?
+        assert agent_of("token-0002")?.is_none() && !agent_exists(known.id)?
+    }
+}
+
+test "a project of the same name is not made twice" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let (old, new) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "other", "me/shop", 9)? })?
+        assert !new && old.id == 1 && old.key == "shop" && old.repo == "me/shop"
+        let (again, _) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "other", "me/else", 9)? })?
+        assert again.repo == "me/shop" && list_projects()?.len() == 2
+        assert sql.tx_write({ mut tx: sql.Tx => set_upload_key(tx, 1, "k1", true)? })? == .Some("k1")
+        assert sql.tx_write({ mut tx: sql.Tx => set_upload_key(tx, 1, "k2", true)? })? == .Some("k1")
+        assert sql.tx_write({ mut tx: sql.Tx => set_upload_key(tx, 1, "k3", false)? })? == .Some("k3")
+        assert sql.tx_write({ mut tx: sql.Tx => set_upload_key(tx, 9, "k4", true)? })?.is_none()
+    }
+}

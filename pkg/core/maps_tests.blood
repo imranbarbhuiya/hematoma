@@ -12,7 +12,7 @@ fn failure(debug: str = DEBUG_ID, frames: str = r#"{"filename":"/app/dist/a.js",
 
 fn begin() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
     initialize()?
-    let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "shop", 0)? })?
+    let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "shop", "", 0)? })?
 }
 
 fn upload(debug: str, json: str = MAP, now: i64 = 1_000) -> u64 needs { sql.Db } fails { sql.Error, BadMap } {

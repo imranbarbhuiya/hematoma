@@ -5,14 +5,18 @@ namespace hematoma.app
 enum Change {
     /// `id` is what the sender gets back.
     Save { arrivals: Vec<hematoma.core.Arrival>, id: str }
-    AddProject { name: str, key: str }
+    AddProject { name: str, key: str, repo: str, base: str }
+    SetRepo { project: i64, repo: str }
     Resolve { issue: i64, resolved: bool }
     DeleteIssue(i64)
     DeleteProject(i64)
     AddAlert { project: i64, url: str, home: str }
     TestAlert(i64)
     DeleteAlert(i64)
-    AddUploadKey { project: i64, key: str }
+    AddUploadKey { project: i64, key: str, keep: bool, base: str }
+    AddCode { code: str, home: str }
+    Connect { code: str, name: str, token: str, address: str }
+    DeleteAgent(i64)
     AddChunk { project: i64, hash: Vec<u8>, body: Vec<u8> }
     BeginUpload { project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>> }
     TellFailure { project: i64, hash: Vec<u8>, why: str }
@@ -48,14 +52,14 @@ fn turn_back(move write: Write) {
 
 const SWEEP_EVERY_MS: i64 = 3_600_000
 
-fn write_loop(writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, keep: i64, limit: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn write_loop(writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, keep: i64, limit: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let writer = hematoma.core.Writer.new(keep, limit)
     let next_sweep = now_ms() + SWEEP_EVERY_MS
     while true {
         // Deleting is done in small steps, and what waits to be saved goes first.
         let wait = if writer.is_sweeping() { 0 } else { std.num.clamp(next_sweep - now_ms(), 0, SWEEP_EVERY_MS) }
         match move writes.recv_timeout(wait.to_u64() * 1_000_000) {
-            .Ok(first) => write_group(mut writer, writes, held, alerts, uploads, move first),
+            .Ok(first) => write_group(mut writer, writes, held, alerts, uploads, herald, move first),
             .Err(.Closed) => return,
             .Err(.Timeout) => (),
         }
@@ -78,7 +82,7 @@ fn sweep(mut writer: hematoma.core.Writer) needs { sql.Db, std.sys.Clock, std.sy
     }
 }
 
-fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let changes: Vec<Change> = []
     let jobs = Vec.new_linear<Job>()
     let Write { change, job } = move first
@@ -94,7 +98,7 @@ fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>
             .Err(_) => break,
         }
     }
-    let together = try commit(mut writer, alerts, uploads, changes)
+    let together = try commit(mut writer, alerts, uploads, herald, changes)
     let size: u64 = 0
     for change in changes { size += size_of(change) }
     // Before the answers, or whoever sends another one right away could be turned back.
@@ -102,14 +106,14 @@ fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>
     let i: u64 = 0
     for job in move jobs {
         // If the group failed, one change may be to blame. The others still get in.
-        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, alerts, uploads, changes[i]) }
+        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, alerts, uploads, herald, changes[i]) }
         job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
         i += 1
     }
 }
 
-fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    match try commit(mut writer, alerts, uploads, [change.clone()]) {
+fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match try commit(mut writer, alerts, uploads, herald, [change.clone()]) {
         .Ok(all) => all.get_cloned(0),
         .Err(e) => {
             std.sys.Stdio.eprintln("Could not write to the database: $e")
@@ -118,7 +122,7 @@ fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, 
     }
 }
 
-fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let ok = false
     let news = false
@@ -136,7 +140,18 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                     }
                     http.Response.json(200, Taken { id: id.clone() })
                 },
-                .AddProject { name, key } => http.Response.json(201, hematoma.core.add_project(tx, name, key, now)?),
+                .AddProject { name, key, repo, base } => {
+                    let (project, new) = hematoma.core.add_project(tx, name, key, repo, now)?
+                    http.Response.json(if new { 201 } else { 200 }, project_json(project, base))
+                },
+                .SetRepo { project, repo } => done(hematoma.core.set_repo(tx, project, repo)?),
+                .AddCode { code, home } => http.Response.json(201, NewCode { code: code.clone(), ends: hematoma.core.add_code(tx, code, home, now)? }),
+                .Connect { code, name, token, address } => match hematoma.core.connect_agent(tx, code, name, token, now)? {
+                    .Yes => http.Response.json(201, NewToken { token: token.clone(), address: address.clone() }),
+                    .WrongCode => refused(401, "This code is wrong, was used already, or is over. The dashboard makes a new one under Agents"),
+                    .TooMany => refused(429, "There are too many agents. Remove some of them first"),
+                },
+                .DeleteAgent(id) => done(hematoma.core.delete_agent(tx, id)?),
                 .Resolve { issue, resolved } => done(hematoma.core.set_resolved(tx, issue, resolved, now)?),
                 .DeleteIssue(id) => done(writer.delete_issue(tx, id)?),
                 .DeleteProject(id) => done(writer.delete_project(tx, id)?),
@@ -149,7 +164,9 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                     done(hematoma.core.test_alert(tx, id)?)
                 },
                 .DeleteAlert(id) => done(hematoma.core.delete_alert(tx, id)?),
-                .AddUploadKey { project, key } => if hematoma.core.set_upload_key(tx, project, key)? { http.Response.json(201, UploadKey { key: key.clone() }) } else { missing() },
+                .AddUploadKey { project, key, keep, base } => if hematoma.core.set_upload_key(tx, project, key, keep)? is .Some(counts) {
+                    http.Response.json(if counts == key { 201 } else { 200 }, UploadKey { env: "SENTRY_URL=$base SENTRY_AUTH_TOKEN=$counts SENTRY_ORG=hematoma SENTRY_PROJECT=$project", key: counts })
+                } else { missing() },
                 .AddChunk { project, hash, body } => {
                     if hematoma.core.add_chunk(tx, project, hash, body, now)? { http.Response.text(200, "") } else { refused(429, "Too many pieces of other uploads are waiting. They are deleted after a day") }
                 },
@@ -167,14 +184,33 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
         answers
     }?
     ok = true
-    // They wake the tasks that send alerts and read uploads. If one is full, its task will look anyway.
-    if news { let _ = alerts.try_send(true) }
+    // They wake the tasks that send alerts, tell about events, and read uploads. If one is full, its task will look anyway.
+    if news {
+        let _ = alerts.try_send(true)
+        tell_herald(herald, .News)
+    }
     if uploaded { let _ = uploads.try_send(true) }
     all
 }
 
 @derive(std.Json)
-struct UploadKey { key: str }
+struct UploadKey {
+    key: str
+    /// What a build needs to upload with it.
+    env: str
+}
+
+@derive(std.Json)
+struct NewCode {
+    code: str
+    ends: i64
+}
+
+@derive(std.Json)
+struct NewToken {
+    token: str
+    address: str
+}
 
 fn done(found: bool) -> http.Response { if found { http.Response.no_content() } else { missing() } }
 

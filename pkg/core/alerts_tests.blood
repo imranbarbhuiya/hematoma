@@ -43,6 +43,19 @@ test "tells about new issues and those that came back, once" {
     }
 }
 
+test "an issue that came back before anybody heard of it is new" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        assert watch(1)?
+        let _ = save(mut w, sample(1))?
+        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
+        let _ = save(mut w, sample(2))?
+        let first = message(0)?
+        assert first.issues == 1 && first.news[0].came_back == 0
+    }
+}
+
 test "names the latest of many, and counts all" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?

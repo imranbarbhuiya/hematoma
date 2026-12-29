@@ -14,7 +14,7 @@ fn save(mut w: Writer, body: str, now: i64 = 1_000, project: i64 = 1) -> Saved n
 
 fn start() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
     initialize()?
-    for name in ["shop", "billing"] { let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, name, name, 0)? })? }
+    for name in ["shop", "billing"] { let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, name, name, "", 0)? })? }
 }
 
 fn count(what: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -226,17 +226,26 @@ test "too many new kinds of errors become one issue" {
     }
 }
 
-test "a database of 0.1 is brought up to date" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        sql.exec_script("BEGIN;$SCHEMA;PRAGMA user_version = 3;COMMIT")?
+fn is_brought_up_to_date(format: i64) needs { std.sys.Clock } fails { sql.Error, WrongFormat, Damaged, std.json.Bad } {
+    provide { sql.sqlite.Memory } {
+        let steps = if format == 3 { SCHEMA.clone() } else { "$SCHEMA;$SINCE_3" }
+        sql.exec_script("BEGIN;$steps;PRAGMA user_version = $format;COMMIT")?
         let _ = sql"INSERT INTO projects(name, key, created) VALUES('shop', 'k', 1)".exec()?
         let _ = sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES(1, x'00', 'T', '', '', 'error', 1, 1, 7)".exec()?
         initialize()?
         initialize()?
-        assert list_projects()?[0].upload.is_none()
+        let shop = list_projects()?[0].clone()
+        assert shop.upload.is_none() && shop.repo.is_empty() && events_after(EventFilter {}, 0)?.is_empty()
         let issue = list_issues(IssueFilter {})?.issues[0].clone()
         assert issue.count == 7 && issue.skipped == 0
         let w = Writer.new()
         assert save(mut w, sample(1))? == .New
+    }
+}
+
+test "databases of 0.1 and 0.2 are brought up to date" {
+    provide { std.sys.Clock.Fixed } {
+        is_brought_up_to_date(3)?
+        is_brought_up_to_date(4)?
     }
 }

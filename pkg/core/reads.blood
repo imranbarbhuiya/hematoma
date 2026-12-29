@@ -10,6 +10,8 @@ pub struct Project {
     created: i64
     /// The key for uploading source maps, if there is one.
     upload: Option<str>
+    /// "owner/name", or "" if nobody said.
+    repo: str
 }
 
 @derive(sql.Row, std.Json)
@@ -59,7 +61,7 @@ pub struct IssueFilter {
 }
 
 pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, key, created, upload FROM projects ORDER BY name, id".query_as<Project>()?
+    sql"SELECT id, name, key, created, upload, repo FROM projects ORDER BY name, id".query_as<Project>()?
 }
 
 pub fn project_of(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
@@ -153,14 +155,24 @@ pub fn find_errors(what: str, before: i64) -> HitPage needs { sql.Db } fails { s
 
 // Changes. These run inside the writer's transaction.
 
-pub fn add_project(tx: sql.Tx, name: str, key: str, now: i64) -> Project needs { sql.Db } fails { sql.Error } {
-    let id = tx.scalar<i64>(sql"INSERT INTO projects(name, key, created) VALUES($name, $key, $now) RETURNING id")?
-    Project { id, name: name.clone(), key: key.clone(), created: now, upload: .None }
+/// The one that has this name already, if there is one. An agent that sets an app up a second time must not make another.
+/// Whether it is new.
+pub fn add_project(tx: sql.Tx, name: str, key: str, repo: str, now: i64) -> (Project, bool) needs { sql.Db } fails { sql.Error } {
+    let new = tx.exec(sql"INSERT INTO projects(name, key, repo, created) SELECT $name, $key, $repo, $now WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name = $name)")? == 1
+    if !new && !repo.is_empty() { let _ = tx.exec(sql"UPDATE projects SET repo = $repo WHERE name = $name AND repo = ''")? }
+    let project = tx.query_one<Project>(sql"SELECT id, name, key, created, upload, repo FROM projects WHERE name = $name ORDER BY id LIMIT 1")?
+    (project, new)
 }
 
-/// The new key replaces the old one. Whether there is such a project.
-pub fn set_upload_key(tx: sql.Tx, project: i64, key: str) -> bool needs { sql.Db } fails { sql.Error } {
-    tx.exec(sql"UPDATE projects SET upload = $key WHERE id = $project")? == 1
+/// Whether there is such a project.
+pub fn set_repo(tx: sql.Tx, project: i64, repo: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"UPDATE projects SET repo = $repo WHERE id = $project")? == 1
+}
+
+/// The key that counts from now on, if there is such a project: the new one, or with `keep` the one it has.
+pub fn set_upload_key(tx: sql.Tx, project: i64, key: str, keep: bool) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let kept: i64 = if keep { 1 } else { 0 }
+    tx.scalar_opt<str>(sql"UPDATE projects SET upload = CASE WHEN $kept = 1 THEN COALESCE(upload, $key) ELSE $key END WHERE id = $project RETURNING upload")?
 }
 
 /// Whether there is such an issue.

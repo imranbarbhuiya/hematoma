@@ -35,7 +35,7 @@ fn is_password(password: str, given: str) -> bool {
     !password.is_empty() && std.crypto.ct_eq(std.crypto.sha256(password), std.crypto.sha256(given))
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 enum Entry {
     Open
     Refused
@@ -43,12 +43,29 @@ enum Entry {
     Later
 }
 
-/// Whether this request may read or change what the dashboard shows.
-fn may_enter(access: Access, door: std.sync.Mutex<Door>, req: http.Request, now: i64) -> Entry needs { std.sys.Clock } {
+enum Visitor {
+    /// Has the password.
+    Owner
+    Agent { id: i64, home: str }
+    Refused
+    Later
+}
+
+const TOKEN: str = "hma_"
+const CODE: str = "hmc_"
+
+/// Who asks to read or change what the dashboard shows.
+fn visitor(access: Access, door: std.sync.Mutex<Door>, req: http.Request, now: i64) -> Visitor needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if !from_own_page(access, req) { return .Refused }
-    if access.password.is_empty() { return .Open }
-    if bearer(req) is .Some(given) { return try_password(access, door, req, given) }
-    if is_session(access, cookie(req.header("cookie") ?? "", "hematoma"), now) { .Open } else { .Refused }
+    if access.password.is_empty() { return .Owner }
+    let .Some(given) = bearer(req) else { return if is_session(access, cookie(req.header("cookie") ?? "", "hematoma"), now) { .Owner } else { .Refused } }
+    // Nobody can guess a token, so a wrong one doesn't count. An agent that was removed would lock everybody out.
+    if given.starts_with(TOKEN) {
+        let .Some(agent) = hematoma.core.agent_of(given)? else { return .Refused }
+        if agent.is_stale(now) { hematoma.core.agent_used(agent.id, now) ?? () }
+        return .Agent { id: agent.id, home: agent.home.clone() }
+    }
+    match try_password(access, door, req, given) { .Open => .Owner, .Refused => .Refused, .Later => .Later }
 }
 
 fn try_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, given: str) -> Entry needs { std.sys.Clock } {

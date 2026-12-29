@@ -14,7 +14,7 @@ const USAGE: str = """
     --compact  Makes the file smaller after a lot was deleted. The server has to be stopped.
     """
 
-const VERSION: str = "0.2.1"
+const VERSION: str = "0.3.0"
 
 /// Each worker has its own connection to read with.
 const READERS: u64 = 4
@@ -109,18 +109,22 @@ fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks 
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail Stop { why: "Another Hematoma uses ${options.data}" }
     // The errors are private, whatever the umask says.
     std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(options.data), .ReadWriteCreate, 0o600)?)
-    provide { sql.sqlite.Open(options.data, .{ readers: READERS + 1 }) } {
+    provide { sql.sqlite.Open(options.data, .{ readers: READERS + 2 }) } {
         // A saved error survives a power cut.
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
         if std.os.target() is .MacOs { sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")? }
         hematoma.core.initialize()?
         let random = std.sys.Random.bytes(32) ?? fail Stop { why: "This computer gives no random numbers" }
-        if serves { serve(Access { password: password.clone(), port: options.port, secret: hematoma.core.keep_secret(random)? }, address.bits(), options.keep, options.limit)? } else { sql.exec_script("VACUUM")? }
+        if serves {
+            let access = Access { password: password.clone(), port: options.port, secret: hematoma.core.keep_secret(random)? }
+            // What one listener can have waiting is more than the herald tells it at once.
+            provide { http.SseHub.Memory(.{ max_pending_per_conn: 512 }) } { serve(access, address.bits(), options.keep, options.limit)? }
+        } else { sql.exec_script("VACUUM")? }
         let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
     }
 }
 
-fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, http.SseHub, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
     // Before any thread starts, so that all of them leave the signals to this one.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
@@ -130,6 +134,8 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, st
     defer bell.release()
     let uploads = std.sync.Channel.new<bool>(1)
     defer uploads.release()
+    let herald = std.sync.Channel.new<Ring>(4_096)
+    defer { herald.close_drain { move ring => leave(move ring) } }
     let door = std.sync.Mutex.new(Door.new()?)
     defer { let _ = door.into_inner() }
     let held = std.sync.Atomic.new<u64>(0)
@@ -146,12 +152,13 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, st
     std.sys.Stdio.eprintln("Hematoma is on http://${std.sys.Ipv4Addr.from_bits(address).text()}:${access.port}")
     if access.password.is_empty() { std.sys.Stdio.eprintln("There is no password. Set HEMATOMA_PASSWORD before you put a proxy in front of it") }
     scope {
-        let writer = fork { write_loop(writes, held, bell, uploads, keep, limit) }
+        let writer = fork { write_loop(writes, held, bell, uploads, herald, keep, limit) }
         let courier = fork { courier_loop(bell) }
         let maps = fork { maps_loop(uploads, keep) }
+        let speaker = fork { herald_loop(herald, handle) }
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..READERS {
-            let worker = fork { work_loop(line, writes, held, access, door) }
+            let worker = fork { work_loop(line, writes, herald, held, access, door) }
             workers.push_linear(move worker)
         }
         // In this order when it stops: the server has drained, then the workers, then the last commit.
@@ -160,6 +167,8 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, st
             for worker in move workers { worker.join_ok() }
             writes.close()
             writer.join_ok()
+            herald.close()
+            speaker.join_ok()
             bell.close()
             uploads.close()
             maps.join_ok()
@@ -167,7 +176,7 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, st
             std.tasks.scope_token().cancel()
             courier.join_ok()
         }
-        provide { Routes, Lane(jobs, line, handle), http.SseHub.None, http.PipeLane.None, http.Ticker.None } {
+        provide { Routes(herald), Lane(jobs, line, handle), http.PipeLane.None, http.Ticker.None } {
             // A test compiles the routes, so they can't clash here.
             server.run_on_signals(signals) catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, conflict => { std.sys.Stdio.eprintln("$conflict") } }
         }

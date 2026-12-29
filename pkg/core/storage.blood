@@ -1,7 +1,7 @@
 namespace hematoma.core
 
 /// The format of the database, in `user_version`.
-pub const FORMAT: i64 = 4
+pub const FORMAT: i64 = 5
 /// Loose errors of one issue are packed together once there are this many.
 pub const PACK: u64 = 32
 pub const MAX_ERROR: u64 = 1_048_576
@@ -43,7 +43,7 @@ const SCHEMA: str = """
     CREATE INDEX notices_of ON notices(issue);
     """
 
-/// What 0.2 added to the format of 0.1. A new file takes both steps, so there is one way to get here.
+/// What 0.2 added to the format of 0.1. A new file takes every step, so there is one way to get here.
 const SINCE_3: str = """
     ALTER TABLE projects ADD COLUMN upload TEXT;
     CREATE UNIQUE INDEX projects_upload ON projects(upload);
@@ -63,6 +63,16 @@ const SINCE_3: str = """
     CREATE UNIQUE INDEX uploads_hash ON uploads(project, hash);
     """
 
+/// What 0.3 added.
+const SINCE_4: str = """
+    ALTER TABLE projects ADD COLUMN repo TEXT NOT NULL DEFAULT '';
+    CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, issue INTEGER NOT NULL, came_back INTEGER NOT NULL);
+    CREATE INDEX events_issue ON events(issue);
+    CREATE TABLE codes(hash BLOB PRIMARY KEY, ends INTEGER NOT NULL, home TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE agents(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hash BLOB NOT NULL, end TEXT NOT NULL, home TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER);
+    CREATE UNIQUE INDEX agents_hash ON agents(hash);
+    """
+
 @derive(Copy)
 pub struct WrongFormat { found: i64 }
 
@@ -77,8 +87,12 @@ fn expand(body: [u8], first: std.compress.zstd.Dict, most: u64) -> Vec<u8> fails
 pub fn initialize() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
     let found = sql.sqlite.Sqlite.pragma_i64("user_version")?
     if found == FORMAT { return }
-    if found != 0 && found != 3 { fail WrongFormat { found } }
-    let steps = if found == 0 { "$SCHEMA;$SINCE_3" } else { SINCE_3 }
+    let steps = match found {
+        0 => "$SCHEMA;$SINCE_3;$SINCE_4",
+        3 => "$SINCE_3;$SINCE_4",
+        4 => SINCE_4.clone(),
+        _ => fail WrongFormat { found },
+    }
     sql.exec_script("BEGIN;$steps;PRAGMA user_version = $FORMAT;COMMIT")?
 }
 
@@ -253,7 +267,10 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     }
     let count = tx.scalar<i64>(sql"INSERT INTO hours(issue, hour, count) VALUES($issue, $hour, 1) ON CONFLICT(issue, hour) DO UPDATE SET count = count + 1 RETURNING count")?
     // Even then it can be new, or have come back.
-    if saved != .Again { notify(tx, project, issue, saved == .CameBack)? }
+    if saved != .Again {
+        add_event(tx, issue, saved == .CameBack, now)?
+        notify(tx, project, issue, saved == .CameBack)?
+    }
     if (w.limit > 0 && count > w.limit) || stored.bytes >= MOST_BYTES {
         let _ = tx.exec(sql"UPDATE issues SET skipped = skipped + 1 WHERE id = $issue")?
         w.stored.insert(project, stored)

@@ -7,11 +7,21 @@ namespace hematoma.app
 struct Job {
     ticket: http.OffloadJob<http.Outcome>
     server: http.ServerHandle
+    /// The id of a request of MCP, which wants its answer in another shape, or "".
+    call: str
 }
 
 fn Job.answer(move job: Job, move response: http.Response) {
-    let Job { ticket, server } = move job
-    let _ = ticket.complete(.Reply(move response))
+    let Job { ticket, server, call } = move job
+    let _ = ticket.complete(.Reply(if call.is_empty() { move response } else { changed_by_tool(call, response) }))
+    server.wake()
+    server.release()
+}
+
+/// Begins an answer that goes on. What it says is sent through the hub.
+fn Job.open(move job: Job) {
+    let Job { ticket, server, .. } = move job
+    let _ = ticket.complete(.Sse { head: http.ResponseHead.sse(), config: .{ max_queue_bytes: 1_048_576, write_timeout_ms: 20_000 } })
     server.wake()
     server.release()
 }
@@ -42,7 +52,7 @@ layer Lane(jobs: view http.OffloadQueue<http.Outcome>, line: view std.sync.Chann
 
     fn try_submit(_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
         let ticket = jobs.try_submit(conn) catch { full => return .Err((full, move req)) }
-        let asked = Asked { route: meta.route_id % 100, req, job: Job { ticket, server: server.share() } }
+        let asked = Asked { route: meta.route_id % 100, req, job: Job { ticket, server: server.share(), call: "" } }
         match line.try_send(move asked) {
             .Ok(_) => (),
             .Err(refused) => {
@@ -62,7 +72,7 @@ fn turn_away(move asked: Asked) {
 
 fn busy() -> http.Response { refused(503, "The server is busy").with_header("Retry-After", "1") }
 
-fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, access: Access, door: std.sync.Mutex<Door>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, herald: std.sync.Channel<Ring>, held: std.sync.Atomic<u64>, access: Access, door: std.sync.Mutex<Door>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let places = hematoma.core.Places.new()
     while true {
         let asked = line.recv() catch { std.sync.ChannelClosed {} => return }
@@ -74,8 +84,18 @@ fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, hel
                 .Reply(refused(503, "The database can't be read"))
             },
         }
+        // A change is one, whoever asked for it.
+        let next = match move next {
+            .Tool { call, change } => {
+                job.call = move call
+                Next.Change(move change)
+            },
+            other => move other,
+        }
         match move next {
             .Reply(response) => job.answer(move response),
+            .Tool { .. } => job.answer(busy()),
+            .Wait(listener) => tell_herald(herald, .Join { listener, job }),
             .Change(change) => {
                 let size = size_of(change)
                 if held.fetch_add(size, .AcqRel) + size > MOST_HELD {

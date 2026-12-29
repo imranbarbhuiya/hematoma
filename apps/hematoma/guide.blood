@@ -1,0 +1,22 @@
+namespace hematoma.app
+
+/// What an agent has to do to set everything up, for this server.
+fn guide(base: str, locked: bool) -> str {
+    let text = without(AGENTS_MD, if locked { "open" } else { "password" })
+    for mark in ["{{password}}\n", "{{/password}}\n", "{{open}}\n", "{{/open}}\n", "{{password}}", "{{/password}}"] { text = text.replace(mark, "") }
+    text = text.replace("MCP_AUTH", if locked { " --header \"Authorization: Bearer TOKEN\"" } else { "" })
+    text.replace(" AUTH", if locked { " -H \"Authorization: Bearer $$HEMATOMA_TOKEN\"" } else { "" }).replace("ADDRESS", base)
+}
+
+fn without(text: str, block: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let from = rest.find("{{$block}}") ?? break
+        let to = rest.find_from("{{/$block}}", from) ?? break
+        out.push(rest[..from])
+        rest = rest[to + block.len() + 5..].clone()
+    }
+    out.push(rest)
+    out
+}

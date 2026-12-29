@@ -1,0 +1,79 @@
+namespace hematoma.core
+
+// Who may use Hematoma without the password. A code works once and is traded for a token. Both are random and long,
+// and only their hashes are kept.
+
+/// How long a code works.
+pub const CODE_MS: i64 = 3_600_000
+/// How exact `used` is. Writing it for every request would be a lot of writing.
+const USED_MS: i64 = 600_000
+const MOST_AGENTS: i64 = 1_000
+
+@derive(sql.Row, std.Json)
+pub struct Agent {
+    id: i64
+    name: str
+    /// The last characters of its token, to tell two apart.
+    end: str
+    created: i64
+    used: Option<i64>
+}
+
+pub fn list_agents() -> Vec<Agent> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, end, created, used FROM agents ORDER BY id DESC".query_as<Agent>()?
+}
+
+@derive(sql.Row)
+pub struct Known {
+    id: i64
+    /// Where the dashboard is, as the browser that made the code said. "" if no browser did.
+    home: str
+    used: Option<i64>
+}
+
+pub fn agent_of(token: str) -> Option<Known> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(token)
+    sql"SELECT id, home, used FROM agents WHERE hash = $hash".query_opt<Known>()?
+}
+
+pub fn agent_exists(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM agents WHERE id = $id".scalar_opt<i64>()?.is_some() }
+
+/// Whether `used` is old enough to write it again.
+pub fn Known.is_stale(agent: Known, now: i64) -> bool { now - (agent.used ?? 0) >= USED_MS }
+
+pub fn agent_used(id: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx => { let _ = tx.exec(sql"UPDATE agents SET used = $now WHERE id = $id")? } }?
+}
+
+fn token_hash(token: str) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(token)) }
+
+/// When it ends.
+pub fn add_code(tx: sql.Tx, code: str, home: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(code)
+    let ends = now + CODE_MS
+    let _ = tx.exec(sql"DELETE FROM codes WHERE ends <= $now")?
+    let _ = tx.exec(sql"INSERT INTO codes(hash, ends, home) VALUES($hash, $ends, $home)")?
+    ends
+}
+
+@derive(Copy, Eq, Show)
+pub enum Connected {
+    Yes
+    /// The code is wrong, was used, or is over.
+    WrongCode
+    TooMany
+}
+
+pub fn connect_agent(tx: sql.Tx, code: str, name: str, token: str, now: i64) -> Connected needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(code)
+    let .Some(home) = tx.scalar_opt<str>(sql"SELECT home FROM codes WHERE hash = $hash AND ends > $now")? else { return .WrongCode }
+    if tx.scalar<i64>(sql"SELECT COUNT(*) FROM agents")? >= MOST_AGENTS { return .TooMany }
+    let _ = tx.exec(sql"DELETE FROM codes WHERE hash = $hash")?
+    let key = token_hash(token)
+    let end = token[token.floor_char_boundary(token.len() - std.num.min(token.len(), 4))..]
+    let _ = tx.exec(sql"INSERT INTO agents(name, hash, end, home, created) VALUES($name, $key, $end, $home, $now)")?
+    .Yes
+}
+
+/// Whether there is such an agent.
+pub fn delete_agent(tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } { tx.exec(sql"DELETE FROM agents WHERE id = $id")? == 1 }

@@ -1,0 +1,16 @@
+namespace hematoma.app
+
+test "the guide fits the server" {
+    for locked in [true, false] {
+        let text = guide("https://errors.example", locked)
+        assert !text.contains("{{") && !text.contains("ADDRESS") && !text.contains("AUTH ") && !text.contains("MCP_AUTH")
+        assert text.contains("https://errors.example/mcp") && text.contains("hmc_") == locked && text.contains("has no password") != locked
+        assert text.contains("Bearer $$HEMATOMA_TOKEN") == locked
+    }
+}
+
+test "names a repository in any way that git does" {
+    for given in ["me/shop", " https://github.com/me/shop.git ", "git@github.com:me/shop.git", "ssh://git@github.com/me/shop", "https://github.com/me/shop/", "https://token@github.com/me/shop"] { assert repo_name(given) == .Some("me/shop") }
+    assert repo_name(" ") == .Some("")
+    for odd in ["shop", "me/shop/tree", "https://gitlab.com/me/shop", "https://github.community/me/shop", "me/..", "me/a b", "/shop", "https://github.com", "git@github.com:"] { assert repo_name(odd).is_none() }
+}

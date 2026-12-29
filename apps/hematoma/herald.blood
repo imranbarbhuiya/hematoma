@@ -1,0 +1,279 @@
+namespace hematoma.app
+
+// Tells who waits that an issue is new or came back. One task holds all of them, so that waiting takes no worker.
+
+/// Who can wait or listen at once.
+const MOST_LISTENERS: u64 = 100
+const LONGEST_WAIT_MS: i64 = 30_000
+const HEARTBEAT_MS: i64 = 25_000
+/// While somebody waits, so that the server can stop.
+const TURN_MS: i64 = 1_000
+
+/// What somebody waits for.
+struct Listener {
+    filter: hematoma.core.EventFilter
+    /// The last event they have heard of.
+    after: i64
+    /// Where the dashboard is, for the links.
+    base: str
+    way: Way
+}
+
+enum Way {
+    /// One answer, after at most this many milliseconds.
+    Once { wait: i64 }
+    /// A stream of MCP, begun by the request with this id. `agent` is 0 for whoever has the password.
+    Stream { call: str, agent: i64, heartbeat: i64, truncated: bool }
+}
+
+/// What the herald hears.
+enum Ring {
+    /// There may be new events.
+    News
+    Join { listener: Listener, job: Job }
+    Opened(http.ConnId)
+    Closed(http.ConnId)
+}
+
+/// Turns away who came too late.
+fn leave(move ring: Ring) { if move ring is .Join { job, .. } { job.answer(busy()) } }
+
+fn tell_herald(herald: std.sync.Channel<Ring>, move ring: Ring) {
+    match move herald.try_send(move ring) {
+        .Ok(_) => (),
+        .Err(back) => {
+            match move back { .Full(ring) | .Closed(ring) => leave(move ring) }
+        },
+    }
+}
+
+struct Waiting {
+    listener: Listener
+    until: i64
+    job: Job
+}
+
+struct Stream {
+    conn: http.ConnId
+    filter: hematoma.core.EventFilter
+    after: i64
+    base: str
+    call: str
+    agent: i64
+    heartbeat: i64
+    truncated: bool
+    open: bool
+    /// There was more to tell than fits into one turn.
+    behind: bool
+    /// When it has to say that it is alive or, if it isn't open yet, when it is given up.
+    next: i64
+}
+
+fn herald_loop(rings: std.sync.Channel<Ring>, server: http.ServerHandle) needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let waiting = Vec.new_linear<Waiting>()
+    let streams: Vec<Stream> = []
+    loop {
+        let news = false
+        let pause = if waiting.len() + streams.len() == 0 { 3_600_000 } else { TURN_MS }
+        let ring = rings.recv_timeout(pause.to_u64() * 1_000_000)
+        // All that is there, before anybody is told.
+        loop {
+            match move ring {
+                .Ok(heard) => { if hear(move heard, mut waiting, mut streams) { news = true } },
+                .Err(.Timeout) => break,
+                .Err(.Closed) => {
+                    for left in move waiting { answer_events(move left, []) }
+                    return
+                },
+            }
+            ring = rings.recv_timeout(0)
+        }
+        let stopping = server.is_stopping()
+        waiting = tell_waiting(move waiting, news, stopping)
+        streams = tell_streams(streams, news)
+    }
+}
+
+/// Whether there may be something to tell.
+fn hear(move ring: Ring, mut waiting: Vec<Waiting>, mut streams: Vec<Stream>) -> bool needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    match move ring {
+        .News => true,
+        .Join { listener, job } => {
+            if waiting.len() + streams.len() >= MOST_LISTENERS {
+                turn_listener_away(listener, move job)
+                return false
+            }
+            match listener.way {
+                .Once { wait } => waiting.push_linear(Waiting { until: steady_ms() + wait, listener, job }),
+                .Stream { call, agent, heartbeat, truncated } => {
+                    let conn = job.ticket.conn()
+                    streams.push(Stream { conn, filter: listener.filter, after: listener.after, base: listener.base.clone(), call: call.clone(), agent, heartbeat, truncated, open: false, behind: false, next: steady_ms() + heartbeat })
+                    job.open()
+                },
+            }
+            // Something can have happened since it asked.
+            true
+        },
+        .Opened(conn) => {
+            for i in 0..streams.len() {
+                if streams[i].conn != conn || streams[i].open { continue }
+                streams[i].open = true
+                streams[i].next = steady_ms() + streams[i].heartbeat
+                let stream = streams[i].clone()
+                let _ = push(stream, active_note(stream.call, stream.after, stream.truncated, stream.heartbeat))
+                return true
+            }
+            false
+        },
+        .Closed(conn) => {
+            streams.retain { stream => stream.conn != conn }
+            false
+        },
+    }
+}
+
+fn turn_listener_away(listener: Listener, move job: Job) {
+    match listener.way {
+        .Once { .. } => job.answer(refused(429, "Too many are waiting for events").with_header("Retry-After", "10")),
+        .Stream { call, .. } => job.answer(rpc_error(200, call, -32_025, "Too many are listening", "{\"limit\":\"subscriptions\",\"max\":$MOST_LISTENERS}")),
+    }
+}
+
+fn tell_waiting(move waiting: Vec<Waiting>, news: bool, stopping: bool) -> Vec<Waiting> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let left = Vec.new_linear<Waiting>()
+    let now = steady_ms()
+    for one in move waiting {
+        let over = stopping || now >= one.until
+        let found = if news || over { events_for(one.listener.filter, one.listener.after) } else { [] }
+        if over || !found.is_empty() { answer_events(move one, found) } else { left.push_linear(move one) }
+    }
+    left
+}
+
+fn answer_events(move one: Waiting, found: Vec<hematoma.core.Event>) {
+    let Waiting { listener, job, .. } = move one
+    job.answer(events_response(found, listener.after, listener.base))
+}
+
+fn tell_streams(streams: Vec<Stream>, news: bool) -> Vec<Stream> needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let left: Vec<Stream> = []
+    let now = steady_ms()
+    for one in streams {
+        let stream = one.clone()
+        if !stream.open {
+            // Whoever asked went away before it began.
+            if now < stream.next { left.push(stream) }
+            continue
+        }
+        let fine = true
+        if news || stream.behind {
+            let found = events_for(stream.filter, stream.after)
+            stream.behind = found.len() >= hematoma.core.EVENTS.to_u64()
+            for event in found {
+                fine = push(stream, event_note(stream.call, event, stream.base))
+                if !fine { break }
+                stream.after = event.id
+                stream.next = now + stream.heartbeat
+            }
+        }
+        if fine && now >= stream.next {
+            if !may_go_on(stream.agent) {
+                let _ = push(stream, ended_note(stream.call))
+                continue
+            }
+            fine = push(stream, alive_note(stream.call, stream.after))
+            stream.next = now + stream.heartbeat
+        }
+        if fine { left.push(stream) }
+    }
+    left
+}
+
+/// The connection takes no more than it can hold. Then the client comes back with its cursor.
+fn push(stream: Stream, note: str) -> bool needs { http.SseHub } { http.SseHub.push_to(stream.conn, http.SseFrame.data(note.clone())) }
+
+/// Whether the token still counts. If that can't be read now, it is asked again later.
+fn may_go_on(agent: i64) -> bool needs { sql.Db } { agent == 0 || (hematoma.core.agent_exists(agent) ?? true) }
+
+fn events_for(filter: hematoma.core.EventFilter, after: i64) -> Vec<hematoma.core.Event> needs { sql.Db, std.sys.Stdio } {
+    hematoma.core.events_after(filter, after) catch {
+        e => {
+            std.sys.Stdio.eprintln("Could not read the events: $e")
+            []
+        },
+    }
+}
+
+/// Not the time of day, which can be set back.
+fn steady_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+// Events over plain HTTP
+
+@derive(std.Json)
+struct EventJson {
+    id: i64
+    event: str
+    at: i64
+    issue: i64
+    project: str
+    title: str
+    place: str
+    level: str
+    link: str
+}
+
+@derive(std.Json)
+struct EventPage {
+    events: Vec<EventJson>
+    /// What to ask with next.
+    cursor: i64
+}
+
+const NEW: str = "issue.new"
+const CAME_BACK: str = "issue.came_back"
+
+fn event_json(event: hematoma.core.Event, base: str) -> EventJson {
+    EventJson {
+        id: event.id,
+        event: if event.came_back == 1 { CAME_BACK.clone() } else { NEW.clone() },
+        at: event.at,
+        issue: event.issue,
+        project: event.project.clone(),
+        title: event.title.clone(),
+        place: event.place.clone(),
+        level: event.level.clone(),
+        link: "$base/#/issues/${event.issue}",
+    }
+}
+
+fn events_response(found: Vec<hematoma.core.Event>, after: i64, base: str) -> http.Response {
+    let events: Vec<EventJson> = []
+    let cursor = after
+    for event in found {
+        events.push(event_json(event, base))
+        cursor = event.id
+    }
+    http.Response.json(200, EventPage { events, cursor })
+}
+
+fn event_kind(name: str) -> Option<hematoma.core.EventKind> {
+    match name {
+        "" => .Some(.Any),
+        "issue.new" => .Some(.New),
+        "issue.came_back" => .Some(.CameBack),
+        _ => .None,
+    }
+}
+
+/// Answers at once, or once there is something, or when the time is up.
+fn listen(req: http.Request, base: str) -> Next needs { sql.Db } fails { sql.Error } {
+    let .Some(kind) = event_kind(query(req, "event")) else { return .Reply(refused(400, "The events are $NEW and $CAME_BACK")) }
+    let filter = hematoma.core.EventFilter { project: number(req, "project"), issue: number(req, "issue"), kind }
+    let asked = query(req, "after")
+    let last = hematoma.core.last_event()?
+    // Whoever is ahead of this server listened to the file before somebody went back to a copy.
+    let after = if asked.is_empty() { last } else { std.num.min(std.num.parse_i64(asked) ?? return .Reply(refused(400, "after is the number of an event")), last) }
+    let wait = std.num.clamp(number(req, "wait"), 0, LONGEST_WAIT_MS / 1_000) * 1_000
+    if wait > 0 { return .Wait(Listener { filter, after, base: base.clone(), way: .Once { wait } }) }
+    .Reply(events_response(hematoma.core.events_after(filter, after)?, after, base))
+}

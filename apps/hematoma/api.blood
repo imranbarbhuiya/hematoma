@@ -31,11 +31,23 @@ const RELEASE: u32 = 28
 const UPLOAD_OPTIONS: u32 = 29
 const CHUNK: u32 = 30
 const ASSEMBLE: u32 = 31
+const SET_REPO: u32 = 32
+const ERROR_TEXT: u32 = 33
+const ISSUE_TEXT: u32 = 34
+const EVENTS: u32 = 35
+const AGENTS: u32 = 36
+const ADD_AGENT: u32 = 37
+const DELETE_AGENT: u32 = 38
+const CONNECT: u32 = 39
+const ME: u32 = 40
+const GUIDE: u32 = 41
+const MCP: u32 = 42
+const ONLY_POST: u32 = 43
 
 const DAY_MS: i64 = 24 * 3_600_000
 
 /// Every request runs on a worker, because nearly all of them read or write the database.
-pub layer Routes: http.Exchange {
+pub layer Routes(herald: view std.sync.Channel<Ring>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let small = http.BodyPlan.Worker { max_bytes: .Some(16_384) }
         let large = http.BodyPlan.Worker { max_bytes: .Some(hematoma.core.MAX_ERROR) }
@@ -76,6 +88,20 @@ pub layer Routes: http.Exchange {
         b.add_with_plan(.Delete, "/v1/alerts/{id}", DELETE_ALERT, small)?
         b.add_with_plan(.Get, "/v1/errors/{id}", ERROR, small)?
         b.add_with_plan(.Get, "/v1/search", SEARCH, small)?
+        b.add_with_plan(.Post, "/v1/projects/{id}/repo", SET_REPO, small)?
+        b.add_with_plan(.Get, "/v1/errors/{id}/text", ERROR_TEXT, small)?
+        b.add_with_plan(.Get, "/v1/issues/{id}/text", ISSUE_TEXT, small)?
+        b.add_with_plan(.Get, "/v1/events", EVENTS, small)?
+        b.add_with_plan(.Get, "/v1/agents", AGENTS, small)?
+        b.add_with_plan(.Post, "/v1/agents", ADD_AGENT, small)?
+        b.add_with_plan(.Delete, "/v1/agents/{id}", DELETE_AGENT, small)?
+        b.add_with_plan(.Post, "/v1/connect", CONNECT, small)?
+        b.add_with_plan(.Get, "/v1/me", ME, small)?
+        b.add_with_plan(.Post, "/mcp", MCP, http.BodyPlan.Worker { max_bytes: .Some(65_536) })?
+        b.add_with_plan(.Get, "/mcp", ONLY_POST, small)?
+        b.add_with_plan(.Delete, "/mcp", ONLY_POST + 100, small)?
+        b.add_with_plan(.Get, "/agents.md", GUIDE, small)?
+        b.add_with_plan(.Get, "/llms.txt", GUIDE + 100, small)?
         b.add_with_plan(.Get, "/", PAGE, small)?
         b.add_with_plan(.Get, "/app.js", SCRIPT, small)?
         b.add_with_plan(.Get, "/app.css", STYLE, small)?
@@ -87,6 +113,8 @@ pub layer Routes: http.Exchange {
         let _ = head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
         if meta.route_id != PAGE && meta.route_id != SCRIPT && meta.route_id != STYLE { let _ = head.headers.set("Cache-Control", "no-store") ?? () }
         let kind = meta.route_id % 100
+        // The stream is about to open, and before that nothing can go into it.
+        if kind == MCP && (head.content_type() ?? "").starts_with("text/event-stream") { tell_herald(herald, .Opened(meta.conn_id)) }
         if kind < ENVELOPE || kind > PREFLIGHT { return }
         for (name, value) in [
             ("Access-Control-Allow-Origin", "*"),
@@ -95,12 +123,16 @@ pub layer Routes: http.Exchange {
             ("Access-Control-Max-Age", "86400"),
         ] { let _ = head.headers.set(name, value) ?? () }
     }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == MCP { tell_herald(herald, .Closed(meta.conn_id)) } }
 }
 
-/// What a request comes to: an answer, or something to write first.
+/// What a request comes to: an answer, something to write first, or an event to wait for.
 enum Next {
     Reply(http.Response)
     Change(Change)
+    /// A change that an agent asked for as a tool of MCP. `call` is the id of its request.
+    Tool { call: str, change: Change }
+    Wait(Listener)
 }
 
 fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
@@ -118,24 +150,38 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
         },
         LOGIN => .Reply(login(access, door, req)),
         LOGOUT => .Reply(if !from_own_page(access, req) { refused(403, "Another site sent this") } else { http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") }),
-        _ => match may_enter(access, door, req, now_ms()) {
-            .Open => manage(route, req)?,
-            .Refused => .Reply(refused(401, "Log in first")),
+        GUIDE => .Reply(http.Response.text(200, guide(own_address(req), !access.password.is_empty())).with_content_type("text/markdown; charset=utf-8")),
+        ONLY_POST => .Reply(refused(405, "MCP needs POST").with_header("Allow", "POST")),
+        CONNECT => connect(access, req),
+        _ => match visitor(access, door, req, now_ms())? {
+            .Owner => if route == MCP { mcp(req, own_address(req), 0)? } else { manage(access, route, req, own_address(req), true)? },
+            .Agent { id, home } => {
+                let base = if home.is_empty() { own_address(req) } else { home.clone() }
+                if route == MCP { mcp(req, base, id)? } else { manage(access, route, req, base, false)? }
+            },
+            .Refused => .Reply(if route == MCP && !from_own_page(access, req) { refused(403, "Another site sent this") } else { refused(401, "Log in first") }),
             .Later => .Reply(too_often()),
         },
     }
 }
 
-fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
+/// What agents may not do, because one can be talked into it by the text of an error.
+fn is_for_owner(route: u32) -> bool { route == DELETE_ISSUE || route == DELETE_PROJECT || route == DELETE_ALERT || route == AGENTS || route == ADD_AGENT || route == DELETE_AGENT }
+
+fn manage(access: Access, route: u32, req: http.Request, base: str, owner: bool) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
 {
+    if !owner && is_for_owner(route) { return .Reply(refused(403, "Agents can't do this. Ask whoever has the password")) }
     let id = std.num.parse_i64(req.param(0) ?? "0") ?? 0
     .Reply(match route {
-        PROJECTS => http.Response.json(200, hematoma.core.list_projects()?),
+        ME => http.Response.json(200, Me { owner, password: !access.password.is_empty(), version: VERSION.clone() }),
+        PROJECTS => http.Response.json(200, projects_json(base)?),
         ADD_PROJECT => {
-            let name = field(req, "name").trim()
-            if name.is_empty() || name.len() > 100 { return .Reply(refused(400, "A project needs a name of at most 100 characters")) }
-            let random = std.sys.Random.bytes(16) ?? return .Reply(busy())
-            return .Change(.AddProject { name, key: std.enc.hex_str(random) })
+            let change = new_project(field(req, "name"), field(req, "repo"), base) catch { Unfit { why } => return .Reply(refused(400, why)) }
+            return .Change(change ?? return .Reply(busy()))
+        },
+        SET_REPO => {
+            let .Some(repo) = repo_name(field(req, "repo")) else { return .Reply(refused(400, WRONG_REPO)) }
+            return .Change(.SetRepo { project: id, repo })
         },
         ISSUES => {
             let filter = hematoma.core.IssueFilter {
@@ -155,7 +201,9 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
         DELETE_ISSUE => return .Change(.DeleteIssue(id)),
         ADD_UPLOAD_KEY => {
             let random = std.sys.Random.bytes(32) ?? return .Reply(busy())
-            return .Change(.AddUploadKey { project: id, key: std.enc.hex_str(random) })
+            // An agent must not break the builds that have the old key.
+            let keep = !owner || (std.json.Cursor.new(req.body_bytes()).bool_or("keep", false) ?? false)
+            return .Change(.AddUploadKey { project: id, key: std.enc.hex_str(random), keep, base: base.clone() })
         },
         UPLOADS => http.Response.json(200, hematoma.core.list_uploads(id)?),
         DELETE_PROJECT => return .Change(.DeleteProject(id)),
@@ -164,8 +212,8 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
             let url = field(req, "url").trim()
             let why = refuse_address(url)
             if !why.is_empty() { return .Reply(refused(400, why)) }
-            // The browser says where the dashboard is. The server can't know that behind a proxy.
-            return .Change(.AddAlert { project: std.json.Cursor.new(req.body_bytes()).i64_or("project", 0) ?? 0, url, home: req.header("origin") ?? "" })
+            // The browser says where the dashboard is, which the server can only guess behind a proxy.
+            return .Change(.AddAlert { project: std.json.Cursor.new(req.body_bytes()).i64_or("project", 0) ?? 0, url, home: req.header("origin") ?? base.clone() })
         },
         TEST_ALERT => return .Change(.TestAlert(id)),
         DELETE_ALERT => return .Change(.DeleteAlert(id)),
@@ -187,8 +235,115 @@ fn manage(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, 
             out.push_byte('}')
             http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("application/json")
         },
+        ERROR_TEXT | ISSUE_TEXT => {
+            let .Some(text) = (if route == ERROR_TEXT { text_of_error(id)? } else { text_of_issue(id)? }) else { return .Reply(missing()) }
+            http.Response.text(200, text)
+        },
+        EVENTS => return listen(req, base)?,
+        AGENTS => http.Response.json(200, hematoma.core.list_agents()?),
+        ADD_AGENT => {
+            let random = std.sys.Random.bytes(16) ?? return .Reply(busy())
+            return .Change(.AddCode { code: "$CODE${std.enc.hex_str(random)}", home: req.header("origin") ?? "" })
+        },
+        DELETE_AGENT => return .Change(.DeleteAgent(id)),
         SEARCH => http.Response.json(200, hematoma.core.find_errors(query(req, "for"), number(req, "before"))?),
         _ => missing(),
+    })
+}
+
+@derive(std.Json)
+struct Me {
+    owner: bool
+    password: bool
+    version: str
+}
+
+@derive(std.Json)
+struct ProjectJson {
+    id: i64
+    name: str
+    key: str
+    created: i64
+    upload: Option<str>
+    repo: str
+    /// What an SDK needs.
+    dsn: str
+}
+
+fn project_json(p: hematoma.core.Project, base: str) -> ProjectJson {
+    ProjectJson { id: p.id, name: p.name.clone(), key: p.key.clone(), created: p.created, upload: p.upload.clone(), repo: p.repo.clone(), dsn: "${base.replace("://", "://${p.key}@")}/${p.id}" }
+}
+
+fn projects_json(base: str) -> Vec<ProjectJson> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<ProjectJson> = []
+    for project in hematoma.core.list_projects()? { all.push(project_json(project, base)) }
+    all
+}
+
+struct Unfit { why: str }
+
+const WRONG_REPO: str = "A repository is written owner/name, or as its address on GitHub"
+
+/// None if this computer gives no random numbers.
+fn new_project(given: str, repo: str, base: str) -> Option<Change> needs { std.sys.Random } fails { Unfit } {
+    let name = given.trim().clone()
+    if name.is_empty() || name.len() > 100 { fail Unfit { why: "A project needs a name of at most 100 characters" } }
+    let .Some(known) = repo_name(repo) else { fail Unfit { why: WRONG_REPO.clone() } }
+    let random = std.sys.Random.bytes(16) ?? return .None
+    .Some(.AddProject { name, key: std.enc.hex_str(random), repo: known, base: base.clone() })
+}
+
+/// "owner/name" from that, or from any address that `git remote` shows for GitHub. "" stays "".
+fn repo_name(given: str) -> Option<str> {
+    let rest = given.trim().clone()
+    if rest.is_empty() { return .Some("") }
+    if rest.contains("://") || rest.contains("@") {
+        let at = (rest.find("github.com") ?? return .None) + "github.com".len()
+        if at >= rest.len() || (rest.byte(at) != '/' && rest.byte(at) != ':') { return .None }
+        rest = rest[at + 1..].clone()
+    }
+    if rest.ends_with("/") { rest = rest[..rest.len() - 1].clone() }
+    if rest.ends_with(".git") { rest = rest[..rest.len() - 4].clone() }
+    let parts = rest.split("/")
+    if parts.len() != 2 || rest.len() > 140 { return .None }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+        for c in part.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return .None } }
+    }
+    .Some(rest)
+}
+
+fn text_of_error(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
+    let .Some(info) = hematoma.core.error_info(id)? else { return .None }
+    let .Some(watched) = hematoma.core.read_issue(info.issue, std.i64.MAX)? else { return .None }
+    let .Some(body) = hematoma.core.read_error(id)? else { return .None }
+    let places = hematoma.core.Places.new()
+    let error = if with_maps(mut places, info.project, body) is .Some(readable) { readable.body } else { body }
+    .Some(hematoma.core.error_text(watched.issue, name_of(info.project)?, .Some(info), error))
+}
+
+/// The issue with its newest error.
+fn text_of_issue(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
+    let .Some(watched) = hematoma.core.read_issue(id, std.i64.MAX)? else { return .None }
+    if watched.newest is .Some(error) && text_of_error(error)? is .Some(text) { return .Some(text) }
+    .Some(hematoma.core.error_text(watched.issue, name_of(watched.issue.project)?, .None, []))
+}
+
+fn name_of(project: i64) -> str needs { sql.Db } fails { sql.Error } {
+    for known in hematoma.core.list_projects()? { if known.id == project { return known.name.clone() } }
+    ""
+}
+
+/// Trades a code for a token. Whoever has the code needs no password.
+fn connect(access: Access, req: http.Request) -> Next needs { std.sys.Random } {
+    if !from_own_page(access, req) { return .Reply(refused(403, "Another site sent this")) }
+    let name = field(req, "name").trim().clone()
+    let random = std.sys.Random.bytes(32) ?? return .Reply(busy())
+    .Change(.Connect {
+        code: field(req, "code").trim().clone(),
+        name: if name.is_empty() { "agent" } else { name[..name.floor_char_boundary(std.num.min(name.len(), 100))].clone() },
+        token: "$TOKEN${std.enc.hex_str(random)}",
+        address: own_address(req),
     })
 }
 

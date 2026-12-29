@@ -1,0 +1,206 @@
+namespace hematoma.core
+
+// An issue and one of its errors as text, for people to pass on and for agents to read. Who had the error, the
+// headers and the variables stay out: what is pasted into a chat goes further than anybody meant it to.
+
+const LONGEST_ERROR_TEXT: u64 = 24_000
+const LONGEST_TEXT_LINE: u64 = 1_000
+const MOST_CAUSES: u64 = 10
+const MOST_TOLD: u64 = 40
+const MOST_CRUMBS: u64 = 12
+const MOST_TAGS: u64 = 30
+
+/// `error` is the readable one if there are source maps, and empty if none is left.
+pub fn error_text(issue: Issue, project: str, info: Option<ErrorInfo>, error: [u8]) -> str {
+    let out = Text { all: "", cut: false }
+    out.line("${issue.title}${with_mark(": ", issue.message)}")
+    out.line("Issue ${issue.id} in $project, ${if issue.resolved is .Some(at) { "resolved ${when(at)}" } else if issue.came_back is .Some(at) { "came back ${when(at)} after it was resolved" } else { "open" }}")
+    out.line("${issue.count} ${if issue.count == 1 { "error" } else { "errors" }}, first ${when(issue.first_seen)}, last ${when(issue.last_seen)}")
+    let .Some(shown) = info else {
+        out.line("")
+        out.line("None of its errors is kept any more.")
+        return out.all
+    }
+    out.line("")
+    out.line("Error ${shown.id}, ${when(shown.at)}${neighbours(shown)}")
+    let root = std.json.Cursor.new(error)
+    for (name, key) in [("Release", "release"), ("Environment", "environment"), ("Server", "server_name"), ("Route", "transaction")] {
+        let value = text(root, key)
+        if !value.is_empty() { out.line("$name: $value") }
+    }
+    if part(root, "request") is .Some(request) {
+        let asked = "${text(request, "method")} ${text(request, "url")}".trim().clone()
+        if !asked.is_empty() { out.line("Request: $asked") }
+    }
+    if list(root, "exception") is .Some(all) { causes_text(all, mut out) }
+    let stack = text(root, "stack")
+    if !stack.is_empty() {
+        out.line("")
+        for line in stack.lines() { out.line(line) }
+    }
+    if list(root, "breadcrumbs") is .Some(all) { crumbs_text(all, mut out) }
+    if part(root, "tags") is .Some(tags) { tags_text(tags, mut out) }
+    if out.cut { out.all.push("\nThis is cut off, because the error is long.\n") }
+    out.all
+}
+
+struct Text {
+    all: str
+    cut: bool
+}
+
+fn Text.line(mut t: Text, line: str) {
+    if t.cut { return }
+    if t.all.len() + std.num.min(line.len(), LONGEST_TEXT_LINE) > LONGEST_ERROR_TEXT {
+        t.cut = true
+        return
+    }
+    if line.len() > LONGEST_TEXT_LINE { t.all.push("${line[..line.floor_char_boundary(LONGEST_TEXT_LINE)]}…") } else { t.all.push(line) }
+    t.all.push("\n")
+}
+
+fn with_mark(mark: str, s: str) -> str { if s.is_empty() { "" } else { "$mark$s" } }
+
+fn when(ms: i64) -> str {
+    let seconds = std.num.clamp(ms / 1_000, 0, 9_000_000_000)
+    std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+}
+
+fn neighbours(info: ErrorInfo) -> str {
+    let older = if info.older is .Some(id) { ", the one before is $id" } else { "" }
+    let newer = if info.newer is .Some(id) { ", the next one is $id" } else { "" }
+    "$older$newer"
+}
+
+/// The one that was thrown comes last in the error, and first here.
+fn causes_text(found: std.json.Cursor, mut out: Text) {
+    let total = length(found)
+    let skip = if total > MOST_CAUSES { total - MOST_CAUSES } else { 0 }
+    let parts: Vec<str> = []
+    let all = found
+    let i: u64 = 0
+    while next(mut all) is .Some(exception) {
+        i += 1
+        if i <= skip { continue }
+        let own = Text { all: "", cut: false }
+        let kind = or(text(exception, "type"), "Error")
+        own.line("${if i == total { "" } else { "Caused by " }}$kind${with_mark(": ", text(exception, "value"))}")
+        if frames(exception) is .Some(trace) { frames_text(trace, mut own) }
+        parts.push(own.all)
+    }
+    parts.reverse()
+    for cause in parts {
+        out.line("")
+        for line in cause.lines() { out.line(line) }
+    }
+}
+
+fn length(found: std.json.Cursor) -> u64 {
+    let all = found
+    let n: u64 = 0
+    while next(mut all).is_some() { n += 1 }
+    n
+}
+
+/// Where it happened comes last in the error, and first here, with the lines around it.
+fn frames_text(found: std.json.Cursor, mut out: Text) {
+    let total = length(found)
+    let place: u64 = 0
+    let look = found
+    let i: u64 = 0
+    while next(mut look) is .Some(frame) {
+        i += 1
+        if is_own(frame) { place = i }
+    }
+    if place == 0 { place = total }
+    let skip = if total > MOST_TOLD { total - MOST_TOLD } else { 0 }
+    let parts: Vec<str> = []
+    let all = found
+    i = 0
+    while next(mut all) is .Some(frame) {
+        i += 1
+        if i <= skip && i != place { continue }
+        parts.push(frame_text(frame, i == place))
+    }
+    parts.reverse()
+    for frame in parts { for line in frame.lines() { out.line(line) } }
+    if skip > 0 { out.line("  and $skip more") }
+}
+
+fn frame_text(frame: std.json.Cursor, here: bool) -> str {
+    let file = or(text(frame, "filename"), text(frame, "module"))
+    let number = std.num.parse_i64(text(frame, "lineno")) ?? 0
+    let line = if number > 0 { ":$number" } else { "" }
+    let mark = if is_own(frame) { "" } else { ", library" }
+    let out = "  at ${or(text(frame, "function"), "?")} ($file$line$mark)\n"
+    let code = text(frame, "context_line")
+    if code.trim().is_empty() { return out }
+    if !here {
+        if is_own(frame) { out.push("      ${code.trim()}\n") }
+        return out
+    }
+    let before = lines_of(frame, "pre_context")
+    let at = number - before.len().to_i64()
+    for text in before {
+        out.push(code_line(at, text, false))
+        at += 1
+    }
+    out.push(code_line(number, code, true))
+    for text in lines_of(frame, "post_context") {
+        at += 1
+        out.push(code_line(at, text, false))
+    }
+    out
+}
+
+/// Without a number of the line there is none to show.
+fn code_line(number: i64, code: str, here: bool) -> str {
+    let shown = if number > 0 { "$number" } else { "" }
+    let gap = " ".repeat(5 - std.num.min(shown.len(), 5))
+    "    ${if here { ">" } else { " " }}$gap$shown | ${code.replace("\n", " ")}\n"
+}
+
+/// At most ten, which is more than the SDKs send.
+fn lines_of(frame: std.json.Cursor, key: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let .Some(found) = part(frame, key) else { return lines }
+    let all = found
+    while lines.len() < 10 && next(mut all) is .Some(line) { lines.push(line.as_str() ?? "") }
+    lines
+}
+
+fn crumbs_text(found: std.json.Cursor, mut out: Text) {
+    let total = length(found)
+    let skip = if total > MOST_CRUMBS { total - MOST_CRUMBS } else { 0 }
+    let i: u64 = 0
+    let all = found
+    let lines: Vec<str> = []
+    while next(mut all) is .Some(crumb) {
+        i += 1
+        let said = text(crumb, "message")
+        if i <= skip || (said.is_empty() && text(crumb, "category").is_empty()) { continue }
+        lines.push("  ${text(crumb, "timestamp")} ${text(crumb, "category")} ${said.replace("\n", " ")}")
+    }
+    if lines.is_empty() { return }
+    out.line("")
+    out.line("Just before, the last one last:")
+    for line in lines { out.line(line) }
+}
+
+/// An object, or a list of pairs.
+fn tags_text(found: std.json.Cursor, mut out: Text) {
+    let lines: Vec<str> = []
+    let all = found
+    if (found.kind() ?? .Null) is .Array {
+        while lines.len() < MOST_TAGS && next(mut all) is .Some(pair) {
+            let name = pair.index(0) ?? continue
+            let value = pair.index(1) ?? continue
+            lines.push("${name.as_str() ?? continue}=${value.as_str() ?? continue}")
+        }
+    } else {
+        while lines.len() < MOST_TAGS && (all.next_field() ?? .None) is .Some(field) { lines.push("${std.text.from_utf8_lossy(field.key_raw)}=${field.value.as_str() ?? continue}") }
+    }
+    if lines.is_empty() { return }
+    out.line("")
+    out.line("Tags: ${std.text.join(lines, ", ")}")
+}

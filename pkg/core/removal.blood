@@ -28,6 +28,7 @@ pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> bool ne
     let _ = tx.exec(sql"INSERT INTO gone(issue) SELECT id FROM issues WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM hours WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM events WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM issues WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM alerts WHERE project = $project")?
     w.forget()
@@ -38,6 +39,7 @@ pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> bool ne
 fn forget_issue(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM hours WHERE issue = $issue")?
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $issue")?
+    let _ = tx.exec(sql"DELETE FROM events WHERE issue = $issue")?
 }
 
 /// Looks for old errors again, from the start.

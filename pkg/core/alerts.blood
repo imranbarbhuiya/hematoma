@@ -68,9 +68,10 @@ pub fn delete_alert(tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Er
     tx.exec(sql"DELETE FROM alerts WHERE id = $id")? == 1
 }
 
+/// Whoever has not heard yet that the issue is new must not hear only that it came back.
 fn notify(tx: sql.Tx, project: i64, issue: i64, came_back: bool) needs { sql.Db } fails { sql.Error } {
     let back: i64 = if came_back { 1 } else { 0 }
-    let _ = tx.exec(sql"INSERT OR REPLACE INTO notices(alert, issue, came_back) SELECT id, $issue, $back FROM alerts WHERE project = 0 OR project = $project")?
+    let _ = tx.exec(sql"INSERT OR REPLACE INTO notices(alert, issue, came_back) SELECT a.id, $issue, CASE WHEN EXISTS (SELECT 1 FROM notices n WHERE n.alert = a.id AND n.issue = $issue AND n.came_back = 0) THEN 0 ELSE $back END FROM alerts a WHERE a.project = 0 OR a.project = $project")?
 }
 
 @derive(sql.Row)

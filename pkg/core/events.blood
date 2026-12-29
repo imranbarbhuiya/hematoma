@@ -1,0 +1,58 @@
+namespace hematoma.core
+
+// What an agent or a script can wait for. An event is written with the error that caused it, and its id is where
+// whoever was away goes on.
+
+pub const EVENTS: i64 = 100
+
+@derive(sql.Row)
+pub struct Event {
+    id: i64
+    at: i64
+    issue: i64
+    came_back: i64
+    project: str
+    title: str
+    place: str
+    level: str
+}
+
+/// Zero means any.
+@derive(Copy)
+pub struct EventFilter {
+    project: i64 = 0
+    issue: i64 = 0
+    kind: EventKind = .Any
+}
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    Any
+    New
+    CameBack
+}
+
+fn add_event(tx: sql.Tx, issue: i64, came_back: bool, now: i64) needs { sql.Db } fails { sql.Error } {
+    let back: i64 = if came_back { 1 } else { 0 }
+    let _ = tx.exec(sql"INSERT INTO events(at, issue, came_back) VALUES($now, $issue, $back)")?
+}
+
+/// The next ones after this one, the first first.
+pub fn events_after(filter: EventFilter, after: i64, most: i64 = EVENTS) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    let project = filter.project
+    let issue = filter.issue
+    let kind: i64 = match filter.kind { .Any => -1, .New => 0, .CameBack => 1 }
+    let limit = std.num.clamp(most, 1, EVENTS)
+    sql"SELECT e.id, e.at, e.issue, e.came_back, p.name AS project, i.title, i.place, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR e.issue = $issue) AND ($kind = -1 OR e.came_back = $kind) ORDER BY e.id LIMIT $limit"
+        .query_as<Event>()?
+}
+
+/// The id of the last event there ever was, also if its issue was deleted.
+pub fn last_event() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq FROM sqlite_sequence WHERE name = 'events'".scalar_opt<i64>()? ?? 0
+}
+
+/// The last event before this time.
+pub fn last_event_before(time: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM events WHERE at < $time ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+}
