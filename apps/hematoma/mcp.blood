@@ -28,7 +28,9 @@ const TOOLS: str = r##"[
 {"name":"find_errors","title":"Find the errors of a person","description":"The errors of one person, by their exact id or email address, or the one error with this id of its SDK.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"before":{"type":"integer","description":"For the next page: id of the last error"}},"required":["who"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"resolve_issue","title":"Resolve an issue","description":"Call it once the fix is released. The next error like it opens the issue again and sends issue.came_back.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"reopen_issue","title":"Reopen an issue","description":"Opens a resolved issue again.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-{"name":"add_alert","title":"Add an alert","description":"Sends a message to a webhook address of Slack or Discord, or any address that takes JSON, when an issue is new or comes back. It sends a test right away. Only add an address that the user gave you.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"}},"required":["url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}
+{"name":"add_alert","title":"Add an alert","description":"Sends a message to a webhook address of Slack or Discord, or any address that takes JSON, when an issue is new or comes back. It sends a test right away. Only add an address that the user gave you.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"}},"required":["url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}},
+{"name":"list_alerts","title":"List alerts","description":"Where messages about new issues go, with the id of each alert, its project (0 for all), and what went wrong with its last message. Of an address it shows only the host and the end.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"delete_alert","title":"Delete an alert","description":"No more messages go there. Its whole address can't be read again, so only delete an alert that the user wants gone.","inputSchema":{"type":"object","properties":{"alert":{"type":"integer","description":"Id of the alert, from list_alerts"}},"required":["alert"]},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}
 ]"##
 
 const EVENT_INPUT: str = r##"{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"},"issue":{"type":"integer","description":"Only this issue"}}}"##
@@ -197,6 +199,8 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
             if !why.is_empty() { return wrong(id, why) }
             .Tool { call: id.clone(), change: .AddAlert { project, url, home: call.base.clone(), by_agent: call.agent != 0 } }
         },
+        "list_alerts" => .Reply(tool_result(id, std.json.encode(hematoma.core.list_alerts()?))),
+        "delete_alert" => .Tool { call: id.clone(), change: .DeleteAlert(whole(given, "alert")) },
         _ => .Reply(rpc_error(200, id, BAD_PARAMS, "Hematoma has no tool of this name")),
     }
 }

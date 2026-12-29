@@ -146,6 +146,9 @@ test('a real server answers as the page and the demo say', { skip: !program && '
   await ask('addAlert', { headers: agent, body: { url: 'http://127.0.0.1:9/hook' } })
   assert.deepEqual((await ask('listAlerts')).map((one) => one.by_agent), [false, true])
 
+  await ask('deleteAlert', { id: alert.id, headers: agent })
+  await ask('deleteAlert', { id: alert.id, headers: agent, status: 404 })
+
   // The commands, as the pages show them.
   const env = { ...process.env, HEMATOMA_URL: server.url, HEMATOMA_TOKEN: token }
   const run = async (...args) => (await promisify(execFile)(resolve(program), args, { env })).stdout
@@ -153,6 +156,8 @@ test('a real server answers as the page and the demo say', { skip: !program && '
   assert.equal((await run('issues', '--project', 'shop')).trimEnd(), listText(listed))
   assert.match(await run('project', 'shop'), /^ID +1\nDSN +http/)
   assert.match(await run('issue', '7'), /^What is between the two lines "(data-\w+)" was sent by an app.+\n\1\nTypeError: shipping\.zones is not iterable\nIssue 7 in shop, came back[\s\S]+\n\1\n$/)
+  assert.match(await run('alerts'), /^2 +127\.0\.0\.1:9\S* +all projects/)
+  assert.equal(await run('delete-alert', '2'), 'Alert 2 is deleted\n')
   assert.equal(await run('resolve', '7'), 'Issue 7 is resolved\n')
   const event = JSON.parse(await run('listen', '--after', String(cursor)))
   assert.deepEqual(Object.keys(event), Object.keys(schemas.Event.properties))
@@ -160,7 +165,6 @@ test('a real server answers as the page and the demo say', { skip: !program && '
 
   const [connected] = await ask('listAgents')
   await ask('removeAgent', { id: connected.id })
-  await ask('deleteAlert', { id: alert.id })
   await ask('deleteIssue', { id: 1 })
   await ask('deleteProject', { id: 2 })
   same(asked, operations.map((operation) => operation.name))

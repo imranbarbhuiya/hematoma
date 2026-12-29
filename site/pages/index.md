@@ -24,7 +24,7 @@ You can also [do it by hand](/docs/install). It is one program to start, and one
 - It finds the errors of a person by their id or email address.
 - It tells you in Slack, Discord or anything that takes JSON when an issue is new or came back. [Alerts](/docs/alerts)
 - It wakes your agent for the same reasons, with a command, MCP events or plain HTTP. [Events](/agents/events)
-- Agents read, add and resolve. They can't delete anything.
+- Agents read, add and resolve. They can't delete issues or projects.
 
 ## What it runs on
 

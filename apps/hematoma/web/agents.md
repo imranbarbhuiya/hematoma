@@ -119,7 +119,15 @@ hematoma alert WEBHOOK --project NAME
 curl -sS ADDRESS/v1/alerts AUTH -d '{"url":"WEBHOOK","project":ID}'
 ```
 
-A test arrives right away.
+A test arrives right away. To take an alert away again, find its id. You can delete those that somebody else added too, so do it only if the user wants that one gone:
+
+```sh
+hematoma alerts
+hematoma delete-alert ID
+
+curl -sS ADDRESS/v1/alerts AUTH
+curl -sS -X DELETE ADDRESS/v1/alerts/ID AUTH
+```
 
 ## 7. Read errors, and wake up for new ones
 
@@ -174,7 +182,10 @@ Say what you changed and in which files, that the test error arrived, that they 
 | `GET /v1/search?for=` | The errors of a person, by exact id or email address |
 | `POST /v1/issues/ID/resolve`, `/reopen` | After a fix, or if it wasn't one |
 | `GET /v1/events?after=&project=&issue=&event=&wait=` | What is new or came back |
+| `GET /v1/alerts` | Alerts, with their `id` |
+| `POST /v1/alerts` `{url, project}` | Adds an alert |
+| `DELETE /v1/alerts/ID` | Deletes an alert |
 
 `project` is the name or the id of a project.
 
-Agents can't delete anything. The user does that in the dashboard.
+Agents can't delete issues or projects. The user does that in the dashboard.

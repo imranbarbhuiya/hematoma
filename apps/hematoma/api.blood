@@ -165,8 +165,8 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
     }
 }
 
-/// What agents may not do, because one can be talked into it by the text of an error.
-fn is_for_owner(route: u32) -> bool { route == DELETE_ISSUE || route == DELETE_PROJECT || route == DELETE_ALERT || route == AGENTS || route == ADD_AGENT || route == DELETE_AGENT }
+/// What agents may not do, because one can be talked into it by the text of an error. No error is lost with an alert.
+fn is_for_owner(route: u32) -> bool { route == DELETE_ISSUE || route == DELETE_PROJECT || route == AGENTS || route == ADD_AGENT || route == DELETE_AGENT }
 
 /// `agent` is 0 for whoever has the password.
 fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }

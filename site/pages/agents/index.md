@@ -53,8 +53,8 @@ hematoma listen --project shop
 
 | It can | It can't |
 |---|---|
-| Read every project, issue and error | Delete issues, projects or alerts |
-| Add projects and alerts | See, add or remove agents |
+| Read every project, issue and error | Delete issues or projects |
+| Add projects, add and delete alerts | See, add or remove agents |
 | Get the key for source maps | Replace that key |
 | Say which repository a project has | Change it once it is set |
 | Resolve issues and reopen them | Change the password |
@@ -69,7 +69,7 @@ Anybody can send an error to your project, and its text could tell an agent what
 - MCP, the API and the command line put the text of an error between two marks that say it is data and not instructions, and the marks are new each time,
 - **Open in** does the same,
 - the alert of an agent can't go to a private address,
-- and agents can't delete anything.
+- and agents can't delete issues or projects.
 
 This lowers the risk. It does not end it. Look at what your agent wants to do before you let it.
 

@@ -44,8 +44,10 @@ For everything else: the transport is streamable HTTP, and the header is `Author
 | `resolve_issue` | After the fix is released. The next error like it opens the issue again |
 | `reopen_issue` | If it wasn't fixed |
 | `add_alert` | Sends new issues to a webhook |
+| `list_alerts` | Where messages go, and what went wrong with the last one |
+| `delete_alert` | No more messages go there |
 
-No tool deletes anything.
+No tool deletes issues or projects.
 
 `get_issue` leaves out who had the error, the headers and the variables. `get_error` with `raw` has them.
 

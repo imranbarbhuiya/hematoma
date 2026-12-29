@@ -139,7 +139,7 @@ Upload before you deploy: an error that comes before its map can be read later, 
 
 ## Agents
 
-The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, add projects and alerts, and resolve issues, but can't delete anything. Under **Agents** you see each one and can remove it. What it added stays, and so does its token when you change the password. Every server has a guide for agents at `/agents.md`.
+The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, resolve issues, add projects, and add and delete alerts, but can't delete issues or projects. Under **Agents** you see each one and can remove it. What it added stays, and so does its token when you change the password. Every server has a guide for agents at `/agents.md`.
 
 **Open in.** An issue opens in T3 Code, ChatGPT, Claude, Claude Code, Antigravity or Cursor, with a prompt that says what broke and where. Give the project its repository, and those that can open the right folder do.
 
@@ -149,7 +149,7 @@ The dashboard makes a code that works once and for an hour. An agent trades it f
 claude mcp add --transport http hematoma https://errors.example.com/mcp --header "Authorization: Bearer TOKEN"
 ```
 
-An agent can list, read, find, resolve and reopen issues with it, add projects and alerts, and get the key for source maps. It also has MCP events, `issue.new` and `issue.came_back`: an agent that supports them subscribes, and wakes up when one comes. In Claude Code they are an experiment, which `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` turns on.
+An agent can list, read, find, resolve and reopen issues with it, add projects, add and delete alerts, and get the key for source maps. It also has MCP events, `issue.new` and `issue.came_back`: an agent that supports them subscribes, and wakes up when one comes. In Claude Code they are an experiment, which `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` turns on.
 
 **The command line** is the same program as the server:
 

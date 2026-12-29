@@ -19,7 +19,7 @@ Without a password only the same computer can connect, and a request that says i
 | Key of a project, in its DSN | | Send errors | No |
 | Upload key | | Upload source maps | Yes |
 | Code for an agent | `hmc_` | Be traded for a token, once, for an hour | Yes |
-| Token of an agent | `hma_` | [Read and add, but not delete](/agents#what-an-agent-can-do) | Yes |
+| Token of an agent | `hma_` | [Read and add, but not delete errors](/agents#what-an-agent-can-do) | Yes |
 
 Of codes and tokens only the hashes are stored. You remove an agent in the dashboard under **Agents**. A new password doesn't do that.
 

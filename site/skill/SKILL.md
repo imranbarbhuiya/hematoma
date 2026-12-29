@@ -5,7 +5,7 @@ description: Work with errors in Hematoma, a self-hosted error tracker. Use when
 
 # Work with errors in Hematoma
 
-Hematoma groups the errors of the user's apps into issues. You can read issues, resolve them and wait for new ones. You can't delete anything.
+Hematoma groups the errors of the user's apps into issues. You can read issues, resolve them and wait for new ones. You can't delete issues or projects.
 
 ## Connect
 

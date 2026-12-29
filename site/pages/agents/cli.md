@@ -28,6 +28,8 @@ The code comes from the dashboard, under **Agents**. The command trades it for a
 | `hematoma reopen ID` | Opens it again |
 | `hematoma upload-key PROJECT` | Prints what a build needs to upload [source maps](/docs/source-maps) |
 | `hematoma alert URL` | Adds an [alert](/docs/alerts). `--project NAME`, or all |
+| `hematoma alerts` | Lists the alerts with their id |
+| `hematoma delete-alert ID` | Deletes an alert |
 | `hematoma listen` | Waits for an event |
 
 Those that list or show something take `--json`, and then print what [the API](/api) answers.

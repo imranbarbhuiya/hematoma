@@ -33,7 +33,7 @@ sudo systemctl start hematoma
 
 ## Delete an issue or a project
 
-You can do both in the dashboard. It is for good. The errors of one person can't be deleted alone: delete the issue. Agents can't delete anything.
+You can do both in the dashboard. It is for good. The errors of one person can't be deleted alone: delete the issue. Agents can't do either.
 
 ## Delete old errors
 

@@ -132,7 +132,7 @@ export const groups = [
       { title: 'List alerts', name: 'listAlerts', method: 'get', path: '/v1/alerts', who: 'agent', about: 'An address can be a secret, so it is not shown whole.', answers: { 200: { about: 'The alerts', schema: list(ref('Alert')), example: [{ id: 1, project: 0, to: 'hooks.slack.com/…x7Qd', waiting: false, sent: 1798476095000, error: null, by_agent: false }] } } },
       { title: 'Add an alert', name: 'addAlert', method: 'post', path: '/v1/alerts', who: 'agent', about: 'A test goes there right away. [Alerts](/docs/alerts) says what it gets. If an agent adds it, nothing goes to a private address.', body: object({ url: text('A webhook of Slack or Discord, or any address that takes JSON'), project: id('Without it, or with 0, all projects') }, ['project']), send: { url: 'https://hooks.example.com/new-issue', project: 1 }, answers: { 204: { about: 'It is added' } }, problems: { 400: problems[400], 404: problems[404] } },
       { title: 'Send a test', name: 'testAlert', method: 'post', path: '/v1/alerts/{id}/test', who: 'agent', about: 'Sends a message that says it is a test.', answers: { 204: { about: 'It is on its way' } }, problems: { 404: problems[404] } },
-      { title: 'Delete an alert', name: 'deleteAlert', method: 'delete', path: '/v1/alerts/{id}', who: 'owner', about: 'No more messages go there.', answers: { 204: { about: 'It is gone' } }, problems: { 404: problems[404] } },
+      { title: 'Delete an alert', name: 'deleteAlert', method: 'delete', path: '/v1/alerts/{id}', who: 'agent', about: 'No more messages go there.', answers: { 204: { about: 'It is gone' } }, problems: { 404: problems[404] } },
     ],
   },
   {

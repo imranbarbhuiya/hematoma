@@ -58,7 +58,7 @@ test('a code is traded once for a token, which can do less than the password', a
   const [seen] = await json(await call('/v1/projects'))
   assert.equal(seen.dsn, `${server.url.replace('://', `://${project.key}@`)}/${project.id}`)
   await report(server, project, { type: 'Oops' })
-  for (const [method, path] of [['GET', '/v1/agents'], ['POST', '/v1/agents'], ['DELETE', '/v1/agents/1'], ['DELETE', '/v1/issues/1'], ['DELETE', '/v1/projects/1'], ['DELETE', '/v1/alerts/1']]) {
+  for (const [method, path] of [['GET', '/v1/agents'], ['POST', '/v1/agents'], ['DELETE', '/v1/agents/1'], ['DELETE', '/v1/issues/1'], ['DELETE', '/v1/projects/1']]) {
     assert.equal((await call(path, { method })).status, 403, path)
   }
   // An agent gets the key that builds use already, and the owner can replace it.
@@ -199,17 +199,17 @@ test('MCP: says who it is, and refuses what does not fit', async () => {
   assert.equal(hello.id, 'a"b')
   assert.equal(hello.result.protocolVersion, '2025-06-18')
   const old = await (await raw(server, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { ...as(token), 'mcp-protocol-version': '2025-06-18' })).json()
-  assert.equal(old.result.tools.length, 10)
+  assert.equal(old.result.tools.length, 12)
   await server.stop()
 })
 
-test('MCP: tools do what the dashboard does, except deleting', async () => {
+test('MCP: tools do what the dashboard does, except deleting errors', async () => {
   const server = await start(binary, join(newFolder(), 'a.db'))
   const token = await connect(server)
   const call = (name, args) => tool(server, token, name, args)
   const { tools } = await result(server, token, 'tools/list')
   for (const { name, inputSchema } of tools) assert.ok(name && inputSchema.type === 'object')
-  assert.ok(!tools.some(({ name }) => name.includes('delete')))
+  assert.deepEqual(tools.filter(({ name }) => name.includes('delete')).map(({ name }) => name), ['delete_alert'])
   const project = JSON.parse((await call('create_project', { name: 'shop', repo: 'me/shop' })).text)
   assert.equal(project.dsn, `${server.url.replace('://', `://${project.key}@`)}/1`)
   assert.match((await call('source_map_key', { project: 'Shop' })).text, /SENTRY_AUTH_TOKEN=[0-9a-f]{64} SENTRY_ORG=hematoma SENTRY_PROJECT=1/)
@@ -230,6 +230,11 @@ test('MCP: tools do what the dashboard does, except deleting', async () => {
   assert.deepEqual(await call('resolve_issue', { issue: 9 }), { text: 'There is no such thing', isError: true })
   for (const [name, args] of [['get_issue', { issue: 'x' }], ['get_error', {}], ['create_project', {}], ['create_project', { name: 'x', repo: '?' }], ['add_alert', { url: 'http://169.254.169.254/' }]]) assert.equal((await call(name, args)).isError, true, name)
   assert.equal((await call('add_alert', { url: 'http://127.0.0.1:9/', project: 1 })).text, 'Done.')
+  const [alert] = JSON.parse((await call('list_alerts')).text)
+  assert.deepEqual([alert.id, alert.project, alert.by_agent], [1, 1, true])
+  assert.deepEqual(await call('delete_alert', {}), { text: 'There is no such thing', isError: true })
+  assert.deepEqual(await call('delete_alert', { alert: '1' }), { text: 'Done.', isError: false })
+  assert.equal((await call('list_alerts')).text, '[]')
   await server.stop()
 })
 
@@ -343,6 +348,9 @@ test('an agent can fill in what is missing, and not change what the owner chose'
   const alerts = await json(await server.api('/v1/alerts'))
   assert.deepEqual(alerts.map((a) => a.by_agent), [true, false])
   assert.match(alerts[0].error, /not allowed/)
+  // The one of the owner too.
+  assert.equal((await fetch(`${server.url}/v1/alerts/2`, { method: 'DELETE', headers: as(token) })).status, 204)
+  assert.deepEqual((await json(await server.api('/v1/alerts'))).map((a) => a.id), [1])
   receiver.close()
   await server.stop()
 })

@@ -51,7 +51,7 @@ ${draw.loop()}
     { title: 'MCP events', body: `<p>Every server is an MCP server too, with tools to read and resolve, and the events <code>issue.new</code> and <code>issue.came_back</code>.</p>${code('claude mcp add --transport http hematoma https://errors.example.com/mcp --header "Authorization: Bearer hma_…"', 'sh')}<p>${link('/agents/mcp/', 'Codex, Cursor and others')}</p>` },
     { title: 'curl', body: `<p>One request that waits for up to 30 seconds. It works from any language and through any proxy.</p>${code('curl "https://errors.example.com/v1/events?wait=30&after=7" -H "Authorization: Bearer hma_…"', 'sh')}<p>${link('/api/#wait-for-events', 'All its parameters')}</p>` },
   ], 'ways')}</div>
-<div class="rules"><h3>What strangers can’t do</h3><p>Anybody can send an error to your app, and write in it what they like. So an event has no sentence in it, your agent gets the text of an error between marks that say it is data, and no agent can delete anything. This lowers the risk, and does not end it. ${link('/agents/#text-from-strangers', 'More about this')}</p></div></div></section>
+<div class="rules"><h3>What strangers can’t do</h3><p>Anybody can send an error to your app, and write in it what they like. So an event has no sentence in it, your agent gets the text of an error between marks that say it is data, and no agent can delete an error. This lowers the risk, and does not end it. ${link('/agents/#text-from-strangers', 'More about this')}</p></div></div></section>
 
 <section class="fits"><h2>What fits</h2>
 <dl><div><dt>Your app</dt><dd>${logos(['Node', 'Bun', 'React', 'Vue', 'Svelte', 'Next.js', 'Nuxt', 'Astro', 'Python', 'Ruby', 'PHP', 'Go', 'Plain JSON'])}<p>It takes what the Sentry SDKs send. Each release is tested with real errors of the ones for Node and Python. ${link('/docs/sdks/', 'Send errors')}</p></dd></div>
@@ -68,7 +68,7 @@ ${draw.loop()}
   ${careful([draw.doLock(), 'Do set a password behind a proxy', 'And let the proxy do TLS.'], [draw.dontLock(), 'Don’t leave the door open', 'Without a password, whoever reaches the proxy may be let in.'])}
   ${careful([draw.doCopy(), 'Do copy the file with sqlite3', '<code>VACUUM INTO</code> works while the server runs.'], [draw.dontCopy(), 'Don’t use cp while it runs', 'It misses the newest errors.'])}
   ${careful([draw.doMaps(), 'Do upload source maps first', 'And then release.'], [draw.dontMaps(), 'Don’t upload them after', 'Earlier errors can be read then, but stay in an issue of their own.'])}
-  ${careful([draw.doAgent(), 'Do let an agent read and resolve', 'Its token can do that much.'], [draw.dontAgent(), 'Don’t ask it to delete', 'It can’t. That is for you, in the dashboard.'])}
+  ${careful([draw.doAgent(), 'Do let an agent read and resolve', 'Its token can do that much.'], [draw.dontAgent(), 'Don’t ask it to delete issues', 'It can’t. That is for you, in the dashboard.'])}
 </ul></section>
 
 <section class="data"><div><h2>Technical data</h2><p>Of version ${VERSION}.</p><table>

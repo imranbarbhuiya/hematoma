@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Agents can delete alerts,** with the MCP tools `list_alerts` and `delete_alert`, or with `hematoma alerts` and `hematoma delete-alert`. Issues and projects are still only for whoever has the password.
+
 ## 0.3.0
 
 - **An agent can do the whole setup.** A new server shows a prompt to paste into your coding agent. It has a code that works once, and the agent does the rest: the project, the SDK, a first error, source maps and alerts. Every server has the guide at `/agents.md`, and [docs/install.md](docs/install.md) lets an agent install the server too.

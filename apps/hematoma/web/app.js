@@ -646,7 +646,7 @@ async function showAgents() {
   $('.detail').replaceChildren(
     h('a', { class: 'button close', href: '#/' }, 'All issues'),
     h('h1', {}, 'Agents'),
-    h('p', { class: 'lead' }, `A coding agent can add projects, read errors and resolve issues. It can’t delete anything. ${password ? 'Paste this into yours, in the folder of another project or on another computer.' : 'Paste this into yours, in the folder of another project.'}`),
+    h('p', { class: 'lead' }, `A coding agent can add projects, read errors and resolve issues. It can’t delete issues or projects. ${password ? 'Paste this into yours, in the folder of another project or on another computer.' : 'Paste this into yours, in the folder of another project.'}`),
     agentPrompt(),
     news(),
     h('h2', {}, 'Connected'),
