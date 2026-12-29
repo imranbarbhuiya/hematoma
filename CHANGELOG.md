@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+- **Accounts.** Whoever has the password of the server invites people by a link, and everybody chooses a password of their own. A person sees all projects or some, and so do their agents. Issues can be assigned.
+- **A history on each issue,** with comments and with what was done, by whom, also by which agent for whom. The page **Log** has it for the whole server.
+- **Fixes know their release.** After you resolve an issue, errors of older releases don't open it again. Choose the newest release, the next one, or any. `hematoma release` tells the server about one when you deploy it.
+- **Ignore** an issue for a time or until so many more errors, **merge** issues that belong together and split them again, and **filter** by environment, release and assignee.
+- **Secrets are hidden** before anything is stored: passwords, tokens, keys, session cookies and card numbers, and the fields that you name. It counts for errors from now on, and can be turned off for each project.
+- **Backups** once a day, to a folder with `--backups`, to S3 with `HEMATOMA_S3_URL`, or both. Every copy is checked.
+- **Warnings about the server:** a disk that is nearly full, errors that were turned away, failed backups and alerts. They come to the alerts for all projects. `/metrics` is for Prometheus.
+- **Alerts for issues that suddenly have far more errors than usual,** and the event `issue.spiking`.
+- **GitHub issues.** Make one out of an issue, or link one. With a token, resolving closes it there too.
+- Agents can ignore, assign, comment and link issues, by MCP and on the command line.
+
+When you update:
+
+- It upgrades the file of any earlier version when it starts. They can't open it after that, so make a copy first if you may want to go back.
+- Everybody has to log in once more. Agents stay connected.
+- Environments and releases are known for errors from now on, so the filters don't find older ones.
+- Resolving with `POST /v1/issues/ID/resolve` answers 200 with a note of what opens the issue again, no longer 204.
+
 ## 0.3.0
 
 - **An agent can do the whole setup.** A new server shows a prompt to paste into your coding agent. It has a code that works once, and the agent does the rest: the project, the SDK, a first error, source maps and alerts. Every server has the guide at `/agents.md`, and [docs/install.md](docs/install.md) lets an agent install the server too.

@@ -7,7 +7,7 @@ An error tracker that keeps every error. It is one program of 8 to 9 MB with one
   <img src="docs/dashboard-light.png" alt="The dashboard: a list of issues with a coloured bruise each, and one TypeError opened at the line of TypeScript that threw it">
 </picture>
 
-**Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you and your coding agent about new ones. People share one password, and each agent has a token of its own. [docs/design.md](docs/design.md) has the plan.
+It takes errors in, groups them into issues, shows them in a dashboard, and tells you, your team and your coding agent about new ones. Everybody has an account of their own, and each agent a token. [docs/design.md](docs/design.md) says how it works and why.
 
 ## Let your agent set it up
 
@@ -61,10 +61,10 @@ Description=Hematoma
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/hematoma --data /var/lib/hematoma/hematoma.db
+ExecStart=/usr/local/bin/hematoma --data /var/lib/hematoma/hematoma.db --backups /var/lib/hematoma-backups
 EnvironmentFile=/etc/hematoma.env
 DynamicUser=yes
-StateDirectory=hematoma
+StateDirectory=hematoma hematoma-backups
 Restart=always
 
 [Install]
@@ -95,28 +95,62 @@ location / {
 
 ## Backups
 
-The errors are in one SQLite file. Copy it with `sqlite3`, and the server can go on running:
+Give the server a folder, as the service above does, and it puts a copy there once a day, while errors go on coming in. It checks each copy before it counts, and keeps the last seven, or as many as `--backup-keep` says:
 
 ```sh
-sudo sqlite3 /var/lib/hematoma/hematoma.db "VACUUM INTO '/root/hematoma-$(date +%F).db'"
+hematoma --data hematoma.db --backups /mnt/backups
 ```
 
-With Docker:
+A folder on another disk also helps when the disk breaks. For the service, mount that disk at `/var/lib/private/hematoma-backups`. With Docker, give it a second volume:
 
 ```sh
-docker run --rm -v hematoma:/data -v "$PWD":/backup alpine sh -c \
-  "apk add -q sqlite && sqlite3 /data/hematoma.db \"VACUUM INTO '/backup/hematoma-$(date +%F).db'\""
+docker run -d --name hematoma --restart unless-stopped -p 127.0.0.1:7718:7718 -v hematoma:/data -v hematoma-backups:/backups \
+  -e HEMATOMA_PASSWORD='change-me' ghcr.io/imranbarbhuiya/hematoma --address 0.0.0.0 --backups /backups
 ```
 
-Don't use `cp` while the server runs, because it misses the newest errors, or `.backup`, which may never finish on a busy server.
+To send the copies to S3 at Amazon, Cloudflare R2, MinIO or anybody else who speaks it, with or without a folder, set these in the environment:
 
-To go back to a copy, stop the server first:
+```sh
+HEMATOMA_S3_URL=https://ENDPOINT/BUCKET/FOLDER
+AWS_ACCESS_KEY_ID=…
+AWS_SECRET_ACCESS_KEY=…
+AWS_REGION=eu-central-1
+```
+
+The key has to be allowed to put and delete objects in that folder, and nothing more. The page **Server** in the dashboard shows the last backups and has a button for one more, and so does `hematoma backup`.
+
+A copy is a database like any other. To go back to one, stop the server and write it over the old file, here with the old one kept in `old`:
 
 ```sh
 sudo systemctl stop hematoma
-sudo sqlite3 /var/lib/hematoma/hematoma.db ".restore /root/hematoma-2027-01-31.db"
+sudo sh -c 'cd /var/lib/hematoma && mkdir old && cp hematoma.db* old/ && rm -f hematoma.db-wal hematoma.db-shm &&
+  cat ../hematoma-backups/hematoma-2027-01-31-030000.db > hematoma.db'
 sudo systemctl start hematoma
 ```
+
+## People
+
+Whoever has `HEMATOMA_PASSWORD` is an owner. Under **People** they invite others by a link that works once, and there everybody chooses a password of their own. No mail server is needed: you send the link yourself. Invite yourself first, so that your name is on what you do. The password of the server goes on working, for when nobody else can get in.
+
+- **An owner** sees everything, invites and removes people, deletes, and changes settings.
+- **Everybody else** sees all projects or only the ones you give them. They resolve, ignore, merge, assign and comment issues, and connect agents of their own.
+- **An agent** belongs to who connected it, sees the same projects, and stops when they are removed.
+
+Each issue has a history with the comments and with what was done, by whom, such as "Claude Code for Kim resolved this in shop@2.4.0". The page **Log** has everything that people and agents did. Both stay as long as the issue or the server.
+
+## Work on issues
+
+- **Resolve** knows your releases. Old servers and phones that still run the old version don't open the issue again, only an error from the release with the fix, or a newer one. You can also say that the fix is in the next release. Tell the server about a release when you deploy it, with `hematoma release 2.4.0 --project shop`. Uploads of source maps, and SDKs that send sessions, do it by themselves.
+- **Ignore** an issue for a time, or until many more errors come. Then it is back.
+- **Merge** issues that belong together, with **Select** above the list. New errors of any of them go to the one that stays, and you can split them again.
+- **Filter** by environment, release and assignee.
+- **GitHub.** An issue can become one on GitHub. Give the project its repository, and GitHub opens with the text filled in, for you to read before it is public. With a token it takes one click, and resolving here closes it there too.
+
+## Hidden data
+
+Passwords, tokens, keys, session cookies and card numbers are replaced by `[hidden]` before an error is stored. Only what can be told for sure is hidden: fields with such a name, and text whose form proves what it is, like a key that begins with `ghp_` or a card number with a right check digit. Everything else stays byte for byte. Under **Projects** you can add names of fields, such as `iban`, or turn the usual ones off.
+
+What must never leave your app has to be taken out there, with `beforeSend` of the SDK.
 
 ## Source maps
 
@@ -139,7 +173,7 @@ Upload before you deploy: an error that comes before its map can be read later, 
 
 ## Agents
 
-The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, add projects and alerts, and resolve issues, but can't delete anything. Under **Agents** you see each one and can remove it. What it added stays, and so does its token when you change the password. Every server has a guide for agents at `/agents.md`.
+The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, add projects and alerts, and resolve, ignore, assign and comment issues, but can't delete anything. It sees the projects that you see, and the history says that it acted for you. Under **Agents** you see each one and can remove it. What it added stays, and so does its token when you change your password. Every server has a guide for agents at `/agents.md`.
 
 **Open in.** An issue opens in T3 Code, ChatGPT, Claude, Claude Code, Antigravity or Cursor, with a prompt that says what broke and where. Give the project its repository, and those that can open the right folder do.
 
@@ -149,7 +183,7 @@ The dashboard makes a code that works once and for an hour. An agent trades it f
 claude mcp add --transport http hematoma https://errors.example.com/mcp --header "Authorization: Bearer TOKEN"
 ```
 
-An agent can list, read, find, resolve and reopen issues with it, add projects and alerts, and get the key for source maps. It also has MCP events, `issue.new` and `issue.came_back`: an agent that supports them subscribes, and wakes up when one comes. In Claude Code they are an experiment, which `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` turns on.
+An agent can list, read, find, resolve, ignore, assign and comment issues with it, add projects and alerts, and get the key for source maps. It also has MCP events, `issue.new`, `issue.came_back` and `issue.spiking`: an agent that supports them subscribes, and wakes up when one comes. In Claude Code they are an experiment, which `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` turns on.
 
 **The command line** is the same program as the server:
 
@@ -157,12 +191,13 @@ An agent can list, read, find, resolve and reopen issues with it, add projects a
 hematoma connect https://errors.example.com CODE
 hematoma issues --project shop
 hematoma issue 12
-hematoma resolve 12
+hematoma comment 12 "rates has no entry for NO"
+hematoma resolve 12 --in next
 ```
 
 `hematoma --help` has all commands. It needs TLS 1.3 at the server.
 
-**Wait for errors.** `hematoma listen` ends when an issue is new or comes back, and prints it as one line of JSON. So a script, or an agent that can run a command in the background, wakes up from it. With `--follow` it goes on, and with `--count 20` it ends after 20:
+**Wait for errors.** `hematoma listen` ends when an issue is new, comes back, or suddenly has far more errors than usual, and prints it as one line of JSON. So a script, or an agent that can run a command in the background, wakes up from it. With `--follow` it goes on, and with `--count 20` it ends after 20:
 
 ```sh
 hematoma listen --project shop --count 20 | jq --unbuffered .issue | while read -r issue; do
@@ -176,11 +211,17 @@ Strangers can write parts of an error. Hematoma marks them as data for agents, b
 
 ## Alerts
 
-Under **Alerts**, paste a webhook address of Slack or Discord. You get a message when an issue is new, or comes back after you resolved it. When many happen at once, they are gathered into one message. If the receiver is down, the message waits and is sent later.
+Under **Alerts**, paste a webhook address of Slack or Discord. You get a message when an issue is new, comes back after you resolved it, or has ten times as many errors in an hour as usual. When many happen at once, they are gathered into one message. If the receiver is down, the message waits and is sent later.
 
-Any other address gets JSON with a `text`, which most chat servers can show, and the `issues` with their `kind` (`new` or `came_back`), `title`, `message`, `place`, `count` and `link`.
+Any other address gets JSON with a `text`, which most chat servers can show, and the `issues` with their `kind` (`new`, `came_back`, also for one that is no longer ignored, or `spiking`), `title`, `message`, `place`, `count` and `link`.
 
-Messages go out over TLS 1.3 from Blood, which nobody has audited yet. They hold the text of the error, so if that matters to you, send them to a proxy on your own network over `http`.
+An alert for all projects also says when something is wrong with the server itself: its disk is nearly full, errors were turned away, a backup failed, or nothing can be written. The page **Server** shows the same.
+
+Messages go out over TLS 1.3, and hold the title and message of the error.
+
+## Watch the server
+
+`GET /health` answers 200 as long as errors can be saved. `GET /metrics` is for Prometheus and `GET /v1/status` the same as JSON, both with the token of somebody who sees all projects. `hematoma status` prints it.
 
 ## Deleting
 
@@ -190,13 +231,14 @@ The file doesn't get smaller by itself, but new errors use the space again, and 
 
 ## What you get
 
-- **Every error, exactly as it was sent.** An error that was answered with 200 is on the disk. Only when over 10,000 of one issue or 256 MiB of one project come in an hour, the rest are just counted. `--limit 0` lifts the first of these.
+- **Every error, as it was sent,** without its passwords and keys. An error that was answered with 200 is on the disk. Only when over 10,000 of one issue or 256 MiB of one project come in an hour, the rest are just counted. `--limit 0` lifts the first of these.
 - **Your code, not the minified one.** With source maps, every frame shows the file, the function and the lines around it.
 - **Issues that stay together.** Another line number, another customer or another depth of recursion does not make a new issue.
 - **Search by person.** Type the id or email address of the customer who wrote to you, and get their errors.
 - **Agents that help.** They set it up, read the errors, and wake up when a new one comes.
 - **Alerts** in Slack, Discord or anything that takes JSON.
-- **"It came back."** A resolved issue opens again with its next error.
+- **"It came back."** A resolved issue opens again with an error from the release that had the fix.
+- **Room for a team.** Accounts, projects for some, assignees, comments, and a history of who did what.
 - **A colour for how fresh it is.** Each issue has a bruise: red within the hour, then violet, blue, green, and yellow after a month. The bigger, the more errors.
 
 ## How small, and how fast

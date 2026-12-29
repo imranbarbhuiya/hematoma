@@ -37,6 +37,8 @@ jobs:
       - run: node --test-force-exit apps/hematoma/tests/http.mjs dist/${{ matrix.name }}/hematoma
       - run: node --test-force-exit apps/hematoma/tests/agents.mjs dist/${{ matrix.name }}/hematoma
       - run: node --test-force-exit apps/hematoma/tests/cli.mjs dist/${{ matrix.name }}/hematoma
+      - run: node --test-force-exit apps/hematoma/tests/people.mjs dist/${{ matrix.name }}/hematoma
+      - run: node --test-force-exit apps/hematoma/tests/guard.mjs dist/${{ matrix.name }}/hematoma
       - if: matrix.target
         name: Start on old and small distributions
         run: |

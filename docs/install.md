@@ -57,6 +57,8 @@ END
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/hematoma.plist
 ```
 
+Turn on the daily backups too, as "Backups" in the README says. The service has them on. With Docker, add the second volume and the options. On a Mac, add `--backups "$HOME/.local/share/hematoma/backups"` in the plist. If the user has another disk or S3 storage, offer to use that.
+
 If another program has port 7718, choose a free one with `--port`, or with `-p` for Docker, and use it from here on.
 
 Then look: `curl -sS http://127.0.0.1:7718/agents.md` answers.
@@ -80,4 +82,4 @@ Read `ADDRESS/agents.md` and follow it from step 2 on. It has everything for the
 
 ## 6. Tell the user
 
-Say where Hematoma runs, where its password is, how to stop it, and where its data is: the Docker volume `hematoma`, `/var/lib/hematoma` or `~/.local/share/hematoma`. The README says how to make backups.
+Say where Hematoma runs, where its password is, how to stop it, and where its data is: the Docker volume `hematoma`, `/var/lib/hematoma` or `~/.local/share/hematoma`. Say where the backups are. If others should get in, the user invites them under **People** in the dashboard.

@@ -6,6 +6,7 @@
 - An odd part of an error is left out. The error is never refused for it.
 - Never publish a number without the command that produces it.
 - A test must be able to fail: break the code once and see it.
+- A new route needs a line in `rules.blood`. Without one only an owner in person has it.
 - Errors hold personal data. Commit generated ones only as scripts, never as files, and never commit samples from elsewhere.
 
 - A change of the tables, or of what `people` finds in an error, needs a new `FORMAT`.
@@ -19,4 +20,6 @@ blood build apps/hematoma --release -o hematoma
 node --test-force-exit apps/hematoma/tests/http.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/agents.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/cli.mjs ./hematoma
+node --test-force-exit apps/hematoma/tests/people.mjs ./hematoma
+node --test-force-exit apps/hematoma/tests/guard.mjs ./hematoma
 ```

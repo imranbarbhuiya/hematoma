@@ -4,7 +4,7 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 
 ## What it is, and is not
 
-- It keeps every error, exactly as it was sent, unless [far too many](#too-many-errors) come at once. Trackers often keep only some of the errors once there are many of one kind, because each one is about 10 KB. The one you need, from the customer who wrote to you, may be among the dropped ones.
+- It keeps every error, as it was sent but for [secrets](#secrets), unless [far too many](#too-many-errors) come at once. Trackers often keep only some of the errors once there are many of one kind, because each one is about 10 KB. The one you need, from the customer who wrote to you, may be among the dropped ones.
 - The Sentry SDKs are a way in, not the design. Hematoma reads the errors in their envelopes and leaves out everything else in them. If that format ever stands in the way of something better, the better thing wins.
 - Its own way in is one JSON object, with every part optional, so that anything that can send HTTP can report an error.
 - Not planned: tracing, session replay and crashes of native mobile apps.
@@ -25,7 +25,28 @@ Errors are one issue when these match:
 2. Otherwise the types of all its exceptions, and the file, function and source line of the app's own frames. Line numbers are left out, so moved code stays one issue. Repeated frames count once, so recursion of any depth does too.
 3. Without a stack, the message, with every word that has a digit in it left out.
 
-A new error of a resolved issue opens it again and marks that it came back.
+**Resolved.** An error of a resolved issue opens it again and marks that it came back, if it can be one of the fixed code. Whoever resolves it says where the fix is: in the newest release, which is what happens without a word, in the next one, or nowhere in particular. An error of an older release is then counted and changes nothing. Versions have an order, `1.10.0` after `1.9.2`, and only within one package. Of other names, such as commits, the one that was seen first is older. An error without a release opens the issue. Waiting for the next release ends after a week, because some apps never change the name.
+
+**Ignored,** until a time, a number of errors, or for good. When that is over it is back in the list and in the alerts.
+
+**Merged.** Of the issues that are merged, the one that had the first error speaks for all. The errors stay where they were stored, and only the lists and numbers add them up. So merging and splitting are quick, and nothing is lost by a mistake.
+
+**Far more than usual** is an hour with at least 100 errors and ten times as many as an hour of the last week had on average.
+
+## Releases and environments
+
+Their names are stored once per project, and each issue counts how many errors came from which. Lists are narrowed by these counts, not by reading errors. The key of a project is public, so only 100 new names an hour are taken from one. A release that has no errors is known when a deploy, a session of an SDK or an upload of source maps says so.
+
+## Secrets
+
+Before anything reads or stores an error, the server replaces what can be told to be a secret for sure by `[hidden]`:
+
+- The value of a field whose name says so: `password` and everything that ends with it, `token`, `authorization`, `api_key`, `client_secret` and others, card numbers and `cvv`. A number under `token` stays, because a number of tokens is no secret.
+- Of cookies only those of a session. The others are settings, which help to find a cause.
+- Text whose form proves it: keys of GitHub, Stripe, Slack, npm and others by how they begin, private keys, `Bearer` tokens, passwords in addresses, and card numbers with a right check digit.
+- The fields that the project named.
+
+Words like "token" in a sentence prove nothing and stay. So do names, addresses and ids of people, because finding their errors is what they are there for. What isn't a secret stays byte for byte. This is a net, not a promise: what must not leave the app has to be taken out in the app.
 
 ## Too many errors
 
@@ -88,7 +109,7 @@ One person's errors can't be deleted alone. Delete the issue.
 
 ## Alerts
 
-An alert is an address and a project, or all projects. It hears about two things: an issue is new, or it came back after it was resolved. Not about numbers, because a busy error that is known is no news.
+An alert is an address and a project, or all projects. It hears that an issue is new, came back after it was resolved, is over being ignored, or has far more errors than usual. Not about other numbers, because a busy error that is known is no news. One for all projects also hears what is wrong with the server.
 
 - The notice is written in the same transaction as the error, so none is lost.
 - One task sends them, one at a time. The first goes out at once. The next one waits 30 seconds and has everything since in it, so a bad release is one message.
@@ -100,7 +121,7 @@ An alert is an address and a project, or all projects. It hears about two things
 
 ## Events
 
-An event says that an issue is new (`issue.new`) or came back after it was resolved (`issue.came_back`), the same two things that alerts tell. It is written in the same transaction as the error and stays as long as its issue, so whoever was away can catch up. Its number only ever grows and is the cursor.
+An event says that an issue is new (`issue.new`), came back after it was resolved or ignored (`issue.came_back`), or has far more errors than usual (`issue.spiking`), the same that alerts tell. It is written in the same transaction as the error and stays as long as its issue, so whoever was away can catch up. Its number only ever grows and is the cursor.
 
 It looks the same everywhere: `{"id": 7, "event": "issue.new", "at": …, "issue": 3, "project": "shop", "title": "TypeError", "level": "error", "link": …}`. Strangers write errors, and an event can wake an agent, so nothing goes along that can be read as a sentence: a title that is no name of a kind of error becomes `Error`. The agent reads the issue when it is ready to.
 
@@ -115,7 +136,7 @@ One task, the **herald**, holds all who wait. The writer rings it after a commit
 A coding agent should be able to do everything between "add error tracking" and a fix, without anybody copying keys out of a dashboard.
 
 - **Connecting.** The dashboard makes a code that works once and for an hour, and puts it into a prompt. The agent trades it at `POST /v1/connect` for a token. So what a person pastes, and what stays in a chat, is soon worth nothing. Codes and tokens are random and long, so wrong ones are not counted as wrong passwords are: an agent whose token was taken away would lock out its owner. Only their hashes are stored.
-- **What a token can do.** Read everything, add projects and alerts, make an upload key or a repository known where there is none, resolve and reopen. It can't delete, change what is there, or make or remove tokens. Its alerts can't go to private addresses, because an agent can be talked into things, and what is in that network is not its business. The dashboard lists the agents and removes them, and says which alerts an agent added. Those stay, because the user asked for them.
+- **What a token can do.** Read everything, add projects and alerts, make an upload key or a repository known where there is none, resolve, reopen, assign, link and comment. It can ignore an issue for at most a week or 10,000 errors, so that nothing it was talked into stays hidden. It can't delete, merge, change settings, or make or remove tokens. It belongs to the person who made its code, and sees and may do nothing that they don't. Its alerts can't go to private addresses, because an agent can be talked into things, and what is in that network is not its business. The dashboard lists the agents and removes them, and says which alerts an agent added. Those stay, because the user asked for them.
 - **The guide.** `GET /agents.md` tells an agent every step with the address of this server in it: connecting, adding the project, the SDK, source maps, a first error to prove that it works, alerts, and how to listen. It is the same for everybody and holds no secret, so it needs no password.
 - **Without a password** only this computer can connect, and then no token is needed.
 - **MCP.** `POST /mcp` speaks version 2026-07-28, and 2025-11-25 and 2025-06-18 for older clients, where it needs no session. Its tools are what a token can do, and answer in text that is made to be read. There, in the API and on the command line, text of an error goes between marks that say it is data and not instructions. That lowers the risk that a stranger's error tells an agent what to do, and does not end it, which is why tokens can't delete.
@@ -124,7 +145,13 @@ A coding agent should be able to do everything between "add error tracking" and 
 
 ## Access
 
-The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read. The signature takes the password, so a new one ends every session, but no token of an agent, and a random secret from the database, so that a made-up cookie is no way to try passwords. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser. No tokens are made then, or somebody could keep one for the time when there is a password. A request that says it came through a proxy is refused then.
+**The password of the server** is `HEMATOMA_PASSWORD`. Whoever has it is an owner, and always gets in. So there is no account that could be lost for good, and none to set up for somebody who works alone.
+
+**Accounts.** An owner invites by name. The answer is a link with a code that works once and for a week, and the server only keeps its hash. The person chooses a password with it, of which Argon2id makes the hash. A new link does the same for a forgotten one. There is no mail server to set up, and none to break. A person sees all projects or those of a list, checked by the server for every request, so a change counts at once. What they don't see answers like what isn't there. Who may ask for what is one table in `rules.blood`, and a route that is missing there is only for an owner in person.
+
+**Who did what** is written in the same transaction as the change, with the name that the person had then, and the name of the agent if it was one. Text that somebody wrote in a comment can be removed, but not that it was there.
+
+A session is a signed end time in a cookie that scripts can't read, with the number of the person. The signature takes the password or its hash, so a new one ends every session, but no token of an agent, and a random secret from the database, so that a made-up cookie is no way to try passwords. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser. No tokens are made then, or somebody could keep one for the time when there is a password. A request that says it came through a proxy is refused then.
 
 Wrong passwords are counted, also those sent as a token: ten in ten minutes for one address, and 30 in a minute for all. Then even the right one is refused, or guessing would go on. Who is logged in stays in. The address is the last one in the last `X-Forwarded-For`, which the nearest proxy wrote. For IPv6 it is the first 48 bits, because one customer can have all of the rest. Whoever has many addresses, or no proxy to name them, meets only the total, so they could keep you from logging in, but not guess faster.
 
@@ -134,9 +161,23 @@ Errors hold text that strangers wrote. The dashboard shows it only as text, what
 
 There is no TLS. Put a proxy in front of it. A request has 20 seconds to arrive, or slow ones could hold all 1,024 connections. Whoever opens new ones all the time still can, and only the proxy sees who that is.
 
+## GitHub
+
+The link is the lasting part: any address where the work goes on. If a project has a token, the server makes an issue in its repository and links it, and closes or opens it there when that happens here. It is a list of chores in the database, tried again for about a day. Nothing goes from GitHub to here, because GitHub would have to reach the server. What becomes public is read by a person first, so agents can't make issues there with the token of the project. The token is stored as it is, like the errors, and no answer has it.
+
+## Backups
+
+A copy of a file that changes is no backup, and SQLite's own way starts over when something is written meanwhile, so it never ends on a busy server. The server therefore holds a snapshot open, copies the file and its log as they were, folds the log into the copy, and checks every page and index of it. Errors are saved meanwhile. Only then does the copy get its name, so a file without `.unfinished` in its name is whole. It stops if the disk would get too full, or the log too long.
+
+To S3 the same file goes in parts of 8 MiB, each signed with its checksum. Without a folder it is made beside the database and removed afterwards. Deleting old copies goes by the list in the database, so the key needs no right to list the bucket.
+
+## Looking after itself
+
+Once a minute the server looks at its disk, at errors it had to turn away, at alerts that don't arrive and at its backups. What is wrong is a warning until it is over, and is told once to the alerts for all projects. If nothing can be written, that can't be noted either, so it is told right away, and `/health` answers 503. A single change that fails doesn't count: the server tries a write of its own first.
+
 ## Steps
 
 1. **0.1.** Taking errors in, issues, the dashboard, search, resolve and "it came back", alerts, deleting.
 2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop.
 3. **0.3.** Agents: an MCP server with events, a CLI, setup from one prompt, and "Open in".
-4. **Later.** User accounts, once somebody needs them.
+4. **0.4.** Accounts and a history, fixes that know their release, ignoring and merging, hidden secrets, backups, warnings, GitHub issues.
