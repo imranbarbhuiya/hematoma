@@ -40,7 +40,7 @@ const FILES = {
   JavaScript: 'javascript', Bun: 'bun', React: 'react', Vue: 'vuedotjs', Svelte: 'svelte', 'Next.js': 'nextdotjs', Nuxt: 'nuxt', Astro: 'astro', Ruby: 'ruby', PHP: 'php', Go: 'go', Vite: 'vite', webpack: 'webpack', esbuild: 'esbuild',
   Slack: 'slack', Discord: 'discord', GitHub: 'github', MCP: 'modelcontextprotocol', SQLite: 'sqlite', curl: 'curl', OpenAPI: 'openapiinitiative', Markdown: 'markdown', Sentry: 'sentry',
 }
-const DRAWN = { Command: 'terminal', 'A command': 'terminal', 'MCP events': 'bell', 'Any webhook': 'webhook', 'Plain JSON': 'json' }
+const DRAWN = { People: 'person', Command: 'terminal', 'A command': 'terminal', 'MCP events': 'bell', 'Any webhook': 'webhook', 'Plain JSON': 'json' }
 
 /** The mark of a program or language, or nothing if it has none here. */
 export function logoOf(name) {

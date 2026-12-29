@@ -17,14 +17,27 @@ function causeText(exception, i, all) {
   return ['', `${i === all.length - 1 ? '' : 'Caused by '}${exception.type}: ${exception.value}`, ...frames.map((frame, at) => frameText(frame, at === place)).reverse().flat()]
 }
 
-export function errorText(issue, project, info, error) {
-  const state = issue.resolved ? `resolved ${when(issue.resolved)}` : issue.came_back ? `came back ${when(issue.came_back)} after it was resolved` : 'open'
+/** What opens a resolved issue again. */
+export const opensWith = ({ fixed, fixed_in }) => `It opens again with ${['the next error', `an error from ${fixed_in} or a newer release`, `an error from a release after ${fixed_in}, or in a week if there is none`][fixed]}`
+
+/** What was done about an issue, as far back as the text goes. */
+function stepText({ at, member, who, agent, kind, did, text }) {
+  const person = member < 0 ? 'Hematoma' : who || 'the owner'
+  const start = `  ${when(at)} ${agent ? `${agent} for ${person}` : person}`
+  return kind === 'comment' ? `${start}: ${text.replaceAll('\n', '\n    ')}` : `${start} ${did}`
+}
+
+export function errorText(issue, steps, project, info, error) {
+  const state = issue.resolved ? `resolved ${when(issue.resolved)}. ${opensWith(issue)}` : issue.ignored ? `ignored ${when(issue.ignored)}` : issue.came_back ? `came back ${when(issue.came_back)} after it was resolved` : 'open'
   const facts = { Release: error.release, Environment: error.environment, Server: error.server_name, Route: error.transaction, Request: error.request && `${error.request.method} ${error.request.url}` }
   const tags = Object.entries(error.tags ?? {}).map(([name, value]) => `${name}=${value}`)
   return `${[
     `${issue.title}: ${issue.message}`,
     `Issue ${issue.id} in ${project}, ${state}`,
     `${issue.count} ${issue.count === 1 ? 'error' : 'errors'}, first ${when(issue.first_seen)}, last ${when(issue.last_seen)}`,
+    ...(issue.assigned_to ? [`Assigned to ${issue.assigned_to}`] : []),
+    ...(issue.link ? [`Link: ${issue.link}`] : []),
+    ...(steps.length ? ['', 'What was done about it:', ...(steps.length > 20 ? [`  … ${steps.length - 20} steps before`] : []), ...steps.slice(-20).map(stepText)] : []),
     '',
     `Error ${info.id}, ${when(info.at)}${info.older ? `, the one before is ${info.older}` : ''}${info.newer ? `, the next one is ${info.newer}` : ''}`,
     ...Object.entries(facts).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`),

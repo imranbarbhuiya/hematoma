@@ -37,23 +37,27 @@ For everything else: the transport is streamable HTTP, and the header is `Author
 | `list_projects` | The apps, with their DSN, key and repository |
 | `create_project` | Adds an app and returns its DSN. Returns the one there is, if the name exists |
 | `source_map_key` | What a build needs to upload source maps |
-| `list_issues` | The issues with the latest errors first, 50 at a time. By project, words, open or resolved |
-| `get_issue` | An issue and its newest error: the stack with source lines, the release, the request, and what happened just before |
+| `list_issues` | The issues with the latest errors first, 50 at a time. By project, words, state, environment, release or assignee |
+| `get_issue` | An issue, what was done about it, and its newest error: the stack with source lines, the release, the request, and what happened just before |
 | `get_error` | One error. With `raw`, all of it, exactly as it was sent |
 | `find_errors` | The errors of one person, by their exact id or email address |
-| `resolve_issue` | After the fix is released. The next error like it opens the issue again |
-| `reopen_issue` | If it wasn't fixed |
-| `add_alert` | Sends new issues to a webhook |
+| `resolve_issue` | Once it is fixed. `in` says [in which release](/docs/issues#resolve): one that is known, `next` or `now` |
+| `reopen_issue` | If it wasn't fixed, or should not be ignored any more |
+| `ignore_issue` | For at most 168 hours or 10,000 more errors |
+| `comment_issue` | Writes into the history of the issue, such as what the cause is |
+| `assign_issue` | To a person by name, to `me` for who the agent works for, or to `nobody` |
+| `link_issue` | To where the work goes on, such as a pull request |
+| `add_alert` | Sends messages about issues to a webhook |
 | `list_alerts` | Where messages go, and what went wrong with the last one |
 | `delete_alert` | No more messages go there |
 
-No tool deletes issues or projects.
+No tool deletes issues or projects. An agent sees the projects of [the person it works for](/docs/people#agents-belong-to-a-person).
 
 `get_issue` leaves out who had the error, the headers and the variables. `get_error` with `raw` has them.
 
 ## Events
 
-The server offers the events `issue.new` and `issue.came_back`, for one project, one issue or all. An agent that supports MCP events subscribes to them and is woken by each one. They come by `events/stream`, or by `events/poll` for clients that ask from time to time. In Claude Code this is an experiment that you turn on:
+The server offers the events `issue.new`, `issue.came_back` and `issue.spiking`, for one project, one issue or all. An agent that supports MCP events subscribes to them and is woken by each one. They come by `events/stream`, or by `events/poll` for clients that ask from time to time. In Claude Code this is an experiment that you turn on:
 
 ```sh
 CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude

@@ -182,7 +182,7 @@ if (frame) {
     $('.wait', log)?.remove()
     const said = Object.assign(document.createElement(kind === 'out' ? 'pre' : 'p'), { className: kind })
     // Code and tables lose their shape when they wrap, so what is too long is cut. Sentences wrap.
-    said.append(...(kind === 'out' ? text.split('\n').map((line) => Object.assign(document.createElement('span'), { textContent: line || ' ', className: /^( {2,}|\d+ {2})/.test(line) ? 'cut' : '' })) : [text]))
+    said.append(...(kind === 'out' ? text.split('\n').map((line) => Object.assign(document.createElement('span'), { textContent: line || ' ', className: /^( {2,}(?!\d{4}-)|\d+ {2})/.test(line) ? 'cut' : '' })) : [text]))
     log.append(said)
     // The command stays in sight, with as much of its answer as there is room for.
     log.scrollTop = $$('.in', log).at(-1).offsetTop - log.offsetTop
@@ -203,10 +203,14 @@ if (frame) {
     {
       label: 'Release the fix',
       run: async () => {
-        say('in', `hematoma resolve ${issue.id}`)
-        demo.resolve(issue.id)
+        say('in', 'hematoma release shop@2.9.1 --project shop')
+        demo.release('shop@2.9.1')
         await pause(400)
-        say('out', `Issue ${issue.id} is resolved`)
+        say('out', 'shop has the release shop@2.9.1')
+        await pause(700)
+        say('in', `hematoma resolve ${issue.id}`)
+        await pause(400)
+        say('out', `Issue ${issue.id} is resolved. ${demo.resolve(issue.id)}`)
         await pause(700)
         say('in', `hematoma listen --issue ${issue.id} --event came_back`)
         say('wait', 'It waits to hear whether the fix holds.')

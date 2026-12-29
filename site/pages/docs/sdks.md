@@ -44,6 +44,18 @@ Each release of Hematoma is tested with real errors of the SDKs for Node and Pyt
 
 Leave tracing, profiling, session replay and logs off. Hematoma keeps errors only and leaves out the rest.
 
+## Release and environment
+
+Set both. `release` is the version or the commit that runs, and `environment` is where, such as `production`. Then
+
+- a fix [knows its release](/docs/issues#resolve): errors of old copies of your app don't open the issue again,
+- each issue shows which releases and environments have it,
+- and you can filter by them.
+
+Versions such as `1.4.2` or `shop@1.4.2` are compared by their numbers. For others, such as commits, the one that came later is newer. Your deploy can [tell the server](/docs/issues#releases) before the first error does.
+
+## The DSN
+
 The DSN is no secret. It can only send errors.
 
 ## With JSON
@@ -64,7 +76,7 @@ curl https://errors.example.com/v1/errors -H 'Authorization: Bearer KEY' \
 | `stack` | A text. It decides, with `type`, which errors are one issue |
 | `group` | Errors with the same one are one issue, whatever else they have |
 | `user` | An id or an email address, or an object with `id` and `email`. You can [search for it](#find-the-errors-of-a-person) |
-| `release`, `environment` | Shown with the error |
+| `release`, `environment` | [Where the error came from](#release-and-environment) |
 | `level` | `error` without this |
 | `event_id` | 32 hex digits. An error that is sent twice with the same one is stored once |
 
@@ -82,7 +94,7 @@ Errors are one issue when these match:
 2. Otherwise the types of all its exceptions, and the file, function and source line of the app's own frames. Line numbers are left out, so moved code stays one issue. So is how deep a recursion went.
 3. Without a stack, the message, with every word that has a digit in it left out.
 
-A new error of a resolved issue opens it again and marks that it came back.
+If two issues have the same cause, you can [merge them](/docs/issues#merge). A resolved issue opens again [when the fix does not hold](/docs/issues#resolve).
 
 ## Find the errors of a person
 

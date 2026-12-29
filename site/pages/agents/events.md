@@ -1,8 +1,14 @@
 # Events
 
-Wait for an issue that is new or came back, from a script or an agent.
+Wait for an issue that is new, came back, or suddenly has far more errors than usual, from a script or an agent.
 
-There are two events: `issue.new`, and `issue.came_back` when a resolved issue has a new error. They look the same everywhere:
+| Event | When |
+|---|---|
+| `issue.new` | No issue like it was there before |
+| `issue.came_back` | The fix [does not hold](/docs/issues#resolve), or the time for which it was ignored is over |
+| `issue.spiking` | At least 100 errors in this hour, and ten times as many as in an hour of the last week |
+
+They look the same everywhere:
 
 ```json
 {"id":7,"event":"issue.new","at":1798476095000,"issue":3,"project":"shop","title":"TypeError","level":"error","link":"https://errors.example.com/#/issues/3"}

@@ -1,6 +1,6 @@
 # Agents
 
-Your coding agent can set Hematoma up, wait for errors, read them and resolve them.
+Your coding agent can set Hematoma up, wait for errors, find their cause and write down what it did.
 
 If you are an agent, and a person asked you to set up Hematoma, begin at [no server yet](#no-server-yet) or [there is a server](#there-is-a-server). This page is about Hematoma in general. The guide with every step is `/agents.md` on the person's own server.
 
@@ -43,7 +43,7 @@ Each issue has **Open in**: T3 Code, ChatGPT, Claude, Claude Code, Antigravity a
 
 ## Let it wait for errors
 
-An agent can be woken when an issue is new or came back. [Events](/agents/events) has three ways, and this is the shortest:
+An agent can be woken when an issue is new, came back, or has far more errors than usual. [Events](/agents/events) has three ways, and this is the shortest:
 
 ```sh
 hematoma listen --project shop
@@ -53,13 +53,17 @@ hematoma listen --project shop
 
 | It can | It can't |
 |---|---|
-| Read every project, issue and error | Delete issues or projects |
-| Add projects, add and delete alerts | See, add or remove agents |
+| Read the projects, issues and errors that you see | Delete issues or projects |
+| Resolve, reopen, assign, comment and link issues | Merge issues, or make them on GitHub |
+| Ignore an issue for up to 7 days or 10,000 errors | Ignore it for good |
+| Add projects, add and delete alerts | See, add or remove agents or people |
 | Get the key for source maps | Replace that key |
 | Say which repository a project has | Change it once it is set |
-| Resolve issues and reopen them | Change the password |
+| Tell a release | See the log, or change what is hidden |
 
-You see your agents in the dashboard under **Agents**, with when each was last used, and remove them there. The token stops working then, but the projects and alerts that the agent added stay. Tokens also stay when you change the password.
+An agent works for the person who connected it, and the history of an issue says so: “Claude Code for Kim resolved this in shop@2.9.0”. It deletes the alerts that its person could delete.
+
+You see your agents in the dashboard under **Agents**, with when each was last used, and remove them there. The token stops working then, but the projects and alerts that the agent added stay. Tokens also stay when you change your password. When [a person is removed](/docs/people#change-or-remove-somebody), so are their agents.
 
 ## Text from strangers
 
@@ -68,6 +72,7 @@ Anybody can send an error to your project, and its text could tell an agent what
 - events have no sentence in them, only the kind of error and where to read it,
 - MCP, the API and the command line put the text of an error between two marks that say it is data and not instructions, and the marks are new each time,
 - **Open in** does the same,
+- passwords and tokens in an error are [hidden before it is stored](/docs/hidden-data),
 - the alert of an agent can't go to a private address,
 - and agents can't delete issues or projects.
 
@@ -75,7 +80,7 @@ This lowers the risk. It does not end it. Look at what your agent wants to do be
 
 ## A skill
 
-The skill teaches an agent how to work with issues: read one, find the cause, resolve it after the release. It works with every agent that knows [Agent Skills](https://agentskills.io):
+The skill teaches an agent how to work with issues: read one, find the cause, write it down, resolve it in the right release. It works with every agent that knows [Agent Skills](https://agentskills.io):
 
 ```sh
 npx skills add SITE
