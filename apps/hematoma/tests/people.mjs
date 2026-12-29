@@ -235,6 +235,8 @@ test('issues are made on GitHub, and closed and opened there too', async () => {
   const github = createServer(async (req, res) => {
     let body = ''
     for await (const part of req) body += part
+    // As for a repository that was renamed.
+    if (req.url === '/repos/me/shop/issues/9') return res.writeHead(301, { location: `http://${req.headers.host}/repositories/1/issues/9` }).end('{}')
     asked.push({ method: req.method, path: req.url, token: req.headers.authorization, body: JSON.parse(body) })
     res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(status === 201 ? { html_url: 'https://github.com/me/shop/issues/7' } : { message: 'secret detail' }))
   }).listen(0, '127.0.0.1')
@@ -283,6 +285,10 @@ test('issues are made on GitHub, and closed and opened there too', async () => {
   await new Promise((done) => setTimeout(done, 300))
   assert.equal(asked.length, 5)
   assert.equal((await agent.send(`/v1/projects/${shop.id}/repo`, { repo: '' })).status, 409)
+  await post(server, '/v1/issues/1/link', { url: 'https://github.com/me/shop/issues/9' })
+  await post(server, '/v1/issues/1/resolve', { in: 'now' })
+  await until(() => asked.length, (n) => n === 6)
+  assert.deepEqual(asked.at(-1), { method: 'PATCH', path: '/repositories/1/issues/9', token: 'Bearer github_pat_1', body: { state: 'closed', state_reason: 'completed' } })
   await server.stop()
   github.close()
 })

@@ -282,8 +282,9 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
             by.log(tx, .Issue(issue), "ignored", "ignored this${for_how_long(until - now, more)}", "", now)?
             http.Response.no_content()
         },
-        .Merge(issues) => match hematoma.core.merge_issues(tx, issues)? {
+        .Merge(issues) => match hematoma.core.merge_issues(tx, issues, now)? {
             .Into(id) => {
+                outcome.github = true
                 by.log(tx, .Issue(id), "merged", "merged the issues ${std.text.join(numbers_of(issues), ", ")}", "", now)?
                 http.Response.json(200, IssueId { id })
             },

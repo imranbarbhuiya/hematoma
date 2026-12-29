@@ -170,8 +170,8 @@ test "a new issue, an ignored one and a small number are no spike" {
     }
 }
 
-fn merge(issues: [i64]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.tx_write({ mut tx: sql.Tx => merge_issues(tx, issues)? })? {
+fn merge(issues: [i64], now: i64 = 0) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.tx_write({ mut tx: sql.Tx => merge_issues(tx, issues, now)? })? {
         .Into(id) => id,
         .No(_) => 0,
     }
@@ -231,7 +231,7 @@ test "a merged issue goes with all its parts" {
         start()?
         let w = Writer.new()
         for n in 0..40u64 { let _ = save(mut w, sample(n, if n % 2 == 0 { "TypeError" } else { "RangeError" }))? }
-        assert merge([1, 2])? == 1 && sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 1)? })?
+        assert merge([1, 2])? == 1 && sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 2)? })?
         assert find_errors("5", 0, 0)?.errors.is_empty()
         let _ = sweep(mut w)?
         assert_empty(ALL)?
@@ -253,5 +253,64 @@ test "of merged issues the empty ones stay until all are empty" {
         w.begin_sweep()
         let _ = sweep(mut w, 60 * DAYS)?
         assert_empty(ALL)?
+    }
+}
+
+fn split(issue: i64) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => split_issue(tx, issue)? })? }
+
+test "an old copy of the app never opens a fixed issue, however long it runs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "0.9.0"), 1)?
+        let _ = save(mut w, from(2, "1.0.0"), 2)?
+        assert resolve(.Known, 3)?.contains("after 1.0.0")
+        assert save(mut w, from(3, "0.9.0"), 2 * NO_RELEASE)? == .Again
+        assert save(mut w, from(4, "1.0.0"), 2 * NO_RELEASE)? == .CameBack
+    }
+}
+
+test "so many more errors stay so many, merged and split" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0u64..4 { let _ = save(mut w, sample(n), 1)? }
+        for n in 0u64..6 { let _ = save(mut w, sample(10 + n, "RangeError"), 1)? }
+        for issue in [1i64, 2] { assert ignore(0, 5, 2, issue)? }
+        assert read(1)?.issue.ignored_count == .Some(9)
+        assert merge([1, 2])? == 1 && read(1)?.issue.ignored_count == .Some(15)
+        assert save(mut w, sample(20), 3)? == .Again
+        split(2)?
+        assert read(1)?.issue.ignored_count == .Some(9) && read(2)?.issue.ignored_count == .Some(10)
+        for n in 0u64..3 { assert save(mut w, sample(30 + n), 4)? == .Again }
+        assert save(mut w, sample(40), 5)? == .Woke
+    }
+}
+
+test "what is ignored until a time is open after it, also before the next error" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1)?
+        assert ignore(100, 0, 2)?
+        assert read_issue(1, 0, 99)? is .Some(before) && before.issue.ignored.is_some()
+        assert read_issue(1, 0, 100)? is .Some(after) && after.issue.ignored.is_none() && after.issue.ignored_until.is_none()
+        assert list_issues(.{ scope: 0, now: 100 })?.issues[0].ignored.is_none()
+        assert save(mut w, sample(2), 100)? == .Woke
+    }
+}
+
+test "of merged issues that are split, one without errors goes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new(10 * DAYS)
+        let _ = save(mut w, sample(1), DAYS)?
+        let _ = save(mut w, sample(2, "RangeError"), 9 * DAYS)?
+        assert merge([1, 2])? == 1
+        w.begin_sweep()
+        let _ = sweep(mut w, 15 * DAYS)?
+        split(2)?
+        assert read_issue(1, 0)?.is_none() && read(2)?.issue.count == 1
+        assert save(mut w, sample(3), 15 * DAYS)? == .New
     }
 }

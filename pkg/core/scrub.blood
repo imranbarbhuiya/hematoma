@@ -378,7 +378,7 @@ fn login_at(text: [u8], at: u64) -> Option<(u64, u64)> {
         let c = text[i]
         if c == '@' { return if password > 0 && i > password { .Some((password, i)) } else { .None } }
         if c == ':' && password == 0 { password = i + 1 }
-        if c <= ' ' || c == '/' || c == '"' || c == '\'' || c == '<' || c == '>' { return .None }
+        if c <= ' ' || c == '/' || c == '?' || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>' { return .None }
         i += 1
     }
     .None

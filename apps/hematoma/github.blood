@@ -5,7 +5,7 @@ namespace hematoma.app
 const GITHUB_API: str = "https://api.github.com"
 const GITHUB_TIMEOUT_MS: u64 = 15_000
 /// After this many tries over about a day it gives up.
-const GITHUB_TRIES: i64 = 12
+const GITHUB_TRIES: i64 = 15
 
 /// What the task hears.
 enum Errand {
@@ -26,7 +26,8 @@ layer RealGithub(other: str): Github { fn api() -> str { if other.is_empty() { G
 
 fn github_loop(wires: Wires) needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, Github } {
     loop {
-        let wait = do_chores() catch {
+        // One, and then whoever waits for an answer.
+        let wait = do_chore() catch {
             e => {
                 std.sys.Stdio.eprintln("Could not read what to change on GitHub: $e")
                 60_000
@@ -75,33 +76,31 @@ fn make_issue(wires: Wires, issue: i64, title: str, body: str, access: hematoma.
 }
 
 /// How many milliseconds nothing is due.
-fn do_chores() -> i64 needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Github } fails { sql.Error } {
-    for _ in 0..20 {
-        let .Some(chore) = hematoma.core.next_chore()? else { return LOOK_AGAIN_MS }
-        let now = now_ms()
-        if chore.next > now { return std.num.min(chore.next - now, LOOK_AGAIN_MS) }
-        let .Some(there) = hematoma.core.github_issue(chore.link) else {
-            hematoma.core.chore_done(chore, "the link leads elsewhere", now)?
-            continue
-        }
-        if chore.token.is_empty() {
-            hematoma.core.chore_done(chore, "there is no token any more", now)?
-            continue
-        }
-        let state = if chore.open == 1 { "{\"state\":\"open\"}" } else { "{\"state\":\"closed\",\"state_reason\":\"completed\"}" }
-        match ask(.Patch, "/repos/${there.repo}/issues/${there.number}", chore.token, state) {
-            .Ok(_) => hematoma.core.chore_done(chore, "", now_ms())?,
-            .Err(why) => {
-                if std.tasks.scope_cancelled() { return LOOK_AGAIN_MS }
-                if chore.tries + 1 >= GITHUB_TRIES || !why.starts_with(LATER) { hematoma.core.chore_done(chore, why, now_ms())? } else {
-                    let wait: i64 = 30_000
-                    for _ in 0..chore.tries { wait = std.num.min(wait * 2, 4 * 3_600_000) }
-                    hematoma.core.chore_later(chore, now_ms() + wait)?
-                }
-            },
-        }
+fn do_chore() -> i64 needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Github } fails { sql.Error } {
+    let .Some(chore) = hematoma.core.next_chore()? else { return LOOK_AGAIN_MS }
+    let now = now_ms()
+    if chore.next > now { return std.num.min(chore.next - now, LOOK_AGAIN_MS) }
+    let .Some(there) = hematoma.core.github_issue(chore.link) else {
+        hematoma.core.chore_done(chore, "the link leads elsewhere", now)?
+        return 0
     }
-    1_000
+    if chore.token.is_empty() {
+        hematoma.core.chore_done(chore, "there is no token any more", now)?
+        return 0
+    }
+    let state = if chore.open == 1 { "{\"state\":\"open\"}" } else { "{\"state\":\"closed\",\"state_reason\":\"completed\"}" }
+    match ask(.Patch, "/repos/${there.repo}/issues/${there.number}", chore.token, state) {
+        .Ok(_) => hematoma.core.chore_done(chore, "", now_ms())?,
+        .Err(why) => {
+            if std.tasks.scope_cancelled() { return LOOK_AGAIN_MS }
+            if chore.tries + 1 >= GITHUB_TRIES || !why.starts_with(LATER) { hematoma.core.chore_done(chore, why, now_ms())? } else {
+                let wait: i64 = 30_000
+                for _ in 0..chore.tries { wait = std.num.min(wait * 2, 4 * 3_600_000) }
+                hematoma.core.chore_later(chore, now_ms() + wait)?
+            }
+        },
+    }
+    0
 }
 
 /// What another try may cure begins with this.
@@ -116,7 +115,10 @@ fn ask(method: http.Method, path: str, token: str, body: str) -> Result<Vec<u8>,
     for (name, value) in [("Authorization", "Bearer $token"), ("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28"), ("User-Agent", "hematoma")] {
         request = (move request).with_header(name, value) ?? return .Err("the token has characters that no token has")
     }
-    let sent = provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } { try http.Client.execute(request) }
+    let sent = provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        // An issue lives on under the new name of its repository. A new one would not be made by going there.
+        if method == .Patch { try http.execute_with_redirects(request, .{}) } else { try http.Client.execute(request) }
+    }
     let response = match sent {
         .Ok(answer) => answer,
         .Err(e) => return .Err("$LATER: ${why_failed(e)}"),
@@ -126,6 +128,7 @@ fn ask(method: http.Method, path: str, token: str, body: str) -> Result<Vec<u8>,
     .Err(match response.status {
         401 => "the token is wrong or over",
         403 => if response.header("retry-after").is_some() || response.header("x-ratelimit-remaining") == .Some("0") { "$LATER: too many requests" } else { "the token may not do this. It needs Issues: read and write for this repository" },
+        301 | 307 | 308 => "the repository has another name now. Change it under Projects",
         404 => "it does not find the repository or the issue, or the token does not reach it",
         410 => "the repository has no issues, or this one was deleted",
         422 => "it refused the text. ${harmless(said, 200)}",

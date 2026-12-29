@@ -34,7 +34,7 @@ test "headers that are sent as pairs" {
 test "sentences stay as they are" {
     for text in [
         "Unexpected token: foo", "Invalid password for kim@example.com", "token expired", "the bearer of this letter arrived", "Bearer authentication-is-required-here", "basic understanding", "Basic auth failed",
-        "a=b", "x > y ? password : token", "see https://example.com/a?next=/login&page=2", "https://example.com:8080/a@b", "ghp_short", "eyJ is how they begin", "eyJhbGci.x.y", "git@github.com:a/b.git",
+        "a=b", "x > y ? password : token", "see https://example.com/a?next=/login&page=2", "https://example.com:8080/a@b", "https://example.com:8443?email=a@b.example", "https://example.com:8443#a@b", "ghp_short", "eyJ is how they begin", "eyJhbGci.x.y", "git@github.com:a/b.git",
         "\"password\" is required", "password=", "-----BEGIN CERTIFICATE-----", "task-basic", "sk_live_keys_are_read_from_the_vault", "2026-12-29 10:00:00.123456789", "4111 1111 1111 1112",
         "order 4111111111111111000", "id-4111111111111111", "a4111111111111111", "1.4111111111111111", "1735468800000000", "9007199254740991",
         "can't read 'password': it's empty", "https://example.com/services/T000/B000/abcdefgh12345678", "https://discord.com/api/webhooks/", "user[name]=kim&a[]=1", "'name': 'kim'",

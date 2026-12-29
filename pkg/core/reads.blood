@@ -137,12 +137,22 @@ pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sq
         .query_as<Issue>()?
     let more = found.len() > PAGE.to_u64()
     if more { found.truncate(PAGE.to_u64()) }
+    for i in 0..found.len() { found[i].wake(now) }
     IssuePage { issues: found, more }
 }
 
+/// The next error opens it again, or a person who looks before that.
+fn Issue.wake(mut issue: Issue, now: i64) {
+    if issue.ignored_until is .Some(until) && until <= now {
+        issue.ignored = .None
+        issue.ignored_until = .None
+    }
+}
+
 /// One that was merged answers as the one it was merged into.
-pub fn read_issue(id: i64, since: i64) -> Option<Watched> needs { sql.Db } fails { sql.Error } {
+pub fn read_issue(id: i64, since: i64, now: i64 = 0) -> Option<Watched> needs { sql.Db } fails { sql.Error } {
     let .Some(issue) = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged, i.assignee, (SELECT m.name FROM members m WHERE m.id = i.assignee) AS assigned_to, i.link, i.link_by_agent FROM issues i WHERE i.id = (SELECT home FROM issues WHERE id = $id)".query_opt<Issue>()? else { return .None }
+    issue.wake(now)
     let home = issue.id
     let parts = if issue.merged == 0 { [] } else { sql"SELECT id, title, message, place, count FROM issues WHERE home = $home AND id != $home ORDER BY id".query_as<Part>()? }
     let project = issue.project

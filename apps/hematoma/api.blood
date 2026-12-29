@@ -275,7 +275,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
             http.Response.json(200, hematoma.core.list_issues(filter)?)
         },
         ISSUE => {
-            let .Some(issue) = hematoma.core.read_issue(id, now_ms() - 14 * DAY_MS)? else { return .Reply(missing()) }
+            let .Some(issue) = hematoma.core.read_issue(id, now_ms() - 14 * DAY_MS, now_ms())? else { return .Reply(missing()) }
             http.Response.json(200, issue)
         },
         RESOLVE => {
@@ -568,7 +568,7 @@ fn repo_name(given: str) -> Option<str> {
 
 fn text_of_error(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
     let .Some(info) = hematoma.core.error_info(id)? else { return .None }
-    let .Some(watched) = hematoma.core.read_issue(info.issue, std.i64.MAX)? else { return .None }
+    let .Some(watched) = hematoma.core.read_issue(info.issue, std.i64.MAX, now_ms())? else { return .None }
     let .Some(body) = hematoma.core.read_error(id)? else { return .None }
     let places = hematoma.core.Places.new()
     let error = if with_maps(mut places, info.project, body) is .Some(readable) { readable.body } else { body }
@@ -577,7 +577,7 @@ fn text_of_error(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.
 
 /// The issue with its newest error.
 fn text_of_issue(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
-    let .Some(watched) = hematoma.core.read_issue(id, std.i64.MAX)? else { return .None }
+    let .Some(watched) = hematoma.core.read_issue(id, std.i64.MAX, now_ms())? else { return .None }
     if watched.newest is .Some(error) && text_of_error(error)? is .Some(text) { return .Some(text) }
     .Some(hematoma.core.error_text(watched.issue, watched.timeline, name_of(watched.issue.project)?, .None, []))
 }

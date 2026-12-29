@@ -44,7 +44,7 @@ Which release is the newest decides what opens a resolved issue again. Anyone co
 Before anything reads or stores an error, the server replaces what can be told to be a secret for sure by `[hidden]`:
 
 - The value of a field whose name says so: `password` and everything that ends with it, `token`, `authorization`, `api_key`, `client_secret` and others, card numbers and `cvv`. A number under `token` stays, because a number of tokens is no secret.
-- Of cookies only those of a session. The others are settings, which help to find a cause.
+- The header `Cookie` as a whole. Of cookies that an SDK sends one by one only those of a session. The others are settings, which help to find a cause.
 - Text whose form proves it: keys of GitHub, Stripe, Slack, npm and others by how they begin, webhook addresses of Slack and Discord, private keys, `Bearer` tokens, passwords in addresses, and card numbers with a right check digit.
 - The same names in text: in JSON, in what Python and Ruby print, in addresses and in forms.
 - The fields that the project named.

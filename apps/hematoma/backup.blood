@@ -281,14 +281,15 @@ fn back_up(setup: Setup, at: i64) -> hematoma.core.BackupRow needs { std.sys.Fs,
     row
 }
 
-/// Sends the last copy to S3 if it lies in the folder and only that failed.
+/// Sends the last copy to S3 if it lies in the folder and only that failed. It keeps its time: once it is too old for a
+/// backup, there has to be a new one, whatever S3 says.
 fn upload_again(setup: Setup, at: i64) -> Option<hematoma.core.BackupRow> needs { sql.Db, std.sys.Fs, std.sys.Clock, http.Client, Surroundings } {
     let .Some(s3) = setup.s3 else { return .None }
     let last = hematoma.core.list_backups(1) ?? return .None
-    if last.is_empty() || last[0].error.is_none() || last[0].place != "folder" || setup.folder.is_empty() { return .None }
+    if last.is_empty() || last[0].error.is_none() || last[0].place != "folder" || setup.folder.is_empty() || at - last[0].at >= setup.every { return .None }
     let file = "${setup.folder}/${last[0].name}"
     if !(std.sys.Fs.exists(file) ?? false) { return .None }
-    let row = hematoma.core.BackupRow { at, name: last[0].name.clone(), size: last[0].size, place: "folder", error: .None }
+    let row = hematoma.core.BackupRow { at: last[0].at, name: last[0].name.clone(), size: last[0].size, place: "folder", error: .None }
     let (sent, why) = to_s3(s3, row.name, file)
     if sent { row.place = "folder, s3" } else { row.error = .Some(why) }
     .Some(row)

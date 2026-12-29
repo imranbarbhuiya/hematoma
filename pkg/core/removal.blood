@@ -15,9 +15,10 @@ struct Sweep {
 @derive(sql.Row, Copy)
 struct One { id: i64 }
 
-/// With all that were merged into it. Whether there is such an issue.
+/// With all that were merged with it. Whether there is such an issue.
 pub fn Writer.delete_issue(mut w: Writer, tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let all = tx.query_as<One>(sql"SELECT id FROM issues WHERE id = $issue OR home = $issue")?
+    let .Some(home) = home_of(tx, issue)? else { return false }
+    let all = tx.query_as<One>(sql"SELECT id FROM issues WHERE home = ${home.id}")?
     for one in all {
         let id = one.id
         let _ = tx.exec(sql"DELETE FROM issues WHERE id = $id")?
@@ -25,7 +26,6 @@ pub fn Writer.delete_issue(mut w: Writer, tx: sql.Tx, issue: i64) -> bool needs 
         forget_issue(tx, id)?
         let _ = w.take(id)
     }
-    if all.is_empty() { return false }
     w.sweep.due = true
     true
 }

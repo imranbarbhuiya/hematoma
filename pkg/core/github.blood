@@ -82,6 +82,7 @@ pub fn github_access(project: i64) -> Option<GithubAccess> needs { sql.Db } fail
 /// `token` is None to keep the one there is, and "" to remove it. Whether there is such a project.
 pub fn set_github(tx: sql.Tx, project: i64, token: Option<str>, sync: bool) -> bool needs { sql.Db } fails { sql.Error } {
     let both: i64 = if sync { 1 } else { 0 }
+    if !sync { let _ = tx.exec(sql"DELETE FROM chores WHERE issue IN (SELECT id FROM issues WHERE project = $project)")? }
     if token is .Some(new) {
         let kept: Option<str> = if new.is_empty() { .None } else { .Some(new.clone()) }
         let _ = tx.exec(sql"UPDATE projects SET github = $kept WHERE id = $project")?

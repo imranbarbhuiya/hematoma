@@ -140,6 +140,15 @@ test "a linked issue is closed and opened on GitHub too" {
             let _ = resolve(.Now, 7)?
             assert next_chore()?.is_none()
         }
+        // One that is open again because of what was merged into it is open there too.
+        relink("https://github.com/me/shop/issues/7")?
+        let _ = resolve(.Now, 7)?
+        let _ = save(mut w, sample(9, "RangeError"), 7)?
+        assert merge([1, 2], 8)? == 1
+        assert (if next_chore()? is .Some(chore) { chore.open == 1 } else { false })
+        // And nothing goes there any more once nobody wants it.
+        assert sql.tx_write({ mut tx: sql.Tx => set_github(tx, 1, .None, false)? })? && next_chore()?.is_none()
+        assert sql.tx_write({ mut tx: sql.Tx => set_github(tx, 1, .None, true)? })? && next_chore()?.is_none()
         // The text of an error could have told an agent which one to close.
         relink("https://github.com/me/shop/issues/8", true)?
         let _ = resolve(.Now, 8)?

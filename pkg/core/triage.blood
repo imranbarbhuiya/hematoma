@@ -59,8 +59,9 @@ fn opens_again(tx: sql.Tx, found: Found, resolved: i64, release: i64, now: i64) 
     if found.fixed == BY_ANY { return true }
     let .Some(fixed_in) = read_label(tx, found.fixed_in ?? 0)? else { return true }
     let .Some(from) = read_label(tx, release)? else { return true }
-    if is_older(from, fixed_in) || (from.id == fixed_in.id && found.fixed == AFTER_IT) {
-        if found.fixed == FROM_IT || now - resolved < NO_RELEASE { return false }
+    if is_older(from, fixed_in) { return false }
+    if from.id == fixed_in.id && found.fixed == AFTER_IT {
+        if now - resolved < NO_RELEASE { return false }
         let project = tx.scalar<i64>(sql"SELECT project FROM labels WHERE id = $release")?
         // While there is a newer one, this is an old copy of the app.
         return if newest_release(tx, project, .Some(package_of(fixed_in.name)))? is .Some(newest) { !is_older(fixed_in, newest) } else { true }
@@ -210,7 +211,7 @@ pub const MOST_MERGED: u64 = 100
 
 /// The issue that had the first error stays, and speaks for the others. Their errors stay where they are, so that they
 /// can be split again.
-pub fn merge_issues(tx: sql.Tx, issues: [i64]) -> Merged needs { sql.Db } fails { sql.Error } {
+pub fn merge_issues(tx: sql.Tx, issues: [i64], now: i64) -> Merged needs { sql.Db } fails { sql.Error } {
     let homes: Vec<i64> = []
     let project: i64 = 0
     for issue in issues {
@@ -230,11 +231,15 @@ pub fn merge_issues(tx: sql.Tx, issues: [i64]) -> Merged needs { sql.Db } fails 
         }
     }
     let open = false
+    let resolved = false
     let latest: i64 = 0
     for home in homes {
         latest = std.num.max(latest, tx.scalar<i64>(sql"SELECT last_seen FROM issues WHERE id = $home")?)
         if tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $home AND resolved IS NULL AND ignored IS NULL")?.is_some() { open = true }
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $home AND resolved IS NOT NULL")?.is_some() { resolved = true }
         if home == first { continue }
+        // Until that many more errors means more than those of all of them.
+        let _ = tx.exec(sql"UPDATE issues SET ignored_count = ignored_count + ${count_of(tx, home)?} WHERE id = $first")?
         let _ = tx.exec(sql"UPDATE issues SET link_by_agent = CASE WHEN link = '' THEN (SELECT o.link_by_agent FROM issues o WHERE o.id = $home) ELSE link_by_agent END, link = CASE WHEN link = '' THEN (SELECT o.link FROM issues o WHERE o.id = $home) ELSE link END, assignee = COALESCE(assignee, (SELECT o.assignee FROM issues o WHERE o.id = $home)) WHERE id = $first")?
         let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $home")?
         let _ = tx.exec(sql"UPDATE issues SET home = $first WHERE home = $home")?
@@ -244,7 +249,10 @@ pub fn merge_issues(tx: sql.Tx, issues: [i64]) -> Merged needs { sql.Db } fails 
     }
     let _ = tx.exec(sql"UPDATE issues SET last_seen = $latest WHERE id = $first")?
     // An open one must not vanish into one that is resolved.
-    if open { let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, fixed = 0, fixed_in = NULL, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $first")? }
+    if open {
+        let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, fixed = 0, fixed_in = NULL, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $first")?
+        if resolved { ask_github(tx, first, true, now)? }
+    }
     .Into(first)
 }
 
@@ -253,8 +261,16 @@ pub fn split_issue(tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.
     let .Some(home) = tx.scalar_opt<i64>(sql"SELECT home FROM issues WHERE id = $issue AND home != id")? else { return false }
     let was = tx.query_one<Found>(sql"SELECT id, home, resolved, fixed, fixed_in, ignored, ignored_until, ignored_count, first_seen, spiked FROM issues WHERE id = $home")?
     let _ = tx.exec(sql"UPDATE issues SET home = id, came_back = NULL, spiked = NULL, resolved = ${was.resolved}, fixed = ${was.fixed}, fixed_in = ${was.fixed_in}, ignored = ${was.ignored}, ignored_until = ${was.ignored_until}, ignored_count = ${was.ignored_count} WHERE id = $issue")?
+    // Each has as many left as both had.
+    let theirs = count_of(tx, home)?
+    let mine = count_of(tx, issue)?
+    let _ = tx.exec(sql"UPDATE issues SET ignored_count = ignored_count - $theirs WHERE id = $issue")?
+    let _ = tx.exec(sql"UPDATE issues SET ignored_count = ignored_count - $mine WHERE id = $home")?
     // The time of the last error was that of all of them.
     let own = tx.scalar_opt<i64>(sql"SELECT MAX(last_seen) FROM seen WHERE issue = $home HAVING COUNT(*) > 0")? ?? tx.scalar_opt<i64>(sql"SELECT at FROM errors WHERE issue = $home ORDER BY id DESC LIMIT 1")? ?? 0
     let _ = tx.exec(sql"UPDATE issues SET last_seen = MAX($own, first_seen, COALESCE((SELECT MAX(c.last_seen) FROM issues c WHERE c.home = $home AND c.id != $home), 0)) WHERE id = $home")?
+    // One can have stayed only because the other had errors.
+    forget_empty(tx, home)?
+    forget_empty(tx, issue)?
     true
 }
