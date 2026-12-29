@@ -71,7 +71,8 @@ async function mock({ password = PASSWORD, port = nextPort++ } = {}) {
     if (route === 'GET /v1/search') return answer(response, 200, { errors: [{ id: 9, issue: 3, at: Date.now(), title: 'Oops', message: evil }], more: false })
     if (route === 'GET /v1/issues/3' || route === 'GET /v1/errors/9') return answer(response, 200, { title: evil })
     if (route === 'GET /v1/issues/3/text' || route === 'GET /v1/errors/9/text') return response.end(`Issue\n\t${evil}\n`)
-    if (/^POST .v1.issues.3.(resolve|reopen)$/.test(route)) return answer(response, 204)
+    if (/^POST .v1.issues.3.(resolve|reopen|ignore|comments|link)$/.test(route)) return answer(response, 204)
+    if (route === 'POST /v1/issues/3/assign') return answer(response, 200, { assignee: { id: 2, name: 'Kim' } })
     if (route === 'GET /v1/events') {
       if (!query.has('after')) return answer(response, 200, { events: [], cursor: newest() })
       if (Number(query.get('after')) > newest()) query.set('after', newest())

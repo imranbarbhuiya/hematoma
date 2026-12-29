@@ -46,7 +46,7 @@ async function storage(secret) {
     const body = Buffer.concat(parts)
     const [path, query = ''] = req.url.split('?')
     seen.push(`${req.method} ${req.url}`)
-    if (s3.trouble) return s3.trouble(req, res)
+    if (s3.trouble?.(req, res)) return
     const { host, authorization, 'x-amz-date': at, 'x-amz-content-sha256': hash } = req.headers
     const [, scope, signature] = /Credential=KEY\/([^,]+), .*Signature=(\w+)$/.exec(authorization)
     const [day, zone] = scope.split('/')
@@ -168,8 +168,11 @@ test('a backup goes to S3, in parts if it is large, and old ones are deleted the
   await until(() => s3.files.size, (size) => size === 2)
   assert.ok(!s3.files.has(`/bucket/daily/${first.last[0].name}`))
 
-  // A part that fails for good takes the others along.
-  s3.trouble = (req, res) => (req.url.includes('partNumber=2') ? res.writeHead(400).end('<Error><Code>Nope</Code></Error>') : ((s3.trouble = null), req.url.includes('uploads=') ? res.end('<UploadId>x</UploadId>') : res.writeHead(200, { etag: '"a"' }).end()))
+  // A part that is refused takes the others along.
+  s3.trouble = (req, res) => req.url.includes('partNumber=2') && res.writeHead(400).end('<Error><Code>Nope</Code></Error>')
+  await new Promise((done) => setTimeout(done, 1_000))
+  assert.match((await another(server)).error, /it answered 400 Nope/)
+  assert.deepEqual([s3.files.size, s3.uploads.size], [2, 0])
   assert.ok(!server.log().includes('SECRET'))
   await server.stop()
   s3.close()
@@ -185,7 +188,6 @@ test('storage that refuses is said, with the reason, and the copy in the folder 
   assert.equal(seen.backups.last[0].place, 'folder')
   assert.equal(names(copies).length, 1)
   await server.stop()
-  // The next start sends the same copy, and makes no other.
   assert.ok(!server.log().includes('WRONG'))
   s3.close()
 })
