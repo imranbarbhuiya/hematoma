@@ -65,6 +65,8 @@ An error that is only counted still gets a 200, or the SDK would send it again. 
 
 ## Storage
 
+Every commit flushes the SQLite log. At 4,096 pages SQLite tries to copy the latest version of each changed page into the main file. When many groups change the same counts and indexes, that saves writing the same pages over and over.
+
 Errors of one kind are nearly the same text.
 
 - An issue's errors are kept in **chapters** of at most 1,024. A chapter's first error is stored compressed on its own, and is the dictionary for the others.
