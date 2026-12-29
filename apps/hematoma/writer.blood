@@ -129,17 +129,18 @@ fn write_group(mut writer: hematoma.core.Writer, wires: Wires, move first: Write
     let Write { act, job } = move first
     acts.push(move act)
     jobs.push_linear(move job)
-    while acts.len() < GROUP {
+    // Another request may be ready by the time the previous one is written.
+    // Give it the same flush without making a lone request wait.
+    let together = try commit(mut writer, wires, mut acts) {
         match move wires.writes.try_recv() {
             .Ok(write) => {
                 let Write { act, job } = move write
-                acts.push(move act)
                 jobs.push_linear(move job)
+                .Some(move act)
             },
-            .Err(_) => break,
+            .Err(_) => .None,
         }
     }
-    let together = try commit(mut writer, wires, acts)
     let size: u64 = 0
     for act in acts { size += size_of(act.change) }
     // Before the answers, or whoever sends another one right away could be turned back.
@@ -161,7 +162,9 @@ fn write_group(mut writer: hematoma.core.Writer, wires: Wires, move first: Write
 }
 
 fn commit_one(mut writer: hematoma.core.Writer, wires: Wires, act: Act) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    match try commit(mut writer, wires, [act.clone()]) {
+    let one: Vec<Act> = [act.clone()]
+    let saved = try commit(mut writer, wires, mut one) { .None }
+    match move saved {
         .Ok(all) => all.get_cloned(0),
         .Err(e) => {
             // On a full disk all of them fail, and the log may be on the same disk.
@@ -184,7 +187,7 @@ struct Outcome {
     limited: Vec<i64> = []
 }
 
-fn commit(mut writer: hematoma.core.Writer, wires: Wires, acts: Vec<Act>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, more: () -> Option<Act>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let began = std.sys.Clock.now()
     let ok = false
@@ -197,7 +200,13 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, acts: Vec<Act>) -> Vec
     }
     let all = sql.tx_write { mut tx: sql.Tx =>
         let answers: Vec<http.Response> = []
-        for act in acts { answers.push(perform(mut writer, tx, act, mut outcome, now)?) }
+        // Keep the requests in order until the transaction succeeds, for a retry.
+        loop {
+            answers.push(perform(mut writer, tx, acts[answers.len()], mut outcome, now)?)
+            if acts.len() == GROUP { break }
+            let .Some(next) = move more() else { break }
+            acts.push(move next)
+        }
         answers
     }?
     ok = true

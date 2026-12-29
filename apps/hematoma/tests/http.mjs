@@ -218,6 +218,49 @@ test('secrets are hidden before anything is stored', async () => {
   await server.stop()
 })
 
+test('concurrent envelopes keep their answers and order across a crash and restart', async () => {
+  const data = join(newFolder(), 'ordered.db')
+  // To exercise an upgrade, write the first, incomplete pack with an older release.
+  let server = await start(process.env.HEMATOMA_PREVIOUS || binary, data)
+  const project = await addProject(server, 'shop')
+  const original = event({ note: 'first' })
+  assert.equal((await send(server, project, envelope(original))).status, 200)
+  assert.equal(await server.stop(), 0)
+
+  server = await start(binary, data)
+  const batches = Array.from({ length: 24 }, (_, sender) =>
+    Array.from({ length: 4 }, (_, n) => event({ sender, n, note: 'é'.repeat(n + 1) })))
+  await Promise.all(batches.map(async ([a, b, c, d]) => {
+    const response = await send(server, project, envelope(a, b, a, original, c, d))
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).id, a.event_id)
+  }))
+  await server.stop('SIGKILL')
+
+  server = await start(binary, data)
+  const [issue] = await issues(server)
+  assert.equal(issue.count, 1 + batches.length * 4)
+  const remaining = new Map(batches.map((items) => [items[0].event_id, items]))
+  let batch
+  for (let id = 1; id <= issue.count; id++) {
+    const { info, error } = await (await server.api(`/v1/errors/${id}`)).json()
+    assert.equal(info.older, id === 1 ? null : id - 1)
+    assert.equal(info.newer, id === issue.count ? null : id + 1)
+    if (id === 1) {
+      assert.deepEqual(error, original)
+      continue
+    }
+    const slot = (id - 2) % 4
+    if (slot === 0) {
+      batch = remaining.get(error.event_id)
+      assert.ok(remaining.delete(error.event_id))
+    }
+    assert.deepEqual(error, batch[slot])
+  }
+  assert.equal(remaining.size, 0)
+  assert.equal(await server.stop(), 0)
+})
+
 test('an error that was answered survives kill -9', async () => {
   const data = join(newFolder(), 'a.db')
   const answered = []
