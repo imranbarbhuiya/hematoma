@@ -24,9 +24,17 @@ fn unpack(body: [u8], encoding: str) -> Vec<u8> fails { Refusal } {
 }
 
 /// An envelope of the Sentry SDKs: a line of JSON, then for each item a line of JSON and its payload.
-/// Returns where the errors are. Everything else in it, such as sessions and traces, is left out.
-fn errors_in(envelope: [u8]) -> Vec<(u64, u64)> fails { Refusal } {
-    let found: Vec<(u64, u64)> = []
+struct Envelope {
+    /// Where the errors begin and end.
+    errors: Vec<(u64, u64)>
+    /// The release and environment of a session. An app that works sends these and no errors.
+    release: str
+    environment: str
+}
+
+/// Everything else in it, such as traces, is left out.
+fn read_envelope(envelope: [u8]) -> Envelope fails { Refusal } {
+    let found = Envelope { errors: [], release: "", environment: "" }
     let at = line_end(envelope, 0) + 1
     while at < envelope.len() {
         let end = line_end(envelope, at)
@@ -43,8 +51,12 @@ fn errors_in(envelope: [u8]) -> Vec<(u64, u64)> fails { Refusal } {
             if n > envelope.len() - from { fail Refusal.BadBody { why: "An item is cut off" } }
             from + n
         } else { line_end(envelope, from) }
-        if kind == "event" { found.push((from, to)) }
-        if found.len() > MOST_ERRORS { fail Refusal.BadBody { why: "An envelope can hold at most $MOST_ERRORS errors" } }
+        if kind == "event" { found.errors.push((from, to)) }
+        if (kind == "session" || kind == "sessions") && (std.json.Cursor.new(envelope[from..to]).opt_field("attrs") ?? .None) is .Some(attrs) {
+            found.release = attrs.str_or("release", "") ?? ""
+            found.environment = attrs.str_or("environment", "") ?? ""
+        }
+        if found.errors.len() > MOST_ERRORS { fail Refusal.BadBody { why: "An envelope can hold at most $MOST_ERRORS errors" } }
         at = to + 1
     }
     found

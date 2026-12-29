@@ -1,0 +1,242 @@
+namespace hematoma.core
+
+// What people decide about an issue: it is fixed, it can wait, or it is the same as another one. And whether it is
+// worth a word when one more error comes.
+
+/// Why an issue is told about. It is the column `came_back` of `events` and `notices`, which knew only the first two once.
+pub const NEW: i64 = 0
+pub const CAME_BACK: i64 = 1
+pub const SPIKING: i64 = 2
+/// It was ignored for a time or a number of errors, and that is over.
+pub const WOKE: i64 = 3
+
+/// After this long an issue that waits for the next release opens again also without one. Some apps never change the
+/// name of their release.
+const NO_RELEASE: i64 = 7 * 24 * HOUR
+
+/// `issues.fixed`: which errors open a resolved issue again.
+const BY_ANY: i64 = 0
+/// Those of `fixed_in` and of newer releases.
+const FROM_IT: i64 = 1
+/// Those of releases after `fixed_in`.
+const AFTER_IT: i64 = 2
+
+/// An issue that others were merged into speaks for all of them.
+@derive(sql.Row, Copy)
+struct Found {
+    id: i64
+    /// Itself, or the issue it was merged into.
+    home: i64
+    resolved: Option<i64>
+    fixed: i64
+    fixed_in: Option<i64>
+    ignored: Option<i64>
+    ignored_until: Option<i64>
+    ignored_count: Option<i64>
+    first_seen: i64
+    spiked: Option<i64>
+}
+
+fn Found.is_open(found: Found) -> bool { found.resolved.is_none() && found.ignored.is_none() }
+
+/// What the newest error does to an issue that was seen before.
+fn stir(tx: sql.Tx, found: Found, release: i64, now: i64) -> Saved needs { sql.Db } fails { sql.Error } {
+    let home = found.home
+    if found.resolved is .Some(resolved) {
+        if !opens_again(tx, found, resolved, release, now)? { return .Again }
+        let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, fixed = 0, fixed_in = NULL, came_back = $now WHERE id = $home")?
+        return .CameBack
+    }
+    if found.ignored.is_none() { return .Again }
+    let over = if found.ignored_until is .Some(until) { now >= until } else if found.ignored_count is .Some(until) { count_of(tx, home)? >= until } else { false }
+    if !over { return .Again }
+    let _ = tx.exec(sql"UPDATE issues SET ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $home")?
+    .Woke
+}
+
+fn opens_again(tx: sql.Tx, found: Found, resolved: i64, release: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if found.fixed == BY_ANY { return true }
+    let .Some(fixed_in) = read_label(tx, found.fixed_in ?? 0)? else { return true }
+    let .Some(from) = read_label(tx, release)? else { return true }
+    if is_older(from, fixed_in) || (from.id == fixed_in.id && found.fixed == AFTER_IT) {
+        if found.fixed == FROM_IT || now - resolved < NO_RELEASE { return false }
+        let project = tx.scalar<i64>(sql"SELECT project FROM labels WHERE id = $release")?
+        // While there is a newer one, this is an old copy of the app.
+        return if newest_release(tx, project, .Some(package_of(fixed_in.name)))? is .Some(newest) { !is_older(fixed_in, newest) } else { true }
+    }
+    true
+}
+
+fn count_of(tx: sql.Tx, home: i64) -> i64 needs { sql.Db } fails { sql.Error } { tx.scalar<i64>(sql"SELECT COALESCE(SUM(count), 0) FROM issues WHERE home = $home")? }
+
+// Many more than usual
+
+/// Fewer than this in an hour are never too many.
+const SPIKE: i64 = 100
+/// How often the numbers are looked at, in errors.
+const SPIKE_LOOK: i64 = 50
+const SPIKE_TIMES: i64 = 10
+const WEEK: i64 = 7 * 24
+
+/// Whether this hour has ten times as many errors as an hour of the last week had. `count` is this hour's.
+fn is_spiking(tx: sql.Tx, found: Found, count: i64, hour: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if count < SPIKE || count % SPIKE_LOOK != 0 { return false }
+    let home = found.home
+    let age = hour - found.first_seen / HOUR
+    // A new issue was told about, and it is not known yet what is usual.
+    if age < 24 { return false }
+    if found.spiked is .Some(last) && now - last < 24 * HOUR { return false }
+    let from = hour - WEEK
+    let before = tx.scalar<i64>(sql"SELECT COALESCE(SUM(count), 0) FROM hours WHERE issue IN (SELECT id FROM issues WHERE home = $home) AND hour >= $from AND hour < $hour")?
+    let this = tx.scalar<i64>(sql"SELECT COALESCE(SUM(count), 0) FROM hours WHERE issue IN (SELECT id FROM issues WHERE home = $home) AND hour = $hour")?
+    if this * std.num.min(age, WEEK) < SPIKE_TIMES * before { return false }
+    let _ = tx.exec(sql"UPDATE issues SET spiked = $now WHERE id = $home")?
+    true
+}
+
+// Decisions. These run inside the writer's transaction.
+
+/// Which errors open a resolved issue again.
+pub enum Fix {
+    /// Those that can't be from an old copy of the app, as far as its releases tell.
+    Known
+    /// Any.
+    Now
+    /// Those of releases that are not known yet.
+    Next
+    /// Those of this release and newer ones.
+    In(str)
+}
+
+@derive(sql.Row, Copy)
+struct Home {
+    id: i64
+    project: i64
+}
+
+/// The issue that speaks for this one.
+fn home_of(tx: sql.Tx, issue: i64) -> Option<Home> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Home>(sql"SELECT home AS id, project FROM issues WHERE id = $issue")?
+}
+
+/// Says what opens it again, or None if there is no such issue.
+pub fn resolve_issue(tx: sql.Tx, issue: i64, fix: Fix, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = home_of(tx, issue)? else { return .None }
+    let id = home.id
+    let project = home.project
+    let last = tx.scalar_opt<i64>(sql"SELECT release FROM seen WHERE release != 0 AND issue IN (SELECT id FROM issues WHERE home = $id) ORDER BY last_seen DESC, release DESC LIMIT 1")?
+    // A repository can have several apps in one project. The next release is the next one of the same app.
+    let package: Option<str> = if read_label(tx, last ?? 0)? is .Some(label) { .Some(package_of(label.name)) } else { .None }
+    let newest = newest_release(tx, project, package)?
+    let fixed = BY_ANY
+    let label: Option<Label> = .None
+    match fix {
+        .Now => (),
+        .Next => {
+            label = newest
+            fixed = AFTER_IT
+        },
+        .In(name) => {
+            let wanted = short(name)
+            let found = tx.scalar_opt<i64>(sql"SELECT id FROM labels WHERE project = $project AND kind = $RELEASE AND name = $wanted")?
+            // It may not be out yet.
+            label = read_label(tx, found ?? add_label(tx, project, RELEASE, wanted, now)?)?
+            fixed = FROM_IT
+        },
+        .Known => if newest is .Some(release) {
+            let in_it = release.id
+            // It can't be fixed in a release that had it.
+            let had = tx.scalar_opt<i64>(sql"SELECT 1 FROM seen WHERE release = $in_it AND issue IN (SELECT id FROM issues WHERE home = $id) LIMIT 1")?.is_some()
+            fixed = if had { AFTER_IT } else { FROM_IT }
+            label = newest
+        },
+    }
+    if label.is_none() { fixed = BY_ANY }
+    let fixed_in: Option<i64> = if label is .Some(l) { .Some(l.id) } else { .None }
+    let _ = tx.exec(sql"UPDATE issues SET resolved = $now, came_back = NULL, fixed = $fixed, fixed_in = $fixed_in, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $id")?
+    let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $id AND came_back = $SPIKING")?
+    .Some(opens_with(fixed, if label is .Some(l) { l.name.clone() } else { "" }))
+}
+
+pub fn opens_with(fixed: i64, release: str) -> str {
+    match fixed {
+        FROM_IT => "It opens again with an error from $release or a newer release",
+        AFTER_IT => "It opens again with an error from a release after $release, or in a week if there is none",
+        _ => "It opens again with the next error",
+    }
+}
+
+/// Whether there is such an issue.
+pub fn reopen_issue(tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = home_of(tx, issue)? else { return false }
+    let id = home.id
+    tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = NULL, fixed = 0, fixed_in = NULL, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $id")? == 1
+}
+
+/// Until a time, until this many more errors, or for good if both are 0. Whether there is such an issue.
+pub fn ignore_issue(tx: sql.Tx, issue: i64, until: i64, more: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = home_of(tx, issue)? else { return false }
+    let id = home.id
+    let time: Option<i64> = if until > 0 { .Some(until) } else { .None }
+    let count: Option<i64> = if more > 0 { .Some(count_of(tx, id)? + more) } else { .None }
+    // Nobody wants to hear any more what is waiting to be told.
+    let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $id")?
+    tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = NULL, fixed = 0, fixed_in = NULL, ignored = $now, ignored_until = $time, ignored_count = $count WHERE id = $id")? == 1
+}
+
+pub enum Merged {
+    Into(i64)
+    /// Why not.
+    No(str)
+}
+
+pub const MOST_MERGED: u64 = 100
+
+/// The issue that had the first error stays, and speaks for the others. Their errors stay where they are, so that they
+/// can be split again.
+pub fn merge_issues(tx: sql.Tx, issues: [i64]) -> Merged needs { sql.Db } fails { sql.Error } {
+    let homes: Vec<i64> = []
+    let project: i64 = 0
+    for issue in issues {
+        let .Some(home) = home_of(tx, issue)? else { return .No("There is no issue $issue") }
+        if project != 0 && home.project != project { return .No("Only issues of the same project can be merged") }
+        project = home.project
+        if !homes.contains(home.id) { homes.push(home.id) }
+    }
+    if homes.is_empty() { return .No("Which issues?") }
+    let first = homes[0]
+    let oldest = std.i64.MAX
+    for home in homes {
+        let since = tx.scalar<i64>(sql"SELECT first_seen FROM issues WHERE id = $home")?
+        if since < oldest || (since == oldest && home < first) {
+            oldest = since
+            first = home
+        }
+    }
+    let open = false
+    let latest: i64 = 0
+    for home in homes {
+        latest = std.num.max(latest, tx.scalar<i64>(sql"SELECT last_seen FROM issues WHERE id = $home")?)
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $home AND resolved IS NULL AND ignored IS NULL")?.is_some() { open = true }
+        if home == first { continue }
+        let _ = tx.exec(sql"UPDATE issues SET home = $first WHERE home = $home")?
+        // Who was to hear of it hears of the other, once.
+        let _ = tx.exec(sql"UPDATE OR IGNORE notices SET issue = $first WHERE issue = $home")?
+        let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $home")?
+    }
+    let _ = tx.exec(sql"UPDATE issues SET last_seen = $latest WHERE id = $first")?
+    // An open one must not vanish into one that is resolved.
+    if open { let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, fixed = 0, fixed_in = NULL, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $first")? }
+    .Into(first)
+}
+
+/// Makes an issue of its own again of one that was merged. Whether it was one.
+pub fn split_issue(tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = tx.scalar_opt<i64>(sql"SELECT home FROM issues WHERE id = $issue AND home != id")? else { return false }
+    let was = tx.query_one<Found>(sql"SELECT id, home, resolved, fixed, fixed_in, ignored, ignored_until, ignored_count, first_seen, spiked FROM issues WHERE id = $home")?
+    let _ = tx.exec(sql"UPDATE issues SET home = id, came_back = NULL, spiked = NULL, resolved = ${was.resolved}, fixed = ${was.fixed}, fixed_in = ${was.fixed_in}, ignored = ${was.ignored}, ignored_until = ${was.ignored_until}, ignored_count = ${was.ignored_count} WHERE id = $issue")?
+    // The time of the last error was that of all of them.
+    let own = tx.scalar_opt<i64>(sql"SELECT MAX(last_seen) FROM seen WHERE issue = $home HAVING COUNT(*) > 0")? ?? tx.scalar_opt<i64>(sql"SELECT at FROM errors WHERE issue = $home ORDER BY id DESC LIMIT 1")? ?? 0
+    let _ = tx.exec(sql"UPDATE issues SET last_seen = MAX($own, first_seen, COALESCE((SELECT MAX(c.last_seen) FROM issues c WHERE c.home = $home AND c.id != $home), 0)) WHERE id = $home")?
+    true
+}

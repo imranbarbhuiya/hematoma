@@ -1,0 +1,493 @@
+namespace hematoma.core
+
+// Hides what nobody should find in an error, before anything reads or stores it. Only what can be told for sure: the
+// value of a field with a known name, and text whose form proves what it is, such as a card number with a right check
+// digit. A word like "token" in a sentence proves nothing.
+
+const HIDDEN: str = "[hidden]"
+const DEEPEST: u64 = 128
+const LONGEST_FIELD: u64 = 64
+
+/// What a project wants hidden.
+pub struct Hide {
+    /// The names and forms that are known here.
+    usual: bool = true
+    /// Names of fields that the project added, as `plain_name` writes them.
+    names: Vec<str> = []
+}
+
+/// JSON that is not whole, or nested too deep.
+@derive(Copy)
+pub struct NotJson {}
+
+/// Names of fields that hold nothing but a secret. Numbers under them are left alone, because a number of tokens is no
+/// secret.
+const SECRET_NAMES: [str; 35] = [
+    "secret", "secretkey", "clientsecret", "sharedsecret", "signingsecret", "webhooksecret", "privatekey", "apikey", "xapikey", "apisecret", "accesskey", "secretaccesskey", "awssecretaccesskey", "token", "accesstoken",
+    "refreshtoken", "idtoken", "authtoken", "xauthtoken", "sessiontoken", "bearertoken", "csrftoken", "xcsrftoken", "xsrftoken", "authorization", "proxyauthorization", "cookie", "cookies", "setcookie", "credentials",
+    "sessionid", "phpsessid", "connectsid", "dbpwd", "mysqlpwd",
+]
+
+/// Also as numbers.
+const SECRET_NUMBERS: [str; 7] = ["cvv", "cvc", "cvv2", "ssn", "cardnumber", "creditcard", "creditcardnumber"]
+
+/// And every name that ends with one of these, like DB_PASSWORD.
+const PASSWORDS: [str; 3] = ["password", "passwd", "passphrase"]
+
+/// How keys begin that say themselves what they are, and how many letters and digits follow at least.
+const KEY_FORMS: [(str, u64); 20] = [
+    ("ghp_", 36), ("gho_", 36), ("ghu_", 36), ("ghs_", 36), ("ghr_", 36), ("github_pat_", 40), ("glpat-", 20), ("sk_live_", 16), ("rk_live_", 16), ("sk_test_", 16), ("whsec_", 24), ("npm_", 36), ("xoxb-", 20), ("xoxp-", 20),
+    ("xoxa-", 20), ("sk-ant-", 24), ("sk-proj-", 24), ("hma_", 32), ("hmc_", 32), ("AIza", 35),
+]
+
+/// In small letters, without what separates its words.
+pub fn plain_name(name: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(name).chars() { if c != '-' && c != '_' && c != '.' && c != ' ' { std.text.push_char(mut out, c) } }
+    out
+}
+
+@derive(Copy, Eq)
+enum Secret {
+    No
+    /// Only text.
+    Text
+    /// Numbers too.
+    All
+}
+
+fn Hide.secret(h: Hide, given: str) -> Secret {
+    if given.len() > LONGEST_FIELD { return .No }
+    let name = plain_name(given)
+    if name.is_empty() { return .No }
+    for own in h.names { if own == name { return .All } }
+    if !h.usual { return .No }
+    for known in PASSWORDS { if name.ends_with(known) { return .All } }
+    for known in SECRET_NUMBERS { if known == name { return .All } }
+    for known in SECRET_NAMES { if known == name { return .Text } }
+    .No
+}
+
+/// An object or a list that is open.
+@derive(Copy)
+struct Level {
+    object: bool
+    /// Everything in it is a secret.
+    secret: Secret
+    /// It is the list of a name and its value, if the name was that of a secret.
+    pair: Secret
+    /// It is in a list itself.
+    listed: bool
+    /// How many values it had.
+    values: u64
+    /// It is the `user`, whose id and address people search by.
+    user: bool
+}
+
+struct Scrubbed {
+    out: std.bytes.Bytes
+    /// How much of the error is in `out`.
+    copied: u64
+}
+
+fn Scrubbed.replace(mut s: Scrubbed, body: [u8], from: u64, to: u64, with: str) {
+    s.out.push_bytes(body[s.copied..from])
+    s.out.push_str(with)
+    s.copied = to
+}
+
+/// None if there was nothing to hide. Everything else stays byte for byte, but for the way in which letters are written in
+/// a text that had a secret.
+pub fn scrub(body: [u8], hide: Hide) -> Option<Vec<u8>> fails { NotJson } {
+    let done = Scrubbed { out: std.bytes.Bytes.new(), copied: 0 }
+    let levels: Vec<Level> = []
+    let level = Level { object: false, secret: .No, pair: .No, listed: false, values: 0, user: false }
+    // Of the value that comes next.
+    let secret = Secret.No
+    let user = false
+    let kept = false
+    let key = false
+    let at: u64 = 0
+    while at < body.len() {
+        let c = body[at]
+        if c == '"' {
+            let end = text_end(body, at)?
+            if key {
+                let name = text_in(body, at, end)
+                secret = if level.secret == .No { hide.secret(name) } else { level.secret }
+                user = levels.len() == 1 && name == "user"
+                kept = level.user && (name == "id" || name == "email" || name == "username")
+                key = false
+            } else {
+                let mine = if level.object { secret } else if level.pair != .No && level.values == 1 { level.pair } else { level.secret }
+                if mine != .No {
+                    if end > at + 1 { done.replace(body, at, end + 1, "\"$HIDDEN\"") }
+                } else if hide.usual && !kept && may_hold_secret(body[at + 1..end]) {
+                    let text = text_in(body, at, end)
+                    if hide_in(text, hide) is .Some(clean) { done.replace(body, at, end + 1, std.json.encode(clean)) }
+                }
+                if !level.object && level.values == 0 && level.listed && end - at < LONGEST_FIELD { level.pair = hide.secret(text_in(body, at, end)) }
+                level.values += 1
+            }
+            at = end + 1
+            continue
+        }
+        match c {
+            '{' | '[' => {
+                if levels.len() >= DEEPEST { fail NotJson {} }
+                let inside = if level.object { secret } else if level.pair != .No && level.values == 1 { level.pair } else { level.secret }
+                level.values += 1
+                levels.push(level)
+                level = Level { object: c == '{', secret: inside, pair: .No, listed: !level.object, values: 0, user }
+                key = c == '{'
+                user = false
+                kept = false
+            },
+            '}' | ']' => {
+                if level.object != (c == '}') { fail NotJson {} }
+                level = levels.pop() ?? fail NotJson {}
+                key = false
+            },
+            ',' => {
+                key = level.object
+                kept = false
+            },
+            ':' | ' ' | '\n' | '\r' | '\t' => (),
+            _ => {
+                let end = at + 1
+                while end < body.len() && std.text.is_ascii_alnum(body[end]) || end < body.len() && (body[end] == '.' || body[end] == '+' || body[end] == '-') { end += 1 }
+                let mine = if level.object { secret } else { level.secret }
+                if mine == .All && (c == '-' || std.text.is_ascii_digit(c)) { done.replace(body, at, end, "\"$HIDDEN\"") }
+                level.values += 1
+                at = end
+                continue
+            },
+        }
+        at += 1
+    }
+    if !levels.is_empty() { fail NotJson {} }
+    if done.copied == 0 { return .None }
+    done.out.push_bytes(body[done.copied..])
+    .Some(std.bytes.Bytes.into_vec(move done.out))
+}
+
+/// Where the closing quote of the text is that begins at `at`.
+fn text_end(body: [u8], at: u64) -> u64 fails { NotJson } {
+    let i = at + 1
+    while i < body.len() {
+        if body[i] == '"' { return i }
+        i += if body[i] == '\\' { 2 } else { 1 }
+    }
+    fail NotJson {}
+}
+
+fn text_in(body: [u8], at: u64, end: u64) -> str { std.json.Cursor.new(body[at..end + 1]).as_str() ?? std.text.from_utf8_lossy(body[at + 1..end]) }
+
+/// Nearly every text has nothing that looks like a secret, so this looks at each letter once before anything else does.
+/// The text is as JSON writes it.
+fn may_hold_secret(raw: [u8]) -> bool {
+    let digits: u64 = 0
+    let asked = true
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if std.text.is_ascii_digit(c) {
+            digits += 1
+            if digits >= 13 { return true }
+            continue
+        }
+        if c != ' ' && c != '-' { digits = 0 }
+        match c {
+            '_' | '-' => if i >= 2 && begins_key(raw, i) { return true },
+            'J' => if i >= 2 && raw[i - 1] == 'y' && raw[i - 2] == 'e' { return true },
+            'z' => if i >= 2 && raw[i - 1] == 'I' && raw[i - 2] == 'A' { return true },
+            '?' | '&' => { asked = true },
+            '=' => if asked { return true },
+            ' ' => {
+                if i >= 5 && (raw[i - 1] == 'r' || raw[i - 1] == 'R' || raw[i - 1] == 'c' || raw[i - 1] == 'C') && (word_ends(raw, i, "bearer") || word_ends(raw, i, "basic")) { return true }
+                asked = false
+            },
+            '@' => return true,
+            // JSON inside of a text, or an & or = that is written as a number.
+            '\\' => if i + 1 < raw.len() && (raw[i + 1] == '"' || raw[i + 1] == 'u') { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn begins_key(raw: [u8], i: u64) -> bool {
+    match raw[i - 1] {
+        'p' => (raw[i - 2] == 'h' && i >= 3 && raw[i - 3] == 'g') || raw[i - 2] == 'x',
+        'o' | 'u' | 's' | 'r' => raw[i - 2] == 'h',
+        'b' | 'a' => raw[i - 2] == 'x' || raw[i - 2] == 'u' || raw[i - 2] == 'm',
+        't' => raw[i - 2] == 'a',
+        'k' => raw[i - 2] == 's' || raw[i - 2] == 'r',
+        'c' => raw[i - 2] == 'e' || raw[i - 2] == 'm',
+        'm' => raw[i - 2] == 'p',
+        '-' => raw[i - 2] == '-',
+        _ => false,
+    }
+}
+
+/// Whether the word before `end` is this one, in any letters.
+fn word_ends(raw: [u8], end: u64, word: str) -> bool {
+    if end < word.len() { return false }
+    let from = end - word.len()
+    if from > 0 && std.text.is_ascii_alnum(raw[from - 1]) { return false }
+    is_at(raw, from, word)
+}
+
+/// In any letters. `word` is in small ones.
+fn is_at(text: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(text[at + i]) != word.byte(i) { return false } }
+    true
+}
+
+// Forms that prove what a text is. Each looks at one place and says how far the secret goes from there.
+
+/// None if there is nothing in it.
+fn hide_in(s: str, hide: Hide) -> Option<str> {
+    let text = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some((from, to)) = secret_at(text, at, hide) else {
+            at += 1
+            continue
+        }
+        out.push_bytes(text[copied..from])
+        out.push_str(HIDDEN)
+        copied = to
+        at = to
+    }
+    if copied == 0 { return .None }
+    out.push_bytes(text[copied..])
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+fn secret_at(text: [u8], at: u64, hide: Hide) -> Option<(u64, u64)> {
+    let c = text[at]
+    let begins = at == 0 || !std.text.is_ascii_alnum(text[at - 1])
+    if std.text.is_ascii_digit(c) { return if begins { card_at(text, at) } else { .None } }
+    if c == ':' { return login_at(text, at) }
+    if c == '"' { return field_at(text, at, hide) }
+    if at == 0 || c == '?' || c == '&' { if parameter_at(text, if c == '?' || c == '&' { at + 1 } else { at }, hide) is .Some(found) { return .Some(found) } }
+    if c == '-' { return private_key_at(text, at) }
+    if !begins || !std.text.is_ascii_alnum(c) { return .None }
+    match std.text.ascii_lower(c) {
+        'b' => scheme_at(text, at),
+        'e' => jwt_at(text, at),
+        'g' | 's' | 'r' | 'w' | 'n' | 'x' | 'h' | 'a' => key_at(text, at),
+        _ => .None,
+    }
+}
+
+/// The number of a payment card, as its issuers begin and its check digit ends it.
+fn card_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    // A number after a point or a dash is a part of something longer.
+    if at > 0 && (text[at - 1] == '.' || text[at - 1] == '-' || text[at - 1] == '_') { return .None }
+    let digits: Vec<u64> = []
+    let i = at
+    let end = at
+    while i < text.len() && digits.len() <= 19 {
+        if std.text.is_ascii_digit(text[i]) {
+            digits.push((text[i] - '0').to_u64())
+            end = i + 1
+        } else if (text[i] != ' ' && text[i] != '-') || end != i { break }
+        i += 1
+    }
+    if end < text.len() && (std.text.is_ascii_alnum(text[end]) || text[end] == '_' || (text[end] == '.' && end + 1 < text.len() && std.text.is_ascii_digit(text[end + 1]))) { return .None }
+    if !is_card(digits) { return .None }
+    .Some((at, end))
+}
+
+fn is_card(digits: [u64]) -> bool {
+    let n = digits.len()
+    if n < 14 || n > 16 { return false }
+    let two = digits[0] * 10 + digits[1]
+    let four = two * 100 + digits[2] * 10 + digits[3]
+    let known = match n {
+        16 => digits[0] == 4 || (two >= 51 && two <= 55) || (four >= 2221 && four <= 2720) || four == 6011 || two == 65 || two == 62 || (four >= 3528 && four <= 3589) || two == 60 || two == 81 || two == 82,
+        15 => two == 34 || two == 37,
+        _ => two == 36 || two == 38 || two == 39 || (four >= 3000 && four <= 3059),
+    }
+    if !known { return false }
+    let sum: u64 = 0
+    for i in 0..n {
+        let digit = digits[n - 1 - i]
+        if i % 2 == 1 {
+            digit *= 2
+            if digit > 9 { digit -= 9 }
+        }
+        sum += digit
+    }
+    sum % 10 == 0
+}
+
+/// The password in `scheme://user:password@host`.
+fn login_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    if at == 0 || !is_at(text, at, "://") || !std.text.is_ascii_alnum(text[at - 1]) { return .None }
+    let password: u64 = 0
+    let i = at + 3
+    while i < text.len() && i < at + 1_000 {
+        let c = text[i]
+        if c == '@' { return if password > 0 && i > password { .Some((password, i)) } else { .None } }
+        if c == ':' && password == 0 { password = i + 1 }
+        if c <= ' ' || c == '/' || c == '"' || c == '\'' || c == '<' || c == '>' { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// `"password": "xyz"` in JSON that is inside of a text, such as the body of a request.
+fn field_at(text: [u8], at: u64, hide: Hide) -> Option<(u64, u64)> {
+    let end = at + 1
+    while end < text.len() && text[end] != '"' {
+        if end - at > LONGEST_FIELD || text[end] == '\\' || text[end] == '\n' { return .None }
+        end += 1
+    }
+    if end >= text.len() { return .None }
+    let i = after_spaces(text, end + 1)
+    if i >= text.len() || text[i] != ':' { return .None }
+    let secret = hide.secret(std.text.from_utf8_lossy(text[at + 1..end]))
+    if secret == .No { return .None }
+    i = after_spaces(text, i + 1)
+    if i >= text.len() { return .None }
+    let from = i
+    if text[i] == '"' {
+        from = i + 1
+        i += 1
+        while i < text.len() && text[i] != '"' { i += if text[i] == '\\' { 2 } else { 1 } }
+    } else {
+        if secret != .All { return .None }
+        while i < text.len() && std.text.is_ascii_digit(text[i]) { i += 1 }
+    }
+    // It can be cut off.
+    let to = std.num.min(i, text.len())
+    if to > from { .Some((from, to)) } else { .None }
+}
+
+fn after_spaces(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t' || text[i] == '\r') { i += 1 }
+    i
+}
+
+/// `password=xyz` in an address or in the body of a form.
+fn parameter_at(text: [u8], at: u64, hide: Hide) -> Option<(u64, u64)> {
+    let end = at
+    while end < text.len() && text[end] != '=' {
+        if end - at > LONGEST_FIELD || !(std.text.is_ascii_alnum(text[end]) || text[end] == '_' || text[end] == '-' || text[end] == '.') { return .None }
+        end += 1
+    }
+    if end == at || end >= text.len() || hide.secret(std.text.from_utf8_lossy(text[at..end])) == .No { return .None }
+    let to = end + 1
+    while to < text.len() && text[to] > ' ' && text[to] != '&' && text[to] != '#' && text[to] != '"' && text[to] != '\'' && text[to] != '<' && text[to] != '>' { to += 1 }
+    if to > end + 1 { .Some((end + 1, to)) } else { .None }
+}
+
+fn private_key_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    if !is_at(text, at, "-----begin ") { return .None }
+    let head = at + 11
+    while head < text.len() && head < at + 60 && text[head] != '-' { head += 1 }
+    if head >= text.len() || !word_ends(text, head, "private key") || !is_at(text, head, "-----") { return .None }
+    let end = std.bytes.find(text, head, text.len(), std.bytes.of_str("-----END "))
+    // Also one that is cut off.
+    .Some((head + 5, end))
+}
+
+/// What follows Bearer and Basic. A sentence can have these words too.
+fn scheme_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    let basic = is_at(text, at, "basic ")
+    if !basic && !is_at(text, at, "bearer ") { return .None }
+    let from = at + if basic { 6 } else { 7 }
+    let to = word_end(text, from)
+    if basic {
+        let login = std.enc.base64_decode_vec(std.text.from_utf8_lossy(text[from..to]), .Standard) ?? return .None
+        return if to - from >= 4 && login.contains(':') { .Some((from, to)) } else { .None }
+    }
+    if to - from < 20 || !has_digit(text[from..to]) { return .None }
+    .Some((from, to))
+}
+
+/// Of the letters that Base64, tokens and keys are made of.
+fn word_end(text: [u8], from: u64) -> u64 {
+    let to = from
+    while to < text.len() && (std.text.is_ascii_alnum(text[to]) || text[to] == '_' || text[to] == '-' || text[to] == '.' || text[to] == '/' || text[to] == '+' || text[to] == '=' || text[to] == '~') { to += 1 }
+    to
+}
+
+fn has_digit(text: [u8]) -> bool {
+    for c in text { if std.text.is_ascii_digit(c) { return true } }
+    false
+}
+
+/// A JSON Web Token says in its first part how it is signed.
+fn jwt_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    if at + 3 > text.len() || text[at] != 'e' || text[at + 1] != 'y' || text[at + 2] != 'J' { return .None }
+    let to = at
+    let dots: u64 = 0
+    let head = at
+    while to < text.len() && (std.text.is_ascii_alnum(text[to]) || text[to] == '_' || text[to] == '-' || text[to] == '.') {
+        if text[to] == '.' {
+            dots += 1
+            if dots == 1 { head = to }
+            if dots > 4 { break }
+        }
+        to += 1
+    }
+    if dots < 2 || head - at > 2_000 { return .None }
+    let first = std.enc.base64_decode_vec(std.text.from_utf8_lossy(text[at..head]), .UrlNoPad) ?? return .None
+    if (std.json.Cursor.new(first).str_or("alg", "") ?? "").is_empty() { .None } else { .Some((at, to)) }
+}
+
+fn key_at(text: [u8], at: u64) -> Option<(u64, u64)> {
+    for (form, least) in KEY_FORMS {
+        if at + form.len() > text.len() || std.text.from_utf8_lossy(text[at..at + form.len()]) != form { continue }
+        let from = at + form.len()
+        let to = from
+        while to < text.len() && (std.text.is_ascii_alnum(text[to]) || text[to] == '_' || text[to] == '-') { to += 1 }
+        if to - from >= least && has_digit(text[from..to]) { return .Some((at, to)) }
+    }
+    .None
+}
+
+// The settings of a project
+
+pub const MOST_HIDDEN: u64 = 100
+
+/// Which project a key is for, and what to hide in its errors.
+pub struct Entrance {
+    project: i64
+    hide: Hide
+}
+
+@derive(sql.Row)
+struct EntranceRow {
+    id: i64
+    hide: str
+    hide_usual: i64
+}
+
+pub fn entrance_of(key: str) -> Option<Entrance> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT id, hide, hide_usual FROM projects WHERE key = $key".query_opt<EntranceRow>()? else { return .None }
+    .Some(Entrance { project: row.id, hide: Hide { usual: row.hide_usual == 1, names: if row.hide.is_empty() { [] } else { row.hide.split("\n") } } })
+}
+
+/// Why these names can't be hidden, or "".
+pub fn refuse_names(names: [str]) -> str {
+    if names.len() > MOST_HIDDEN { return "A project can hide at most $MOST_HIDDEN names of its own" }
+    for name in names { if plain_name(name).is_empty() || name.len() > LONGEST_FIELD || visible(name) != name || name.contains("\t") { return "The name of a field has 1 to $LONGEST_FIELD characters" } }
+    ""
+}
+
+/// Counts for errors from now on. Whether there is such a project.
+pub fn set_hidden(tx: sql.Tx, project: i64, names: [str], usual: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    let plain: Vec<str> = []
+    for name in names { if !plain.contains(plain_name(name)) { plain.push(plain_name(name)) } }
+    let all = std.text.join(plain, "\n")
+    let known: i64 = if usual { 1 } else { 0 }
+    tx.exec(sql"UPDATE projects SET hide = $all, hide_usual = $known WHERE id = $project")? == 1
+}

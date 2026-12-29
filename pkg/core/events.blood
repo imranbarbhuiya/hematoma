@@ -9,8 +9,9 @@ pub const EVENTS: i64 = 100
 pub struct Event {
     id: i64
     at: i64
+    /// The one that speaks for those that were merged.
     issue: i64
-    came_back: i64
+    why: i64
     project: str
     title: str
     level: str
@@ -40,21 +41,22 @@ pub struct EventFilter {
 pub enum EventKind {
     Any
     New
+    /// After it was resolved, or ignored for a while.
     CameBack
+    Spiking
 }
 
-fn add_event(tx: sql.Tx, issue: i64, came_back: bool, now: i64) needs { sql.Db } fails { sql.Error } {
-    let back: i64 = if came_back { 1 } else { 0 }
-    let _ = tx.exec(sql"INSERT INTO events(at, issue, came_back) VALUES($now, $issue, $back)")?
+fn add_event(tx: sql.Tx, issue: i64, why: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO events(at, issue, came_back) VALUES($now, $issue, $why)")?
 }
 
 /// The next ones after this one, the first first.
 pub fn events_after(filter: EventFilter, after: i64, most: i64 = EVENTS) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
     let project = filter.project
     let issue = filter.issue
-    let kind: i64 = match filter.kind { .Any => -1, .New => 0, .CameBack => 1 }
+    let (kind, other): (i64, i64) = match filter.kind { .Any => (-1, -1), .New => (NEW, NEW), .CameBack => (CAME_BACK, WOKE), .Spiking => (SPIKING, SPIKING) }
     let limit = std.num.clamp(most, 1, EVENTS)
-    sql"SELECT e.id, e.at, e.issue, e.came_back, p.name AS project, i.title, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR e.issue = $issue) AND ($kind = -1 OR e.came_back = $kind) ORDER BY e.id LIMIT $limit"
+    sql"SELECT e.id, e.at, i.home AS issue, e.came_back AS why, p.name AS project, i.title, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR i.home = $issue) AND ($kind = -1 OR e.came_back IN ($kind, $other)) ORDER BY e.id LIMIT $limit"
         .query_as<Event>()?
 }
 

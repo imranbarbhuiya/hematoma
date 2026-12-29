@@ -39,8 +39,8 @@ test "every command in the help can be run" {
 }
 
 test "times" {
-    assert read_time("30s")? == 30 * SECOND && read_time("1m")? == 60 * SECOND && read_time("2h")? == 7200 * SECOND
-    for text in ["", "s", "0s", "30", "-1s", "1.5h", "30 m", "1d", "é", "4294967295h", "99999999999999999999s"] { assert (try read_time(text)).is_err() }
+    assert read_time("--for", "30s")? == 30 * SECOND && read_time("--for", "1m")? == 60 * SECOND && read_time("--for", "2h")? == 7200 * SECOND
+    for text in ["", "s", "0s", "30", "-1s", "1.5h", "30 m", "367d", "é", "4294967295h", "99999999999999999999s"] { assert (try read_time("--for", text)).is_err() }
 }
 
 test "a project is found by its name, then by other letters, then by its id" {

@@ -26,6 +26,8 @@ fn count(what: str) -> i64 needs { sql.Db } fails { sql.Error } {
         "chapters" => sql"SELECT COUNT(*) FROM chapters".scalar<i64>()?,
         "notices" => sql"SELECT COUNT(*) FROM notices".scalar<i64>()?,
         "hours" => sql"SELECT COUNT(*) FROM hours".scalar<i64>()?,
+        "seen" => sql"SELECT COUNT(*) FROM seen".scalar<i64>()?,
+        "labels" => sql"SELECT COUNT(*) FROM labels".scalar<i64>()?,
         "gone" => sql"SELECT COUNT(*) FROM gone".scalar<i64>()?,
         "errors" => sql"SELECT COUNT(*) FROM errors".scalar<i64>()?,
         _ => fail sql.Error.Internal,
@@ -201,7 +203,7 @@ test "a resolved issue comes back even if it is only counted" {
         start()?
         let w = Writer.new(0, 1)
         let _ = save(mut w, sample(1))?
-        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
+        let _ = sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 1, .Now, 5)?.is_some() })?
         assert save(mut w, sample(2))? == .CameBack
         assert count("errors")? == 1
         assert save(mut w, sample(3))? == .Counted
@@ -228,7 +230,7 @@ test "too many new kinds of errors become one issue" {
 
 fn is_brought_up_to_date(format: i64) needs { std.sys.Clock } fails { sql.Error, WrongFormat, Damaged, std.json.Bad } {
     provide { sql.sqlite.Memory } {
-        let steps = if format == 3 { SCHEMA.clone() } else { "$SCHEMA;$SINCE_3" }
+        let steps = match format { 3 => SCHEMA.clone(), 4 => "$SCHEMA;$SINCE_3", _ => "$SCHEMA;$SINCE_3;$SINCE_4" }
         sql.exec_script("BEGIN;$steps;PRAGMA user_version = $format;COMMIT")?
         let _ = sql"INSERT INTO projects(name, key, created) VALUES('shop', 'k', 1)".exec()?
         let _ = sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES(1, x'00', 'T', '', '', 'error', 1, 1, 7)".exec()?
@@ -243,9 +245,10 @@ fn is_brought_up_to_date(format: i64) needs { std.sys.Clock } fails { sql.Error,
     }
 }
 
-test "databases of 0.1 and 0.2 are brought up to date" {
+test "databases of 0.1, 0.2 and 0.3 are brought up to date" {
     provide { std.sys.Clock.Fixed } {
         is_brought_up_to_date(3)?
         is_brought_up_to_date(4)?
+        is_brought_up_to_date(5)?
     }
 }

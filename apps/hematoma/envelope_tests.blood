@@ -2,7 +2,7 @@ namespace hematoma.app
 
 fn events(envelope: str) -> Vec<str> fails { Refusal } {
     let found: Vec<str> = []
-    for (from, to) in errors_in(envelope)? { found.push(envelope[from..to].clone()) }
+    for (from, to) in read_envelope(envelope)?.errors { found.push(envelope[from..to].clone()) }
     found
 }
 
@@ -17,7 +17,7 @@ test "takes the errors out of an envelope" {
 
 test "refuses a broken envelope" {
     for bad in ["{}\nnot json\n{}", "{}\n{\"type\":\"event\",\"length\":99}\n{}", "{}\n{\"type\":\"event\",\"length\":18446744073709551615}\n{}", "{}\n{\"type\":\"event\",\"length\":-1}\n{}", "{}\n${"{\"type\":\"event\"}\n{}\n".repeat(11)}"] {
-        assert (try errors_in(bad)).is_err()
+        assert (try read_envelope(bad)).is_err()
     }
 }
 

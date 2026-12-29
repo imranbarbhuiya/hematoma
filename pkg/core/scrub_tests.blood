@@ -1,0 +1,115 @@
+namespace hematoma.core
+
+fn hidden(body: str, move hide: Hide = Hide {}) -> str fails { NotJson } { if scrub(std.bytes.of_str(body), hide)? is .Some(clean) { std.text.from_utf8_lossy(clean) } else { body.clone() } }
+
+/// As a value in an error.
+fn cleaned(text: str) -> str fails { NotJson, std.json.Bad } { std.json.Cursor.new(hidden("{\"message\":${std.json.encode(text)}}")?).field("message")?.as_str()? }
+
+// Put together here, so that nobody takes them for real ones.
+fn jwt() -> str { "${std.enc.base64_str(std.bytes.of_str("{\"alg\":\"HS256\"}"), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str("{\"sub\":\"1\"}"), .UrlNoPad)}.c2lnbmF0dXJl" }
+
+fn token(form: str) -> str { "$form${"a1B2c3D4e5".repeat(5)}" }
+
+test "fields with the name of a secret lose their value, and nothing else changes" {
+    let body = r#"{ "a" : 1,"password":"hunter2", "DB_PASSWORD" : "x\"y","userPassword":12345,"author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"abc","token":512,"cookies":{"a":"b","n":1},"secret":null,"apiKey":""}"#
+    assert hidden(body)? == r#"{ "a" : 1,"password":"[hidden]", "DB_PASSWORD" : "[hidden]","userPassword":"[hidden]","author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"[hidden]","token":512,"cookies":{"a":"[hidden]","n":1},"secret":null,"apiKey":""}"#
+    let clean = r#"{"message":"Unexpected token: foo in password field","max_tokens":4096,"PWD":"/srv/app","token_count":"12","type":"Bearer"}"#
+    assert scrub(std.bytes.of_str(clean), Hide {})?.is_none()
+    assert hidden(r#"{"cvv":123,"x":{"card_number":"1"}}"#)? == r#"{"cvv":"[hidden]","x":{"card_number":"[hidden]"}}"#
+}
+
+test "headers that are sent as pairs" {
+    assert hidden(r#"{"request":{"headers":[["Host","a.example"],["Authorization","Bearer x"],["Cookie",["a=b","c=d"]]]}}"#)? == r#"{"request":{"headers":[["Host","a.example"],["Authorization","[hidden]"],["Cookie",["[hidden]","[hidden]"]]]}}"#
+    // A list of words is not a pair.
+    let words = r#"{"words":["password","is wrong"],"steps":[["token","is","odd"]]}"#
+    assert hidden(words)? == r#"{"words":["password","is wrong"],"steps":[["token","[hidden]","odd"]]}"#
+}
+
+test "sentences stay as they are" {
+    for text in [
+        "Unexpected token: foo", "Invalid password for kim@example.com", "token expired", "the bearer of this letter arrived", "Bearer authentication-is-required-here", "basic understanding", "Basic auth failed",
+        "a=b", "x > y ? password : token", "see https://example.com/a?next=/login&page=2", "https://example.com:8080/a@b", "ghp_short", "eyJ is how they begin", "eyJhbGci.x.y", "git@github.com:a/b.git",
+        "\"password\" is required", "password=", "-----BEGIN CERTIFICATE-----", "task-basic", "sk_live_keys_are_read_from_the_vault", "2026-12-29 10:00:00.123456789", "4111 1111 1111 1112",
+        "order 4111111111111111000", "id-4111111111111111", "a4111111111111111", "1.4111111111111111", "1735468800000000", "9007199254740991",
+    ] { assert cleaned(text)? == text }
+}
+
+test "what proves by its form that it is a secret" {
+    assert cleaned("paid with 4111 1111 1111 1111.")? == "paid with [hidden]."
+    assert cleaned("5555-5555-5555-4444,378282246310005")? == "[hidden],[hidden]"
+    assert cleaned("30569309025904")? == "[hidden]"
+    assert cleaned("sent ${jwt()}, refused")? == "sent [hidden], refused"
+    for form in ["ghp_", "github_pat_", "glpat-", "sk_live_", "rk_live_", "whsec_", "npm_", "xoxb-", "sk-ant-", "sk-proj-", "hma_", "hmc_", "AIza"] { assert cleaned("key '${token(form)}' is over")? == "key '[hidden]' is over" }
+    assert cleaned("Authorization: Bearer ${token("")}")? == "Authorization: Bearer [hidden]" && cleaned("BASIC ${std.enc.base64_str(std.bytes.of_str("kim:pw"), .Standard)}")? == "BASIC [hidden]"
+    assert cleaned("postgres://app:s3cret@db.internal:5432/shop?a=1")? == "postgres://app:[hidden]@db.internal:5432/shop?a=1"
+    assert cleaned("GET /reset?user=7&token=abc-1&next=/a password=1")? == "GET /reset?user=7&token=[hidden]&next=/a password=1"
+    assert cleaned("password=a%20b&user=kim")? == "password=[hidden]&user=kim"
+    assert cleaned("-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\nand")? == "-----BEGIN RSA PRIVATE KEY-----[hidden]-----END RSA PRIVATE KEY-----\nand"
+    assert cleaned("-----BEGIN PRIVATE KEY-----\nMIIB")? == "-----BEGIN PRIVATE KEY-----[hidden]"
+}
+
+test "JSON inside of a text, also when it is cut off" {
+    assert cleaned(r#"{"user":"kim","password" : "a\"b","cvv":123,"n":4}"#)? == r#"{"user":"kim","password" : "[hidden]","cvv":[hidden],"n":4}"#
+    assert cleaned(r#"{"user":"kim","password":"hunt"#)? == r#"{"user":"kim","password":"[hidden]"#
+    assert cleaned(r#"{"token":null,"token":""}"#)? == r#"{"token":null,"token":""}"#
+}
+
+test "an & that is written as a number does not hide a secret from us" { assert hidden(r#"{"url":"\/a?b=1\u0026token=abc"}"#)? == r#"{"url":"/a?b=1&token=[hidden]"}"# }
+
+test "people are still found, unless the project says otherwise" {
+    let body = r#"{"user":{"id":"4111111111111111","email":"kim@example.com","password":"x"},"extra":{"id":"4111111111111111"},"iban":"DE1","number":7}"#
+    assert hidden(body)? == r#"{"user":{"id":"4111111111111111","email":"kim@example.com","password":"[hidden]"},"extra":{"id":"[hidden]"},"iban":"DE1","number":7}"#
+    assert hidden(body, Hide { names: ["iban", "email", "number"] })?.contains(r#""email":"[hidden]","password":"[hidden]"},"extra":{"id":"[hidden]"},"iban":"[hidden]","number":"[hidden]"}"#)
+    assert hidden(body, Hide { usual: false, names: ["iban"] })? == body.replace("DE1", "[hidden]")
+}
+
+test "what is not whole JSON is refused" {
+    for bad in ["{\"password\":\"x", "{\"a\":1", "{]", "}", "[1}", "\"\\"] { assert (try hidden(bad)).is_err() }
+    assert (try hidden("[".repeat(200))).is_err()
+    assert hidden("${"[".repeat(127)}${"]".repeat(127)}")?.len() == 254
+}
+
+/// Any JSON, made from a number.
+fn invent(mut r: u64, depth: u64) -> str {
+    r = (r % 4_294_967_296) * 1_103_515_245 + 12_345
+    let texts = ["x", "a\"b\\", "é😀\n", "password=1&b=2", "4111 1111 1111 1111", "{\"token\":\"q\"}", "\\\"", "ghp_", "://a:b@c", "Bearer ", "\u{1}"]
+    let names = ["password", "a", "user", "token", "é", "\"", "cookies", "id"]
+    let pick = r / 7 % 10
+    if depth > 5 || pick < 4 { return std.json.encode(texts[r / 91 % texts.len()]) }
+    if pick == 4 { return ["-1.5e3", "0", "true", "null", "4111111111111111"][r / 91 % 5].clone() }
+    let out = if pick < 8 { "{" } else { "[ " }
+    for i in 0..r / 91 % 4 {
+        if i > 0 { out.push(" ,") }
+        if pick < 8 { out.push("${std.json.encode(names[(r / 1_000 + i) % names.len()])}: ") }
+        r += i + 1
+        out.push(invent(mut r, depth + 1))
+    }
+    out.push(if pick < 8 { "}" } else { "]" })
+    out
+}
+
+test "whatever is sent, it stays JSON, and hiding a second time finds nothing" {
+    for seed in 1u64..3_000 {
+        let r = seed * 7_919
+        let body = invent(mut r, 0)
+        let clean = hidden(body)?
+        let all = std.json.Cursor.new(clean)
+        all.skip_value()?
+        assert all.at_end()
+        assert hidden(clean)? == clean
+    }
+}
+
+test "a secret reaches neither the title nor the list of people" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        assert sql.tx_write({ mut tx: sql.Tx => set_hidden(tx, 1, ["E-Mail", "email", "x y"], true)? && !set_hidden(tx, 9, [], true)? })?
+        let .Some(entrance) = entrance_of("shop")? else { fail sql.Error.Internal }
+        assert entrance.project == 1 && entrance.hide.names == ["email", "xy"] && entrance.hide.usual
+        let body = scrub(std.bytes.of_str(r#"{"message":"login of mongodb://a:pw@host failed","user":{"email":"kim@example.com","id":7}}"#), entrance.hide)? ?? []
+        let report = read_report(body)?
+        assert report.title == "login of mongodb://a:[hidden]@host failed" && report.people == ["7"]
+        assert refuse_names(["a", "é"]).is_empty() && !refuse_names(["-_"]).is_empty() && !refuse_names(["a\nb"]).is_empty() && !refuse_names(["x".repeat(65)]).is_empty()
+        assert entrance_of("nobody")?.is_none()
+    }
+}

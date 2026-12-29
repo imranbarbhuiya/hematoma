@@ -22,19 +22,20 @@ const TOOLS: str = r##"[
 {"name":"list_projects","title":"List projects","description":"The apps that send errors here, with the DSN for a Sentry SDK, the key for the plain JSON API, and the repository.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"create_project","title":"Create a project","description":"Adds an app and returns its DSN. If there is a project of this name already, returns that one.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Name of the app"},"repo":{"type":"string","description":"Its repository, as owner/name or the address that git remote shows"}},"required":["name"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"source_map_key","title":"Get the key for source maps","description":"The environment variables with which a build uploads its source maps. Makes the key if the project has none yet. It is a secret.","inputSchema":{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project"}},"required":["project"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-{"name":"list_issues","title":"List issues","description":"The issues with the latest errors first, 50 at a time.","inputSchema":{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"},"words":{"type":"string","description":"Only issues with these words in the title, message or place"},"resolved":{"type":"boolean","description":"true for the resolved ones instead of the open ones"},"before":{"type":"integer","description":"For the next page: last_seen of the last issue"},"before_id":{"type":"integer","description":"For the next page: id of the last issue"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"list_issues","title":"List issues","description":"The issues with the latest errors first, 50 at a time.","inputSchema":{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"},"words":{"type":"string","description":"Only issues with these words in the title, message or place"},"state":{"type":"string","enum":["open","resolved","ignored"],"description":"Which ones. Without it, the open ones"},"environment":{"type":"string","description":"Only issues with errors from this environment, such as production"},"release":{"type":"string","description":"Only issues with errors from this release"},"before":{"type":"integer","description":"For the next page: last_seen of the last issue"},"before_id":{"type":"integer","description":"For the next page: id of the last issue"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"get_issue","title":"Read an issue","description":"An issue and its newest error: the stack with source lines, the release, the request, what happened just before, and tags.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"}},"required":["issue"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"get_error","title":"Read one error","description":"One error of an issue. With raw, all of it as JSON, exactly as it was sent: also the person, headers and variables, so ask for that only if you need it.","inputSchema":{"type":"object","properties":{"error":{"type":"integer","description":"Id of the error"},"raw":{"type":"boolean"}},"required":["error"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"find_errors","title":"Find the errors of a person","description":"The errors of one person, by their exact id or email address, or the one error with this id of its SDK.","inputSchema":{"type":"object","properties":{"who":{"type":"string"},"before":{"type":"integer","description":"For the next page: id of the last error"}},"required":["who"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
-{"name":"resolve_issue","title":"Resolve an issue","description":"Call it once the fix is released. The next error like it opens the issue again and sends issue.came_back.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-{"name":"reopen_issue","title":"Reopen an issue","description":"Opens a resolved issue again.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-{"name":"add_alert","title":"Add an alert","description":"Sends a message to a webhook address of Slack or Discord, or any address that takes JSON, when an issue is new or comes back. It sends a test right away. Only add an address that the user gave you.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"}},"required":["url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}
+{"name":"resolve_issue","title":"Resolve an issue","description":"Call it once the cause is fixed. Hematoma opens it again and sends issue.came_back if it still happens in a release that has the fix. Errors of older releases, which run on for a while after a deploy, don't open it.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"},"in":{"type":"string","description":"Where the fix is: the name of a release, or \"next\" if it is not released yet, or \"now\" if any new error should open the issue again. Without it, Hematoma decides by the releases it knows"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+{"name":"reopen_issue","title":"Reopen an issue","description":"Opens an issue again that is resolved or ignored.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+{"name":"ignore_issue","title":"Ignore an issue for a while","description":"Takes an issue that nobody can fix now out of the list, without alerts and events, until the time or the number of errors is reached. Only do it if the user agrees.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"},"hours":{"type":"integer","description":"For this many hours, at most 168"},"count":{"type":"integer","description":"Or until this many more errors came, at most 10000"}},"required":["issue"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+{"name":"add_alert","title":"Add an alert","description":"Sends a message to a webhook address of Slack or Discord, or any address that takes JSON, when an issue is new, comes back, or has many more errors than usual. It sends a test right away. Only add an address that the user gave you.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"}},"required":["url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}
 ]"##
 
 const EVENT_INPUT: str = r##"{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"},"issue":{"type":"integer","description":"Only this issue"}}}"##
 const EVENT_PAYLOAD: str = r##"{"type":"object","properties":{"issue":{"type":"integer","description":"For get_issue"},"project":{"type":"string"},"title":{"type":"string","description":"The kind of error, such as TypeError"},"level":{"type":"string"},"link":{"type":"string"}}}"##
 
-fn events_list() -> str { "[${event_type(NEW, "New issue", "An app sent an error of a kind that was not seen before")},${event_type(CAME_BACK, "Issue came back", "A resolved issue has a new error, so its fix did not hold")}]" }
+fn events_list() -> str { "[${event_type(NEW, "New issue", "An app sent an error of a kind that was not seen before")},${event_type(CAME_BACK, "Issue came back", "A resolved issue has a new error, so its fix did not hold, or the time for which it was ignored is over")},${event_type(SPIKING, "Many more errors than usual", "An issue has at least ten times as many errors in this hour as it had in an hour of the last week")}]" }
 
 fn event_type(name: str, title: str, what: str) -> str { "{\"name\":\"$name\",\"title\":\"$title\",\"description\":\"$what\",\"delivery\":[\"push\",\"poll\"],\"inputSchema\":$EVENT_INPUT,\"payloadSchema\":$EVENT_PAYLOAD}" }
 
@@ -175,7 +176,10 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
         "list_issues" => {
             let filter = hematoma.core.IssueFilter {
                 project,
-                resolved: given.bool_or("resolved", false) ?? false,
+                state: state_named(if given.bool_or("resolved", false) ?? false { "resolved" } else { given.str_or("state", "") ?? "" }) ?? return wrong(id, "The states are open, resolved and ignored"),
+                environment: given.str_or("environment", "") ?? "",
+                release: given.str_or("release", "") ?? "",
+                now: now_ms(),
                 words: given.str_or("words", "") ?? "",
                 before: given.i64_or("before", 0) ?? 0,
                 before_id: given.i64_or("before_id", 0) ?? 0,
@@ -190,7 +194,12 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
             .Reply(tool_result(id, as_data(text ?? return wrong(id, "There is no error $error"))))
         },
         "find_errors" => .Reply(tool_result(id, as_data(std.json.encode(hematoma.core.find_errors(given.str_or("who", "") ?? "", given.i64_or("before", 0) ?? 0)?)))),
-        "resolve_issue" | "reopen_issue" => .Tool { call: id.clone(), change: .Resolve { issue, resolved: name == "resolve_issue" } },
+        "resolve_issue" => .Tool { call: id.clone(), change: .Resolve { issue, fix: fix_named(given.str_or("in", "") ?? "") } },
+        "reopen_issue" => .Tool { call: id.clone(), change: .Reopen(issue) },
+        "ignore_issue" => match ignoring(issue, whole(given, "hours") * 60, whole(given, "count"), call.agent == 0, now_ms()) {
+            .Ok(change) => .Tool { call: id.clone(), change },
+            .Err(why) => wrong(id, why),
+        },
         "add_alert" => {
             let url = (given.str_or("url", "") ?? "").trim().clone()
             let why = refuse_address(url)
@@ -230,7 +239,7 @@ fn project_named(name: str) -> i64 needs { sql.Db } fails { sql.Error, Unfit } {
 /// What a request asks to hear, if it is right.
 fn wanted(call: Call) -> Result<(hematoma.core.EventFilter, i64, bool), http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let name = call.params.str_or("name", "") ?? ""
-    if name.is_empty() || event_kind(name).is_none() { return .Err(rpc_error(200, call.id, NOT_FOUND, "The events are $NEW and $CAME_BACK", "{\"kind\":\"event\"}")) }
+    if name.is_empty() || event_kind(name).is_none() { return .Err(rpc_error(200, call.id, NOT_FOUND, "The events are $NEW, $CAME_BACK and $SPIKING", "{\"kind\":\"event\"}")) }
     let given = child(call.params, "arguments")
     let project: i64 = 0
     if !raw_of(given, "project").is_empty() { project = project_from(given)? catch { Unfit { why } => return .Err(rpc_error(200, call.id, BAD_PARAMS, why)), _ => ? } }

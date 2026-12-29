@@ -44,8 +44,11 @@ fn upload_maps(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Cl
             let slug = req.param(0) ?? ""
             .Reply(http.Response.json(200, Organization { id: "1", slug: slug.clone(), name: slug }))
         },
-        // Hematoma knows a release only from its errors, so there is nothing to do.
-        RELEASE => .Reply(http.Response.bytes(200, std.bytes.of_str("{\"version\":\"\",\"projects\":[]}")).with_content_type("application/json")),
+        // Of a release only its name counts.
+        RELEASE => {
+            let name = req.param(1) ?? field(req, "version")
+            .Change(.SeeRelease { project, release: name.clone(), environment: "", answer: http.Response.bytes(200, std.bytes.of_str("{\"version\":${std.json.encode(name)},\"projects\":[]}")).with_content_type("application/json") })
+        },
         UPLOAD_OPTIONS => .Reply(http.Response.json(200, UploadOptions {
             url: "${own_address(req)}/api/0/organizations/${req.param(0) ?? ""}/chunk-upload/",
             chunkSize: hematoma.core.CHUNK,

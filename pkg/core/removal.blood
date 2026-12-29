@@ -12,12 +12,20 @@ struct Sweep {
     chapter: i64 = 0
 }
 
-/// Whether there is such an issue.
+@derive(sql.Row, Copy)
+struct One { id: i64 }
+
+/// With all that were merged into it. Whether there is such an issue.
 pub fn Writer.delete_issue(mut w: Writer, tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if tx.exec(sql"DELETE FROM issues WHERE id = $issue")? == 0 { return false }
-    let _ = tx.exec(sql"INSERT INTO gone(issue) VALUES($issue)")?
-    forget_issue(tx, issue)?
-    let _ = w.take(issue)
+    let all = tx.query_as<One>(sql"SELECT id FROM issues WHERE id = $issue OR home = $issue")?
+    for one in all {
+        let id = one.id
+        let _ = tx.exec(sql"DELETE FROM issues WHERE id = $id")?
+        let _ = tx.exec(sql"INSERT INTO gone(issue) VALUES($id)")?
+        forget_issue(tx, id)?
+        let _ = w.take(id)
+    }
+    if all.is_empty() { return false }
     w.sweep.due = true
     true
 }
@@ -29,6 +37,8 @@ pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> bool ne
     let _ = tx.exec(sql"DELETE FROM hours WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM events WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM seen WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM labels WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM issues WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM alerts WHERE project = $project")?
     w.forget()
@@ -40,6 +50,7 @@ fn forget_issue(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM hours WHERE issue = $issue")?
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $issue")?
     let _ = tx.exec(sql"DELETE FROM events WHERE issue = $issue")?
+    let _ = tx.exec(sql"DELETE FROM seen WHERE issue = $issue")?
 }
 
 /// Looks for old errors again, from the start.
@@ -87,13 +98,27 @@ pub fn Writer.sweep_once(mut w: Writer, tx: sql.Tx, now: i64) needs { sql.Db } f
         if newest >= oldest { continue }
         let _ = w.take(issue)
         remove_chapter(tx, chapter, end)?
-        if tx.scalar_opt<i64>(sql"SELECT id FROM errors WHERE issue = $issue LIMIT 1")?.is_none() {
-            let _ = tx.exec(sql"DELETE FROM issues WHERE id = $issue")?
-            forget_issue(tx, issue)?
-        }
+        forget_empty(tx, issue)?
         return
     }
     if chapters.len() < LOOK.to_u64() { w.sweep.due = false }
+}
+
+/// An issue goes with its last error. One that was merged stays until all of them are empty, because it knows which
+/// new errors belong to them.
+fn forget_empty(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = home_of(tx, issue)? else { return }
+    let id = home.id
+    let all = tx.query_as<One>(sql"SELECT id FROM issues WHERE home = $id")?
+    for one in all {
+        let member = one.id
+        if tx.scalar_opt<i64>(sql"SELECT id FROM errors WHERE issue = $member LIMIT 1")?.is_some() { return }
+    }
+    for one in all {
+        let member = one.id
+        let _ = tx.exec(sql"DELETE FROM issues WHERE id = $member")?
+        forget_issue(tx, member)?
+    }
 }
 
 /// The error after its last one.

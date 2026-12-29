@@ -14,6 +14,7 @@ pub struct Project {
     repo: str
 }
 
+/// With what was merged into it in its numbers.
 @derive(sql.Row, std.Json)
 pub struct Issue {
     id: i64
@@ -28,7 +29,28 @@ pub struct Issue {
     /// Of these, the ones that were only counted.
     skipped: i64
     resolved: Option<i64>
+    /// Which errors open it again: any (0), those from `fixed_in` on (1), or after it (2).
+    fixed: i64
+    fixed_in: Option<str>
     came_back: Option<i64>
+    ignored: Option<i64>
+    ignored_until: Option<i64>
+    /// The number of errors with which it is no longer ignored.
+    ignored_count: Option<i64>
+    /// When it last had many more errors than usual.
+    spiked: Option<i64>
+    /// How many others were merged into it.
+    merged: i64
+}
+
+/// One that was merged into another.
+@derive(sql.Row, std.Json)
+pub struct Part {
+    id: i64
+    title: str
+    message: str
+    place: str
+    count: i64
 }
 
 @derive(sql.Row, Copy, std.Json)
@@ -43,6 +65,9 @@ pub struct Watched {
     /// Only the hours that had an error.
     hours: Vec<Hour>
     newest: Option<i64>
+    parts: Vec<Part>
+    releases: Vec<Seen>
+    environments: Vec<Seen>
 }
 
 @derive(std.Json)
@@ -51,11 +76,22 @@ pub struct IssuePage {
     more: bool
 }
 
+@derive(Copy, Eq)
+pub enum State {
+    Open
+    Resolved
+    Ignored
+}
+
 /// Zero and "" mean any.
 pub struct IssueFilter {
     project: i64 = 0
-    resolved: bool = false
+    state: State = .Open
     words: str = ""
+    environment: str = ""
+    release: str = ""
+    /// For those that are ignored until a time.
+    now: i64 = 0
     before: i64 = 0
     before_id: i64 = 0
 }
@@ -64,37 +100,39 @@ pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, name, key, created, upload, repo FROM projects ORDER BY name, id".query_as<Project>()?
 }
 
-pub fn project_of(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id FROM projects WHERE key = $key".scalar_opt<i64>()?
-}
-
 /// The latest first.
 pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sql.Error } {
     let project = filter.project
     let words = filter.words.trim()
     let before = if filter.before == 0 { std.i64.MAX } else { filter.before }
     let before_id = filter.before_id
-    let resolved: i64 = if filter.resolved { 1 } else { 0 }
+    let state: i64 = match filter.state { .Open => 0, .Resolved => 1, .Ignored => 2 }
+    let environment = filter.environment
+    let release = filter.release
+    let now = filter.now
     let limit = PAGE + 1
-    let found = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, skipped, resolved, came_back FROM issues WHERE ($project = 0 OR project = $project) AND (resolved IS NOT NULL) = $resolved AND ($words = '' OR instr(lower(title || ' ' || message || ' ' || place), lower($words)) > 0) AND (last_seen < $before OR (last_seen = $before AND id < $before_id)) ORDER BY last_seen DESC, id DESC LIMIT $limit"
+    let found = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged FROM issues i WHERE i.home = i.id AND ($project = 0 OR i.project = $project) AND CASE WHEN i.resolved IS NOT NULL THEN 1 WHEN i.ignored IS NOT NULL AND (i.ignored_until IS NULL OR i.ignored_until > $now) THEN 2 ELSE 0 END = $state AND ($words = '' OR EXISTS (SELECT 1 FROM issues c WHERE c.home = i.id AND instr(lower(c.title || ' ' || c.message || ' ' || c.place), lower($words)) > 0)) AND ($environment = '' OR i.id IN (SELECT c.home FROM labels l JOIN seen s ON s.environment = l.id JOIN issues c ON c.id = s.issue WHERE l.name = $environment)) AND ($release = '' OR i.id IN (SELECT c.home FROM labels l JOIN seen s ON s.release = l.id JOIN issues c ON c.id = s.issue WHERE l.name = $release)) AND (i.last_seen < $before OR (i.last_seen = $before AND i.id < $before_id)) ORDER BY i.last_seen DESC, i.id DESC LIMIT $limit"
         .query_as<Issue>()?
     let more = found.len() > PAGE.to_u64()
     if more { found.truncate(PAGE.to_u64()) }
     IssuePage { issues: found, more }
 }
 
+/// One that was merged answers as the one it was merged into.
 pub fn read_issue(id: i64, since: i64) -> Option<Watched> needs { sql.Db } fails { sql.Error } {
-    let .Some(issue) = sql"SELECT id, project, title, message, place, level, first_seen, last_seen, count, skipped, resolved, came_back FROM issues WHERE id = $id".query_opt<Issue>()? else { return .None }
-    .Some(Watched { hours: hours_of(id, since)?, newest: newest_error(id)?, issue })
+    let .Some(issue) = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged FROM issues i WHERE i.id = (SELECT home FROM issues WHERE id = $id)".query_opt<Issue>()? else { return .None }
+    let home = issue.id
+    let parts = if issue.merged == 0 { [] } else { sql"SELECT id, title, message, place, count FROM issues WHERE home = $home AND id != $home ORDER BY id".query_as<Part>()? }
+    .Some(Watched { hours: hours_of(home, since)?, newest: newest_error(home)?, parts, releases: seen_releases(home)?, environments: seen_environments(home)?, issue })
 }
 
 fn hours_of(issue: i64, since: i64) -> Vec<Hour> needs { sql.Db } fails { sql.Error } {
     let from = since / HOUR
-    sql"SELECT hour, count FROM hours WHERE issue = $issue AND hour >= $from ORDER BY hour".query_as<Hour>()?
+    sql"SELECT hour, SUM(count) AS count FROM hours WHERE issue IN (SELECT id FROM issues WHERE home = $issue) AND hour >= $from GROUP BY hour ORDER BY hour".query_as<Hour>()?
 }
 
 /// One error of an issue, and the ones next to it.
-@derive(sql.Row, Copy, std.Json)
+@derive(Copy, std.Json)
 pub struct ErrorInfo {
     id: i64
     issue: i64
@@ -104,13 +142,23 @@ pub struct ErrorInfo {
     older: Option<i64>
 }
 
+@derive(sql.Row, Copy)
+struct Whose {
+    issue: i64
+    project: i64
+    at: i64
+}
+
 pub fn error_info(id: i64) -> Option<ErrorInfo> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, issue, (SELECT project FROM issues p WHERE p.id = e.issue) AS project, at, (SELECT MIN(n.id) FROM errors n WHERE n.issue = e.issue AND n.id > e.id) AS newer, (SELECT MAX(o.id) FROM errors o WHERE o.issue = e.issue AND o.id < e.id) AS older FROM errors e WHERE id = $id AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue)"
-        .query_opt<ErrorInfo>()?
+    let .Some(found) = sql"SELECT i.home AS issue, i.project, e.at FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id = $id".query_opt<Whose>()? else { return .None }
+    let home = found.issue
+    let newer = sql"SELECT next FROM (SELECT (SELECT MIN(e.id) FROM errors e WHERE e.issue = i.id AND e.id > $id) AS next FROM issues i WHERE i.home = $home) WHERE next IS NOT NULL ORDER BY next LIMIT 1".scalar_opt<i64>()?
+    let older = sql"SELECT next FROM (SELECT (SELECT MAX(e.id) FROM errors e WHERE e.issue = i.id AND e.id < $id) AS next FROM issues i WHERE i.home = $home) WHERE next IS NOT NULL ORDER BY next DESC LIMIT 1".scalar_opt<i64>()?
+    .Some(ErrorInfo { id, issue: home, project: found.project, at: found.at, newer, older })
 }
 
 fn newest_error(issue: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id FROM errors WHERE issue = $issue ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
+    sql"SELECT newest FROM (SELECT (SELECT MAX(e.id) FROM errors e WHERE e.issue = i.id) AS newest FROM issues i WHERE i.home = $issue) WHERE newest IS NOT NULL ORDER BY newest DESC LIMIT 1".scalar_opt<i64>()?
 }
 
 @derive(sql.Row, std.Json)
@@ -138,14 +186,14 @@ pub fn find_errors(what: str, before: i64) -> HitPage needs { sql.Db } fails { s
     let limit = PAGE + 1
     let errors: Vec<Hit> = []
     if before == 0 && uuid_of(name) is .Some(uuid) {
-        errors = sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.uuid = $uuid".query_as<Hit>()?
+        errors = sql"SELECT e.id, i.home AS issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.uuid = $uuid".query_as<Hit>()?
     }
     // Step by step, because errors of an issue that is still being deleted don't count.
     while errors.len() < limit.to_u64() {
         let ids = sql"SELECT error FROM people WHERE name = $name AND error < $under ORDER BY error DESC LIMIT $limit".query_as<Step>()?
         if ids.is_empty() { break }
         let last = ids[ids.len() - 1].error
-        for hit in sql"SELECT e.id, e.issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id IN (SELECT error FROM people WHERE name = $name AND error < $under AND error >= $last) ORDER BY e.id DESC".query_as<Hit>()? { errors.push(hit.clone()) }
+        for hit in sql"SELECT e.id, i.home AS issue, e.at, i.title, i.message FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id IN (SELECT error FROM people WHERE name = $name AND error < $under AND error >= $last) ORDER BY e.id DESC".query_as<Hit>()? { errors.push(hit.clone()) }
         under = last
     }
     let more = errors.len() > PAGE.to_u64()
@@ -175,10 +223,4 @@ pub fn set_repo(tx: sql.Tx, project: i64, repo: str, keep: bool = false) -> bool
 pub fn set_upload_key(tx: sql.Tx, project: i64, key: str, keep: bool) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let kept: i64 = if keep { 1 } else { 0 }
     tx.scalar_opt<str>(sql"UPDATE projects SET upload = CASE WHEN $kept = 1 THEN COALESCE(upload, $key) ELSE $key END WHERE id = $project RETURNING upload")?
-}
-
-/// Whether there is such an issue.
-pub fn set_resolved(tx: sql.Tx, issue: i64, resolved: bool, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let at: Option<i64> = if resolved { .Some(now) } else { .None }
-    tx.exec(sql"UPDATE issues SET resolved = $at, came_back = NULL WHERE id = $issue")? == 1
 }

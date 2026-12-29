@@ -26,7 +26,7 @@ test "tells about new issues and those that came back, once" {
         // Not before the gap is over, and only to the one that watches this project.
         assert next_message(GATHER - 1)?.is_none() && next_time()? == .Some(GATHER)
         let first = message(GATHER)?
-        assert first.alert == 1 && !first.trial && first.issues == 1 && first.news[0].count == 3 && first.news[0].came_back == 0
+        assert first.alert == 1 && !first.trial && first.issues == 1 && first.news[0].count == 3 && first.news[0].why == 0
         assert first.news[0].project == "shop"
         // What happens while it is being sent is in the next one.
         let _ = save(mut w, sample(10, "RangeError"))?
@@ -37,9 +37,9 @@ test "tells about new issues and those that came back, once" {
         let second = message(GATHER)?
         assert second.trial && second.issues == 1 && second.news[0].title == "RangeError"
         message_sent(second, 2 * GATHER)?
-        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
+        let _ = sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 1, .Now, 5)?.is_some() })?
         let _ = save(mut w, sample(11))?
-        assert message(std.i64.MAX)?.news[0].came_back == 1
+        assert message(std.i64.MAX)?.news[0].why == 1
     }
 }
 
@@ -49,10 +49,10 @@ test "an issue that came back before anybody heard of it is new" {
         let w = Writer.new()
         assert watch(1)?
         let _ = save(mut w, sample(1))?
-        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 5)? })?
+        let _ = sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 1, .Now, 5)?.is_some() })?
         let _ = save(mut w, sample(2))?
         let first = message(0)?
-        assert first.issues == 1 && first.news[0].came_back == 0
+        assert first.issues == 1 && first.news[0].why == 0
     }
 }
 

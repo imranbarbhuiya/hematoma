@@ -1,7 +1,7 @@
 namespace hematoma.app
 
-fn news(title: str, message: str = "", came_back: i64 = 0) -> hematoma.core.News {
-    hematoma.core.News { issue: 7, came_back, project: "shop", title: title.clone(), message: message.clone(), place: "pay in /app/pay.js", count: 1 }
+fn news(title: str, message: str = "", why: i64 = hematoma.core.NEW) -> hematoma.core.News {
+    hematoma.core.News { issue: 7, why, project: "shop", title: title.clone(), message: message.clone(), place: "pay in /app/pay.js", count: 1, hour: 500 }
 }
 
 fn message_to(url: str, move about: Vec<hematoma.core.News>, issues: i64 = 1) -> hematoma.core.Message {
@@ -63,4 +63,12 @@ test "the first issue is always named, whatever its letters" {
             assert text.contains("slack") || letters(text) < 2_000 || letter == "&"
         }
     }
+}
+
+test "a message says why the issue needs a look" {
+    for (why, words) in [(hematoma.core.SPIKING, "**Many more than usual, 500 in an hour, in shop**"), (hematoma.core.WOKE, "**Still there, and no longer ignored, in shop**")] {
+        let text = chat_text(message_to("https://discord.com/x", move [news("Oops", "", why)]), "**", false)
+        assert text.starts_with(words)
+    }
+    assert body_for(message_to("http://localhost:9/x", move [news("Oops", "", hematoma.core.SPIKING)])).contains("\"kind\":\"spiking\"")
 }

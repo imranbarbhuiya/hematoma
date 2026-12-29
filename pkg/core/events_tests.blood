@@ -13,12 +13,12 @@ test "an event for what is new and what came back, and for nothing else" {
         assert last_event()? == 0
         for n in 0..3 { let _ = save(mut w, sample(n), 5)? }
         let _ = save(mut w, sample(10, "RangeError"), 6, 2)?
-        let _ = sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 1, true, 7)? })?
+        let _ = sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 1, .Now, 7)?.is_some() })?
         for n in 20..23 { let _ = save(mut w, sample(n), 8)? }
         let all = events_after(EventFilter {}, 0)?
         assert all.len() == 3 && last_event()? == 3
-        assert all[0].project == "shop" && all[0].title == "TypeError" && all[0].came_back == 0 && all[0].at == 5
-        assert all[1].project == "billing" && all[2].issue == 1 && all[2].came_back == 1
+        assert all[0].project == "shop" && all[0].title == "TypeError" && all[0].why == 0 && all[0].at == 5
+        assert all[1].project == "billing" && all[2].issue == 1 && all[2].why == 1
         assert ids(EventFilter { project: 1 })? == [1, 3]
         assert ids(EventFilter { issue: 2 })? == [2]
         assert ids(EventFilter { kind: .New })? == [1, 2]
@@ -44,7 +44,7 @@ test "a deleted issue takes its events along, and their ids are not used again" 
     }
 }
 
-fn event(title: str, level: str = "error") -> Event { Event { id: 1, at: 0, issue: 1, came_back: 0, project: "shop", title: title.clone(), level: level.clone() } }
+fn event(title: str, level: str = "error") -> Event { Event { id: 1, at: 0, issue: 1, why: 0, project: "shop", title: title.clone(), level: level.clone() } }
 
 test "an event names the kind of error, and never what a stranger can say in a sentence" {
     for name in ["TypeError", "std::io::Error", "java.lang.NullPointerException", "$$Oops_2"] { assert event(name).kind() == name }

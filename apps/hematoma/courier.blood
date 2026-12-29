@@ -133,7 +133,7 @@ struct NewsJson {
 struct Plain {
     text: str
     trial: bool
-    /// All that are new or came back. `issues` has the latest of them.
+    /// All there are. `issues` has the latest of them.
     total: i64
     issues: Vec<NewsJson>
 }
@@ -163,7 +163,7 @@ fn body_for(message: hematoma.core.Message) -> str {
     for news in message.news {
         issues.push(NewsJson {
             id: news.issue,
-            kind: if news.came_back == 1 { "came_back" } else { "new" },
+            kind: match news.why { hematoma.core.NEW => "new", hematoma.core.SPIKING => "spiking", _ => "came_back" },
             project: news.project.clone(),
             title: news.title.clone(),
             message: news.message.clone(),
@@ -181,10 +181,10 @@ fn link_to(message: hematoma.core.Message, issue: i64) -> str { if message.home.
 /// Strangers wrote the errors. Between code marks nothing of theirs is a link or a mention.
 fn chat_text(message: hematoma.core.Message, bold: str, slack: bool) -> str {
     if message.news.is_empty() { return "${bold}Hematoma${bold}: alerts arrive here. ${message.home}" }
-    let out = if message.issues == 1 { "" } else { "${bold}${message.issues} issues are new or came back${bold}\n" }
+    let out = if message.issues == 1 { "" } else { "${bold}${message.issues} issues need a look${bold}\n" }
     let named: i64 = 0
     for news in message.news {
-        let what = if news.came_back == 1 { "It came back in" } else { "New in" }
+        let what = match news.why { hematoma.core.NEW => "New in", hematoma.core.SPIKING => "Many more than usual, ${news.hour} in an hour, in", hematoma.core.WOKE => "Still there, and no longer ignored, in", _ => "It came back in" }
         let said = if news.message.is_empty() { "" } else { ": ${news.message}" }
         let place = if news.place.is_empty() { "" } else { "\n${harmless(news.place, 120)}" }
         let code = "${harmless(news.title, 120)}${harmless(said, 280)}$place"

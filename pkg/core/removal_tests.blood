@@ -14,7 +14,7 @@ fn sweep(mut w: Writer, now: i64 = 0) -> i64 needs { sql.Db } fails { sql.Error 
 
 fn assert_empty(tables: [str]) needs { sql.Db } fails { sql.Error } { for name in tables { assert count(name)? == 0 } }
 
-const ALL: [str; 9] = ["issues", "errors", "chapters", "packs", "loose", "people", "hours", "notices", "gone"]
+const ALL: [str; 10] = ["seen", "issues", "errors", "chapters", "packs", "loose", "people", "hours", "notices", "gone"]
 
 test "a deleted issue leaves nothing behind, and the others stay" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {

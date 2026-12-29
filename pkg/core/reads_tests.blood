@@ -17,9 +17,9 @@ test "lists, filters and pages issues" {
         assert list_issues(.{ words: "kind_5" })?.issues.len() == 11
         assert list_issues(.{ words: "100%" })?.issues.is_empty()
         assert list_issues(.{ project: 2 })?.issues.is_empty()
-        assert sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, last.id, true, 5)? })?
-        assert list_issues(.{ resolved: true })?.issues.len() == 1
-        assert !sql.tx_write({ mut tx: sql.Tx => set_resolved(tx, 999, true, 5)? })?
+        assert sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, last.id, .Now, 5)?.is_some() })?
+        assert list_issues(.{ state: .Resolved })?.issues.len() == 1
+        assert !sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 999, .Now, 5)?.is_some() })?
     }
 }
 

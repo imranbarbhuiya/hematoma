@@ -43,6 +43,12 @@ const ME: u32 = 40
 const GUIDE: u32 = 41
 const MCP: u32 = 42
 const ONLY_POST: u32 = 43
+const LABELS: u32 = 44
+const IGNORE: u32 = 45
+const MERGE: u32 = 46
+const SPLIT: u32 = 47
+const ADD_RELEASE: u32 = 48
+const HIDE: u32 = 49
 
 const DAY_MS: i64 = 24 * 3_600_000
 
@@ -80,6 +86,11 @@ pub layer Routes(herald: view std.sync.Channel<Ring>): http.Exchange {
         b.add_with_plan(.Get, "/v1/issues/{id}", ISSUE, small)?
         b.add_with_plan(.Post, "/v1/issues/{id}/resolve", RESOLVE, small)?
         b.add_with_plan(.Post, "/v1/issues/{id}/reopen", REOPEN, small)?
+        b.add_with_plan(.Post, "/v1/issues/{id}/ignore", IGNORE, small)?
+        b.add_with_plan(.Post, "/v1/issues/{id}/split", SPLIT, small)?
+        b.add_with_plan(.Post, "/v1/merge", MERGE, small)?
+        b.add_with_plan(.Get, "/v1/labels", LABELS, small)?
+        b.add_with_plan(.Post, "/v1/projects/{id}/releases", ADD_RELEASE, small)?
         b.add_with_plan(.Delete, "/v1/issues/{id}", DELETE_ISSUE, small)?
         b.add_with_plan(.Delete, "/v1/projects/{id}", DELETE_PROJECT, small)?
         b.add_with_plan(.Get, "/v1/alerts", ALERTS, small)?
@@ -166,7 +177,7 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
 }
 
 /// What agents may not do, because one can be talked into it by the text of an error.
-fn is_for_owner(route: u32) -> bool { route == DELETE_ISSUE || route == DELETE_PROJECT || route == DELETE_ALERT || route == AGENTS || route == ADD_AGENT || route == DELETE_AGENT }
+fn is_for_owner(route: u32) -> bool { route == DELETE_ISSUE || route == DELETE_PROJECT || route == DELETE_ALERT || route == AGENTS || route == ADD_AGENT || route == DELETE_AGENT || route == MERGE || route == SPLIT || route == HIDE }
 
 /// `agent` is 0 for whoever has the password.
 fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
@@ -188,8 +199,11 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) 
         ISSUES => {
             let filter = hematoma.core.IssueFilter {
                 project: project_asked(req)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? },
-                resolved: query(req, "resolved") == "true",
+                state: state_named(if query(req, "resolved") == "true" { "resolved" } else { query(req, "state") }) ?? return .Reply(refused(400, "The states are open, resolved and ignored")),
                 words: query(req, "words"),
+                environment: query(req, "environment"),
+                release: query(req, "release"),
+                now: now_ms(),
                 before: number(req, "before"),
                 before_id: number(req, "before_id"),
             }
@@ -199,7 +213,31 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) 
             let .Some(issue) = hematoma.core.read_issue(id, now_ms() - 14 * DAY_MS)? else { return .Reply(missing()) }
             http.Response.json(200, issue)
         },
-        RESOLVE | REOPEN => return .Change(.Resolve { issue: id, resolved: route == RESOLVE }),
+        RESOLVE => return .Change(.Resolve { issue: id, fix: fix_named(field(req, "in")) }),
+        REOPEN => return .Change(.Reopen(id)),
+        IGNORE => {
+            let body = std.json.Cursor.new(req.body_bytes())
+            return match ignoring(id, body.i64_or("minutes", 0) ?? 0, body.i64_or("count", 0) ?? 0, owner, now_ms()) {
+                .Ok(change) => .Change(change),
+                .Err(why) => .Reply(refused(400, why)),
+            }
+        },
+        MERGE => {
+            let issues: Vec<i64> = []
+            if (std.json.Cursor.new(req.body_bytes()).opt_field("issues") ?? .None) is .Some(list) {
+                let all = list
+                while (all.next_elem() ?? .None) is .Some(one) && issues.len() <= hematoma.core.MOST_MERGED { issues.push(one.as_i64() ?? 0) }
+            }
+            if issues.len() < 2 || issues.len() > hematoma.core.MOST_MERGED { return .Reply(refused(400, "Merging needs 2 to ${hematoma.core.MOST_MERGED} issues")) }
+            return .Change(.Merge(issues))
+        },
+        SPLIT => return .Change(.Split(id)),
+        LABELS => http.Response.json(200, hematoma.core.list_labels(project_asked(req)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? })?),
+        ADD_RELEASE => {
+            let release = field(req, "version").trim()
+            if release.is_empty() || release.len() > 200 { return .Reply(refused(400, "A release needs a version of at most 200 characters")) }
+            return .Change(.SeeRelease { project: id, release, environment: field(req, "environment"), answer: http.Response.no_content() })
+        },
         DELETE_ISSUE => return .Change(.DeleteIssue(id)),
         ADD_UPLOAD_KEY => {
             let random = std.sys.Random.bytes(32) ?? return .Reply(busy())
@@ -254,6 +292,36 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) 
         SEARCH => http.Response.json(200, hematoma.core.find_errors(query(req, "for"), number(req, "before"))?),
         _ => missing(),
     })
+}
+
+fn state_named(name: str) -> Option<hematoma.core.State> {
+    match name {
+        "" | "open" => .Some(.Open),
+        "resolved" => .Some(.Resolved),
+        "ignored" => .Some(.Ignored),
+        _ => .None,
+    }
+}
+
+/// "now" and "next" are words. Whoever has a release of that name can press the button for it.
+fn fix_named(name: str) -> hematoma.core.Fix {
+    match name.trim() {
+        "" => .Known,
+        "now" => .Now,
+        "next" => .Next,
+        release => .In(release.clone()),
+    }
+}
+
+/// An agent can be talked into it by the text of an error, so what it ignores comes back by itself.
+const AGENT_MINUTES: i64 = 7 * 24 * 60
+const AGENT_COUNT: i64 = 10_000
+
+fn ignoring(issue: i64, minutes: i64, count: i64, owner: bool, now: i64) -> Result<Change, str> {
+    if minutes < 0 || minutes > 366 * 24 * 60 || count < 0 || count > 1_000_000_000 { return .Err("An issue can be ignored for up to 366 days, or until up to 1000000000 more errors") }
+    if minutes > 0 && count > 0 { return .Err("Ignore it for a time or for a number of errors, not both") }
+    if !owner && ((minutes == 0 && count == 0) || minutes > AGENT_MINUTES || count > AGENT_COUNT) { return .Err("Agents can ignore an issue for up to 7 days or $AGENT_COUNT errors. Only the user can do it for longer") }
+    .Ok(.Ignore { issue, until: if minutes == 0 { 0 } else { now + minutes * 60_000 }, more: count })
 }
 
 @derive(std.Json)
@@ -367,28 +435,39 @@ fn missing() -> http.Response { refused(404, "There is no such thing") }
 struct Taken { id: str }
 
 fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
-    let .Some(project) = hematoma.core.project_of(project_key(req))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
+    let .Some(entrance) = hematoma.core.entrance_of(project_key(req))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
+    let project = entrance.project
     if route != REPORT && req.param(0) != .Some("$project") { return .Reply(refused(401, "The key belongs to another project")) }
     let arrivals: Vec<hematoma.core.Arrival> = []
+    let release = ""
+    let environment = ""
     try {
         let body = unpack(req.body_bytes(), req.header("content-encoding") ?? "")?
-        let whole: Vec<(u64, u64)> = [(0, body.len())]
-        for (from, to) in if route == ENVELOPE { errors_in(body)? } else { whole } {
+        let envelope = if route == ENVELOPE { read_envelope(body)? } else { Envelope { errors: [(0, body.len())], release: "", environment: "" } }
+        release = envelope.release
+        environment = envelope.environment
+        for (from, to) in envelope.errors {
             if to - from > hematoma.core.MAX_ERROR { fail Refusal.TooLarge }
-            let error = body.slice(from, to)
+            // Before anything looks at it, so that it is in no title, no list and no file.
+            let sent = body.slice(from, to)
+            let error = hematoma.core.scrub(sent, entrance.hide)? ?? sent
+            if error.len() > hematoma.core.MAX_ERROR { fail Refusal.TooLarge }
             let readable = with_maps(mut places, project, error)
             let report = hematoma.core.read_report(if readable is .Some(r) { r.body } else { error })?
             if report.uuid.is_empty() { report.uuid = std.sys.Random.bytes(16) ?? return .Reply(busy()) }
             arrivals.push(hematoma.core.Arrival { project, report, body: error, maps: if readable is .Some(r) { r.maps } else { [] } })
         }
     } catch {
-        std.json.Bad { .. } => return .Reply(refused(400, "An error must be one JSON object")),
+        std.json.Bad { .. } | hematoma.core.NotJson {} => return .Reply(refused(400, "An error must be one JSON object")),
         Refusal.TooLarge => return .Reply(refused(413, "An error can be at most 1 MiB")),
         Refusal.BadBody { why } => return .Reply(refused(400, why)),
         Refusal.BadEncoding { name } => return .Reply(refused(415, "The encoding $name is not supported")),
     }
     // Sessions, traces and the like are not kept, and the SDK need not know.
-    if arrivals.is_empty() { return .Reply(http.Response.json(200, Taken { id: "" })) }
+    if arrivals.is_empty() {
+        let taken = http.Response.json(200, Taken { id: "" })
+        return if release.is_empty() || hematoma.core.knows_release(project, release)? { .Reply(taken) } else { .Change(.SeeRelease { project, release, environment, answer: taken }) }
+    }
     .Change(.Save { id: std.enc.hex_str(arrivals[0].report.uuid), arrivals })
 }
 

@@ -1,0 +1,75 @@
+namespace hematoma.core
+
+fn from(n: u64, release: str, environment: str = "production", kind: str = "TypeError") -> str {
+    sample(n, kind).replace("\"log\"", "\"release\":\"$release\",\"environment\":\"$environment\",\"log\"")
+}
+
+fn label(name: str, first_seen: i64 = 0, id: i64 = 1) -> Label { Label { id, name: name.clone(), first_seen } }
+
+test "versions have an order, and other names that of their first error" {
+    for (older, newer) in [
+        ("1.4.9", "1.4.10"), ("shop@1.4.2", "shop@1.5"), ("v2.0.0", "v10.0.0"), ("1.4.0-beta.2", "1.4.0"), ("1.4.0-beta.2", "1.4.0-beta.11"), ("1.4.0-alpha", "1.4.0-beta"), ("1.4.0-1", "1.4.0-rc"),
+        ("app@1.4.2+45", "app@1.4.2+46"),
+    ] {
+        // The first error of the newer one came first, which counts for nothing.
+        assert is_older(label(older, 9, 2), label(newer, 1, 1)) && !is_older(label(newer, 1, 1), label(older, 9, 2))
+    }
+    assert is_older(label("3228c32", 1, 1), label("0ff1ce0", 2, 2)) && !is_older(label("0ff1ce0", 2, 2), label("3228c32", 1, 1))
+    assert is_older(label("dev", 1, 1), label("1.0.0", 1, 2))
+    // Two apps of one repository.
+    assert !is_older(label("web@1.0.0", 1, 1), label("api@2.0.0", 2, 2)) && !is_older(label("api@2.0.0", 2, 2), label("web@1.0.0", 1, 1))
+    assert !is_older(label("1.0.0"), label("1.0.0"))
+    for name in ["1", "1.2.3.4.5", "a.b", "1.2x", "", "2026-12-29", "99999999999999999999.1"] { assert version_in(name).is_none() }
+}
+
+test "issues are found by where their errors came from" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "1.0.0"), 1)?
+        let _ = save(mut w, from(2, "1.1.0", "staging"), 2)?
+        let _ = save(mut w, from(3, "1.1.0", "staging"), 3)?
+        let _ = save(mut w, from(4, "1.1.0", "staging", "RangeError"), 4)?
+        let _ = save(mut w, sample(5, "KeyError"), 5)?
+        assert list_issues(.{ environment: "production" })?.issues.len() == 1 && list_issues(.{ environment: "staging" })?.issues.len() == 2
+        assert list_issues(.{ release: "1.0.0" })?.issues.len() == 1 && list_issues(.{ release: "1.1.0", environment: "production", project: 1 })?.issues.len() == 1
+        assert list_issues(.{ environment: "nowhere" })?.issues.is_empty() && list_issues(.{})?.issues.len() == 3
+        let labels = list_labels(0)?
+        assert labels.releases.len() == 2 && labels.releases[0].name == "1.1.0" && labels.environments[0].name == "staging"
+        assert list_labels(2)?.releases.is_empty()
+        let .Some(watched) = read_issue(1, 0)? else { fail sql.Error.Internal }
+        assert watched.releases.len() == 2 && watched.releases[0].name == "1.1.0" && watched.releases[0].count == 2 && watched.releases[1].last_seen == 1
+        assert watched.environments[0].name == "staging"
+        let .Some(plain) = read_issue(3, 0)? else { fail sql.Error.Internal }
+        assert plain.releases.is_empty() && plain.environments.is_empty()
+    }
+}
+
+test "made-up releases come to an end, and the errors get in" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..MOST_LABELS + 20 { assert save(mut w, from(n, "1.0.$n"))? != .Unwanted }
+        assert count("labels")?.to_u64() == MOST_LABELS && count("errors")?.to_u64() == MOST_LABELS + 20
+        // Those that are known count on, and the next hour has room.
+        assert save(mut w, from(500, "1.0.3"))? == .Again && count("labels")?.to_u64() == MOST_LABELS
+        let _ = save(mut w, from(501, "2.0"), HOUR)?
+        assert count("labels")?.to_u64() == MOST_LABELS + 1
+    }
+}
+
+test "a transaction that failed takes its new names out of memory too" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        w.begin()
+        let failed = try sql.tx_write({ mut tx: sql.Tx =>
+            let _ = w.see_release(tx, 1, "1.0.0", "", 0)?
+            fail sql.Error.Internal
+        })
+        assert failed.is_err() && w.labels.len() == 1
+        w.undo()
+        let _ = save(mut w, from(1, "1.0.0"))?
+        assert list_labels(1)?.releases.len() == 1
+    }
+}

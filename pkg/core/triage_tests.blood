@@ -1,0 +1,257 @@
+namespace hematoma.core
+
+fn resolve(fix: Fix, now: i64, issue: i64 = 1) -> str needs { sql.Db } fails { sql.Error } { sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, issue, fix, now)? })? ?? "" }
+
+fn announce(mut w: Writer, release: str, now: i64) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => w.see_release(tx, 1, release, "production", now)? })? }
+
+fn read(id: i64) -> Watched needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = read_issue(id, 0)? else { fail sql.Error.Internal }
+    found
+}
+
+test "old servers that still run during a deploy don't open a fixed issue again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "1.4.1"), 1)?
+        // The new release is out, and has no error of this kind.
+        announce(mut w, "1.4.2", 2)?
+        assert resolve(.Known, 3)?.contains("from 1.4.2 or a newer")
+        assert save(mut w, from(2, "1.4.1"), 4)? == .Again && save(mut w, from(3, "1.3.0"), 100 * DAYS)? == .Again
+        assert read(1)?.issue.resolved.is_some() && read(1)?.issue.count == 3
+        assert save(mut w, from(4, "1.4.2"), 5)? == .CameBack
+        assert read(1)?.issue.resolved.is_none() && read(1)?.issue.fixed_in.is_none()
+    }
+}
+
+test "an issue that the newest release has can only be fixed in the next one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "1.4.1"), 1)?
+        assert resolve(.Known, 2)?.contains("after 1.4.1")
+        assert save(mut w, from(2, "1.4.1"), 3)? == .Again
+        assert save(mut w, from(3, "1.4.2"), 4)? == .CameBack
+        // What still comes from the release before is no news, however long it takes.
+        assert resolve(.Next, 5)?.contains("after 1.4.2")
+        announce(mut w, "1.5.0", 6)?
+        assert save(mut w, from(4, "1.4.2"), 6 + 100 * DAYS)? == .Again
+        assert save(mut w, from(5, "1.5.0"), 7 + 100 * DAYS)? == .CameBack
+    }
+}
+
+test "an app that never changes the name of its release hears of it after a week" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "main"), 1)?
+        let _ = resolve(.Known, 2)?
+        assert save(mut w, from(2, "main"), NO_RELEASE)? == .Again
+        assert save(mut w, from(3, "main"), NO_RELEASE + 2)? == .CameBack
+    }
+}
+
+test "without releases, or if it is said, any error opens an issue again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1)?
+        for fix in [Fix.Known, Fix.Next, Fix.Now] {
+            assert resolve(fix, 2)?.contains("the next error")
+            assert save(mut w, sample(10 + count("errors")?.to_u64()), 3)? == .CameBack
+        }
+        let _ = save(mut w, from(50, "1.0.0", "production", "RangeError"), 4)?
+        assert resolve(.Now, 5, 2)?.contains("the next error")
+        assert save(mut w, from(51, "1.0.0", "production", "RangeError"), 6)? == .CameBack
+        // An error that doesn't say where it is from could be from the new release.
+        assert !resolve(.In("1.1.0"), 7, 2)?.is_empty()
+        assert save(mut w, sample(52, "RangeError"), 8)? == .CameBack
+        assert resolve(.Now, 9, 99)?.is_empty()
+    }
+}
+
+test "a fix in a release that is not out yet" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "1.0.0"), 1)?
+        let _ = resolve(.In("1.2.0"), 2)?
+        assert read(1)?.issue.fixed_in == .Some("1.2.0")
+        assert save(mut w, from(2, "1.1.0"), 3)? == .Again
+        assert save(mut w, from(3, "1.2.0"), 4)? == .CameBack
+    }
+}
+
+test "releases of another app in the project are not the next one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "web@1.0.0"), 1)?
+        announce(mut w, "api@7.0.0", 2)?
+        assert resolve(.Known, 3)?.contains("after web@1.0.0")
+        assert save(mut w, from(2, "web@1.0.0"), 4)? == .Again
+    }
+}
+
+fn ignore(until: i64, more: i64, now: i64, issue: i64 = 1) -> bool needs { sql.Db } fails { sql.Error } { sql.tx_write({ mut tx: sql.Tx => ignore_issue(tx, issue, until, more, now)? })? }
+
+test "an ignored issue is quiet until its time is over" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        assert watch(1)?
+        let _ = save(mut w, sample(1), 1)?
+        assert ignore(100, 0, 2)? && count("notices")? == 0
+        assert save(mut w, sample(2), 50)? == .Again && count("notices")? == 0
+        assert list_issues(.{ now: 50 })?.issues.is_empty() && list_issues(.{ state: .Ignored, now: 50 })?.issues.len() == 1
+        // Then it is in the list again by itself, and the next error tells.
+        assert list_issues(.{ now: 100 })?.issues.len() == 1 && list_issues(.{ state: .Ignored, now: 100 })?.issues.is_empty()
+        assert save(mut w, sample(3), 100)? == .Woke && message(GATHER)?.news[0].why == WOKE
+        assert ids(EventFilter { kind: .CameBack })?.len() == 1
+        assert save(mut w, sample(4), 101)? == .Again
+        assert !ignore(0, 0, 1, 99)?
+    }
+}
+
+test "or until there are so many more, or for good" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..5 { let _ = save(mut w, sample(n), 1)? }
+        assert ignore(0, 3, 2)?
+        assert save(mut w, sample(10), 3)? == .Again && save(mut w, sample(11), 3)? == .Again && save(mut w, sample(12), 3)? == .Woke
+        assert ignore(0, 0, 4)?
+        for n in 20..200 { assert save(mut w, sample(n), 100 * DAYS)? == .Again }
+        assert sql.tx_write({ mut tx: sql.Tx => reopen_issue(tx, 1)? })? && list_issues(.{})?.issues.len() == 1
+        // It can't be both.
+        assert ignore(0, 0, 5)? && !resolve(.Now, 6)?.is_empty() && read(1)?.issue.ignored.is_none()
+        assert ignore(0, 0, 7)? && read(1)?.issue.resolved.is_none()
+    }
+}
+
+test "tells once a day when an issue has far more errors than usual" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new(0, 200)
+        assert watch(1)?
+        let n: u64 = 0
+        // Twenty an hour for three days.
+        for hour in 0i64..72 {
+            for _ in 0..20 {
+                n += 1
+                let _ = save(mut w, sample(n), hour * HOUR)?
+            }
+        }
+        let told: Vec<u64> = []
+        for i in 0..400u64 { if save(mut w, sample(10_000 + i), 72 * HOUR)? == .Spiking { told.push(i + 1) } }
+        // Also those that are only counted by then.
+        assert told == [200]
+        assert read(1)?.issue.spiked == .Some(72 * HOUR) && ids(EventFilter { kind: .Spiking })?.len() == 1
+        let news = message(GATHER)?.news[0].clone()
+        assert news.why == NEW
+        assert sql"DELETE FROM notices".exec()? == 1
+        for i in 0..400u64 { assert save(mut w, sample(20_000 + i), 80 * HOUR)? != .Spiking }
+        let _ = sql"DELETE FROM hours WHERE hour >= 72".exec()?
+        for i in 0..200u64 { let _ = save(mut w, sample(30_000 + i), 97 * HOUR)? }
+        let later = message(98 * HOUR)?.news[0].clone()
+        assert later.why == SPIKING && later.hour == 200
+    }
+}
+
+test "a new issue, an ignored one and a small number are no spike" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for i in 0..300u64 { assert save(mut w, sample(i), 23 * HOUR)? != .Spiking }
+        let _ = save(mut w, sample(900, "RangeError"), 0)?
+        for i in 0..90u64 { assert save(mut w, sample(1_000 + i, "RangeError"), 90 * HOUR)? == .Again }
+        assert ignore(0, 0, 90 * HOUR, 2)?
+        for i in 0..300u64 { assert save(mut w, sample(2_000 + i, "RangeError"), 90 * HOUR)? == .Again }
+    }
+}
+
+fn merge(issues: [i64]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.tx_write({ mut tx: sql.Tx => merge_issues(tx, issues)? })? {
+        .Into(id) => id,
+        .No(_) => 0,
+    }
+}
+
+test "merged issues are one, and can be split again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        assert watch(1)?
+        for n in 0..40u64 { let _ = save(mut w, from(n, "1.0", "production", if n % 2 == 0 { "TypeError" } else { "RangeError" }), n.to_i64() * HOUR)? }
+        let _ = save(mut w, from(90, "1.1", "staging", "KeyError"), 40 * HOUR)?
+        let _ = save(mut w, sample(91), 1, 2)?
+        assert merge([1, 4])? == 0 && merge([1, 99])? == 0 && merge([])? == 0
+        assert merge([2, 1])? == 1 && merge([2, 3])? == 1 && merge([1, 2, 3])? == 1
+        let page = list_issues(.{ project: 1 })?
+        assert page.issues.len() == 1 && page.issues[0].count == 41 && page.issues[0].merged == 2 && page.issues[0].last_seen == 40 * HOUR && page.issues[0].first_seen == 0
+        assert list_issues(.{ words: "KeyError" })?.issues.len() == 1 && list_issues(.{ environment: "staging" })?.issues.len() == 1 && list_issues(.{ release: "1.1" })?.issues[0].id == 1
+        // Whichever of them is asked for, all answer as one.
+        for id in [1i64, 2, 3] {
+            let all = read(id)?
+            assert all.issue.id == 1 && all.hours.len() == 41 && all.newest == .Some(41) && all.parts.len() == 2 && all.parts[0].count == 20 && all.releases.len() == 2
+        }
+        for id in 1i64..42 {
+            let .Some(info) = error_info(id)? else { fail sql.Error.Internal }
+            assert info.issue == 1 && info.newer == (if id == 41 { .None } else { .Some(id + 1) }) && info.older == (if id == 1 { .None } else { .Some(id - 1) })
+            assert read_error(id)?.is_some()
+        }
+        assert find_errors("90", 0)?.errors[0].issue == 1
+        // One message for all, and events of all of them name the one that is left.
+        assert message(0)?.issues == 1 && message(0)?.news[0].count == 41
+        for event in events_after(EventFilter { project: 1 }, 0)? { assert event.issue == 1 }
+        // The state is that of all, and so is a new error of any.
+        let _ = resolve(.Now, 41 * HOUR, 2)?
+        assert list_issues(.{ project: 1 })?.issues.is_empty()
+        assert save(mut w, sample(95, "KeyError"), 42 * HOUR)? == .CameBack
+        assert read(1)?.issue.resolved.is_none() && read(1)?.issue.last_seen == 42 * HOUR
+        assert sql.tx_write({ mut tx: sql.Tx => split_issue(tx, 3)? && !split_issue(tx, 3)? && !split_issue(tx, 1)? })?
+        assert read(3)?.issue.count == 2 && read(3)?.issue.last_seen == 42 * HOUR && read(1)?.issue.count == 40 && read(1)?.issue.last_seen == 39 * HOUR
+        assert save(mut w, sample(96, "KeyError"), 43 * HOUR)? == .Again && read(1)?.issue.count == 40
+    }
+}
+
+test "an open issue does not vanish into a resolved one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1)?
+        let _ = save(mut w, sample(2, "RangeError"), 2)?
+        let _ = resolve(.Now, 3)?
+        assert merge([1, 2])? == 1 && read(1)?.issue.resolved.is_none()
+    }
+}
+
+test "a merged issue goes with all its parts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..40u64 { let _ = save(mut w, sample(n, if n % 2 == 0 { "TypeError" } else { "RangeError" }))? }
+        assert merge([1, 2])? == 1 && sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 1)? })?
+        assert find_errors("5", 0)?.errors.is_empty()
+        let _ = sweep(mut w)?
+        assert_empty(ALL)?
+    }
+}
+
+test "of merged issues the empty ones stay until all are empty" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new(10 * DAYS)
+        let _ = save(mut w, sample(1), DAYS)?
+        let _ = save(mut w, sample(2, "RangeError"), 9 * DAYS)?
+        assert merge([1, 2])? == 1
+        w.begin_sweep()
+        let _ = sweep(mut w, 15 * DAYS)?
+        assert count("errors")? == 1 && count("issues")? == 2
+        // It still knows where errors like the first one belong.
+        assert save(mut w, sample(3), 15 * DAYS)? == .Again && read(2)?.issue.id == 1
+        w.begin_sweep()
+        let _ = sweep(mut w, 60 * DAYS)?
+        assert_empty(ALL)?
+    }
+}

@@ -15,7 +15,7 @@ const MOST_TAGS: u64 = 30
 pub fn error_text(issue: Issue, project: str, info: Option<ErrorInfo>, error: [u8]) -> str {
     let out = Text { all: "", cut: false }
     out.line("${issue.title}${with_mark(": ", issue.message)}")
-    out.line("Issue ${issue.id} in $project, ${if issue.resolved is .Some(at) { "resolved ${when(at)}" } else if issue.came_back is .Some(at) { "came back ${when(at)} after it was resolved" } else { "open" }}")
+    out.line("Issue ${issue.id} in $project, ${if issue.resolved is .Some(at) { "resolved ${when(at)}. ${opens_with(issue.fixed, issue.fixed_in ?? "")}" } else if issue.ignored is .Some(at) { "ignored ${when(at)}" } else if issue.came_back is .Some(at) { "came back ${when(at)} after it was resolved" } else { "open" }}")
     out.line("${issue.count} ${if issue.count == 1 { "error" } else { "errors" }}, first ${when(issue.first_seen)}, last ${when(issue.last_seen)}")
     let .Some(shown) = info else {
         out.line("")

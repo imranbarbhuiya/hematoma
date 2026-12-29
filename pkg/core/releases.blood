@@ -1,0 +1,179 @@
+namespace hematoma.core
+
+// Which releases and environments an app has, and which issue had errors from which of them.
+
+const RELEASE: i64 = 0
+const ENVIRONMENT: i64 = 1
+
+/// New names that a project can have in an hour. Its key is public, so they could be made up.
+const MOST_LABELS: u64 = 100
+/// Names whose ids stay in memory.
+const MOST_KNOWN: u64 = 4_096
+/// How many of the latest releases are looked at for the newest one.
+const LATEST: i64 = 20
+
+@derive(sql.Row)
+struct Label {
+    id: i64
+    name: str
+    first_seen: i64
+}
+
+@derive(sql.Row, std.Json)
+pub struct Named {
+    name: str
+    first_seen: i64
+    last_seen: i64
+}
+
+/// What the lists can be narrowed to.
+@derive(std.Json)
+pub struct Labels {
+    releases: Vec<Named>
+    environments: Vec<Named>
+}
+
+/// The latest first. An environment that several projects have is there once.
+pub fn list_labels(project: i64) -> Labels needs { sql.Db } fails { sql.Error } { Labels { releases: labels_of(project, RELEASE)?, environments: labels_of(project, ENVIRONMENT)? } }
+
+fn labels_of(project: i64, kind: i64) -> Vec<Named> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM labels WHERE kind = $kind AND ($project = 0 OR project = $project) GROUP BY name ORDER BY MIN(first_seen) DESC, MAX(id) DESC LIMIT 100".query_as<Named>()?
+}
+
+pub fn knows_release(project: i64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM labels WHERE project = $project AND kind = $RELEASE AND name = $name".scalar_opt<i64>()?.is_some()
+}
+
+/// The id of a name, or 0 for none.
+fn Writer.label(mut w: Writer, tx: sql.Tx, project: i64, kind: i64, name: str, mut stored: Stored, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() { return 0 }
+    let key = "$project $kind $name"
+    // When it was last seen is only written once an hour.
+    if w.labels.get_cloned(key) is .Some((id, seen)) && now - seen < HOUR { return id }
+    let known = tx.scalar_opt<i64>(sql"UPDATE labels SET last_seen = $now WHERE project = $project AND kind = $kind AND name = $name RETURNING id")?
+    if known.is_none() {
+        if stored.labels >= MOST_LABELS { return 0 }
+        stored.labels += 1
+    }
+    let id = known ?? add_label(tx, project, kind, name, now)?
+    if w.labels.len() >= MOST_KNOWN { w.labels.clear() }
+    w.labels.insert(key, (id, now))
+    id
+}
+
+fn add_label(tx: sql.Tx, project: i64, kind: i64, name: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"INSERT INTO labels(project, kind, name, first_seen, last_seen) VALUES($project, $kind, $name, $now, $now) RETURNING id")?
+}
+
+/// A release that sends no errors is known too, or an issue could not be fixed in it. Whether there is such a project.
+pub fn Writer.see_release(mut w: Writer, tx: sql.Tx, project: i64, name: str, environment: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return false }
+    let stored = w.stored_in(project, now / HOUR)
+    let _ = w.label(tx, project, RELEASE, short(name), mut stored, now)?
+    let _ = w.label(tx, project, ENVIRONMENT, short(environment), mut stored, now)?
+    w.stored.insert(project, stored)
+    true
+}
+
+/// Whether this is the first error of the issue from there.
+fn add_seen(tx: sql.Tx, issue: i64, release: i64, environment: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"INSERT INTO seen(issue, release, environment, first_seen, last_seen, count) VALUES($issue, $release, $environment, $now, $now, 1) ON CONFLICT(issue, release, environment) DO UPDATE SET count = count + 1, last_seen = $now RETURNING count")? == 1
+}
+
+/// Where the errors of an issue came from, with those that were merged into it.
+@derive(sql.Row, std.Json)
+pub struct Seen {
+    name: str
+    first_seen: i64
+    last_seen: i64
+    count: i64
+}
+
+fn seen_releases(issue: i64) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT l.name, MIN(s.first_seen) AS first_seen, MAX(s.last_seen) AS last_seen, SUM(s.count) AS count FROM seen s JOIN labels l ON l.id = s.release WHERE s.issue IN (SELECT id FROM issues WHERE home = $issue) GROUP BY l.id ORDER BY l.first_seen DESC, l.id DESC LIMIT 50".query_as<Seen>()?
+}
+
+fn seen_environments(issue: i64) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT l.name, MIN(s.first_seen) AS first_seen, MAX(s.last_seen) AS last_seen, SUM(s.count) AS count FROM seen s JOIN labels l ON l.id = s.environment WHERE s.issue IN (SELECT id FROM issues WHERE home = $issue) GROUP BY l.id ORDER BY SUM(s.count) DESC, l.id LIMIT 50".query_as<Seen>()?
+}
+
+// Which of two releases came first
+
+/// "shop@1.4.2" has the package "shop". Releases of different packages have no order.
+fn package_of(release: str) -> str { release[..std.text.rfind(release, "@") ?? 0].clone() }
+
+struct Version {
+    numbers: Vec<u64>
+    /// "beta.2" in 1.4.0-beta.2. A version without one is newer.
+    pre: str
+    build: u64
+}
+
+/// None for what is no version, such as the hash of a commit.
+fn version_in(release: str) -> Option<Version> {
+    let package = package_of(release)
+    let rest = release[if package.is_empty() { 0 } else { package.len() + 1 }..].clone()
+    if rest.starts_with("v") { rest = rest[1..].clone() }
+    let build: u64 = 0
+    let plus = rest.find("+") ?? rest.len()
+    if plus < rest.len() {
+        build = std.num.parse_u64(rest[plus + 1..]) ?? 0
+        rest = rest[..plus].clone()
+    }
+    let pre = ""
+    let dash = rest.find("-") ?? rest.len()
+    if dash < rest.len() {
+        pre = rest[dash + 1..].clone()
+        rest = rest[..dash].clone()
+    }
+    let numbers: Vec<u64> = []
+    for part in rest.split(".") { numbers.push(std.num.parse_u64(part) ?? return .None) }
+    if numbers.len() < 2 || numbers.len() > 4 { return .None }
+    while numbers.len() < 4 { numbers.push(0) }
+    .Some(Version { numbers, pre, build })
+}
+
+/// -1 if `a` is older, 1 if it is newer.
+fn compare_versions(a: Version, b: Version) -> i64 {
+    for i in 0..4 { if a.numbers[i] != b.numbers[i] { return if a.numbers[i] < b.numbers[i] { -1 } else { 1 } } }
+    if a.pre != b.pre {
+        if a.pre.is_empty() { return 1 }
+        if b.pre.is_empty() { return -1 }
+        let mine = a.pre.split(".")
+        let theirs = b.pre.split(".")
+        for i in 0..std.num.min(mine.len(), theirs.len()) {
+            if mine[i] == theirs[i] { continue }
+            let first = (try std.num.parse_u64(mine[i])).ok()
+            let second = (try std.num.parse_u64(theirs[i])).ok()
+            // A number is older than a word.
+            if first is .Some(x) && second is .Some(y) { return if x < y { -1 } else { 1 } }
+            if first.is_some() != second.is_some() { return if first.is_some() { -1 } else { 1 } }
+            return if mine[i] < theirs[i] { -1 } else { 1 }
+        }
+        return if mine.len() < theirs.len() { -1 } else { 1 }
+    }
+    if a.build == b.build { 0 } else if a.build < b.build { -1 } else { 1 }
+}
+
+/// Versions have an order. Of other names the one that was seen first is older.
+fn is_older(a: Label, b: Label) -> bool {
+    if a.id == b.id || package_of(a.name) != package_of(b.name) { return false }
+    if version_in(a.name) is .Some(mine) && version_in(b.name) is .Some(theirs) {
+        let order = compare_versions(mine, theirs)
+        if order != 0 { return order < 0 }
+    }
+    a.first_seen < b.first_seen || (a.first_seen == b.first_seen && a.id < b.id)
+}
+
+fn read_label(tx: sql.Tx, id: i64) -> Option<Label> needs { sql.Db } fails { sql.Error } { tx.query_opt<Label>(sql"SELECT id, name, first_seen FROM labels WHERE id = $id")? }
+
+/// The newest release of a project, of this package if it is said.
+fn newest_release(tx: sql.Tx, project: i64, package: Option<str>) -> Option<Label> needs { sql.Db } fails { sql.Error } {
+    let newest: Option<Label> = .None
+    for label in tx.query_as<Label>(sql"SELECT id, name, first_seen FROM labels WHERE project = $project AND kind = $RELEASE ORDER BY first_seen DESC, id DESC LIMIT $LATEST")? {
+        if package is .Some(wanted) && package_of(label.name) != wanted { continue }
+        if newest is .Some(best) && !is_older(best, label) { continue }
+        newest = .Some(label.clone())
+    }
+    newest
+}

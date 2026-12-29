@@ -74,7 +74,7 @@ const SINCE_4: str = """
     CREATE UNIQUE INDEX agents_hash ON agents(hash);
     """
 
-/// What 0.4 added. `labels` are the names of releases (kind 0) and environments (kind 1), and `seen` says which issue
+/// What 0.4 added. `home` is the issue that speaks for this one: itself, or the one it was merged into. `labels` are the names of releases (kind 0) and environments (kind 1), and `seen` says which issue
 /// had errors from which of them, 0 being none.
 const SINCE_5: str = """
     ALTER TABLE projects ADD COLUMN hide TEXT NOT NULL DEFAULT '';
@@ -85,11 +85,14 @@ const SINCE_5: str = """
     ALTER TABLE issues ADD COLUMN ignored_until INTEGER;
     ALTER TABLE issues ADD COLUMN ignored_count INTEGER;
     ALTER TABLE issues ADD COLUMN spiked INTEGER;
-    ALTER TABLE issues ADD COLUMN merged_into INTEGER;
-    CREATE INDEX issues_merged ON issues(merged_into) WHERE merged_into IS NOT NULL;
+    ALTER TABLE issues ADD COLUMN home INTEGER;
+    UPDATE issues SET home = id;
+    CREATE INDEX issues_home ON issues(home);
     CREATE TABLE labels(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, kind INTEGER NOT NULL, name TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
     CREATE UNIQUE INDEX labels_name ON labels(project, kind, name);
     CREATE TABLE seen(issue INTEGER NOT NULL, release INTEGER NOT NULL, environment INTEGER NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(issue, release, environment)) WITHOUT ROWID;
+    CREATE INDEX seen_release ON seen(release, issue);
+    CREATE INDEX seen_environment ON seen(environment, issue);
     ALTER TABLE alerts ADD COLUMN warned INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE warnings(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, about INTEGER NOT NULL, text TEXT NOT NULL, since INTEGER NOT NULL);
     CREATE UNIQUE INDEX warnings_kind ON warnings(kind, about);
@@ -156,6 +159,8 @@ pub struct Writer {
     /// The same before the transaction that is open.
     hour_before: i64
     stored_before: Map<i64, Stored>
+    /// The ids of releases and environments, and when they were last seen.
+    labels: Map<str, (i64, i64)>
     sweep: Sweep
 }
 
@@ -164,6 +169,7 @@ pub const LIMIT: i64 = 10_000
 @derive(Copy)
 struct Stored {
     issues: u64 = 0
+    labels: u64 = 0
     bytes: u64 = 0
 }
 
@@ -173,7 +179,7 @@ const MOST_ISSUES: u64 = 500
 const MOST_BYTES: u64 = 268_435_456
 const ROWS: u64 = 100
 
-pub fn Writer.new(keep: i64 = 0, limit: i64 = LIMIT) -> Writer { Writer { open: Map.new(), size: 0, keep, limit, hour: 0, stored: Map.new(), hour_before: 0, stored_before: Map.new(), sweep: Sweep {} } }
+pub fn Writer.new(keep: i64 = 0, limit: i64 = LIMIT) -> Writer { Writer { open: Map.new(), size: 0, keep, limit, hour: 0, stored: Map.new(), hour_before: 0, stored_before: Map.new(), labels: Map.new(), sweep: Sweep {} } }
 
 /// A chapter goes once all of its errors are too old, so it must not run for long.
 fn Writer.longest_chapter(w: Writer) -> i64 { if w.keep == 0 { std.i64.MAX } else { std.num.max(w.keep / 4, 24 * HOUR) } }
@@ -195,6 +201,16 @@ pub fn Writer.undo(mut w: Writer) {
 pub fn Writer.forget(mut w: Writer) {
     w.open.clear()
     w.size = 0
+    w.labels.clear()
+}
+
+/// What this project stored in this hour.
+fn Writer.stored_in(mut w: Writer, project: i64, hour: i64) -> Stored {
+    if w.hour != hour {
+        w.hour = hour
+        w.stored.clear()
+    }
+    w.stored.get_cloned(project) ?? Stored {}
 }
 
 fn Writer.take(mut w: Writer, issue: i64) -> Option<Open> {
@@ -216,6 +232,10 @@ pub enum Saved {
     Again
     /// Its issue was resolved.
     CameBack
+    /// Its issue was ignored for a time or a number of errors, and that is over.
+    Woke
+    /// Its issue has many more errors than usual.
+    Spiking
     /// It was here already, so nothing was stored.
     Known
     /// There are too many like it in this hour.
@@ -235,12 +255,6 @@ pub struct Arrival {
 /// Where errors go that would be yet another issue.
 const MIXED: str = "Too many different errors"
 
-@derive(sql.Row, Copy)
-struct Found {
-    id: i64
-    resolved: Option<i64>
-}
-
 @derive(sql.Row)
 struct Body { body: Vec<u8> }
 
@@ -250,6 +264,19 @@ struct LooseRow {
     body: Vec<u8>
 }
 
+fn Saved.why(saved: Saved) -> Option<i64> { match saved { .New => .Some(NEW), .CameBack => .Some(CAME_BACK), .Woke => .Some(WOKE), .Spiking => .Some(SPIKING), .Again | .Known | .Counted | .Unwanted => .None } }
+
+/// Whether somebody should hear of it.
+pub fn Saved.is_news(saved: Saved) -> bool { saved.why().is_some() }
+
+fn find_issue(tx: sql.Tx, project: i64, fingerprint: Vec<u8>) -> Option<Found> needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = tx.query_opt<Found>(sql"SELECT id, home, resolved, fixed, fixed_in, ignored, ignored_until, ignored_count, first_seen, spiked FROM issues WHERE project = $project AND fingerprint = $fingerprint")? else { return .None }
+    if own.home == own.id { return .Some(own) }
+    let home = own.home
+    let found = tx.query_one<Found>(sql"SELECT id, home, resolved, fixed, fixed_in, ignored, ignored_until, ignored_count, first_seen, spiked FROM issues WHERE id = $home")?
+    .Some(Found { id: own.id, ..found })
+}
+
 pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
     let report = arrival.report
     let uuid = report.uuid
@@ -257,32 +284,30 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     // An app can send the same error to two projects. As a join this would read every error there is.
     if tx.scalar_opt<i64>(sql"SELECT id FROM errors e WHERE uuid = $uuid AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue AND i.project = $project) LIMIT 1")?.is_some() { return .Known }
     let hour = now / HOUR
-    if w.hour != hour {
-        w.hour = hour
-        w.stored.clear()
-    }
-    let stored = w.stored.get_cloned(project) ?? Stored {}
+    let stored = w.stored_in(project, hour)
     let fingerprint = report.fingerprint.clone()
-    let found = tx.query_opt<Found>(sql"SELECT id, resolved FROM issues WHERE project = $project AND fingerprint = $fingerprint")?
+    let found = find_issue(tx, project, fingerprint)?
     let mixed = found.is_none() && stored.issues >= MOST_ISSUES
     let shown = report.clone()
     if mixed {
         fingerprint = std.bytes.of_str(MIXED)
         shown = Report { title: MIXED, message: "This app sent more than $MOST_ISSUES new kinds of errors in an hour. The rest of them are here.", place: "", ..report.clone() }
-        found = tx.query_opt<Found>(sql"SELECT id, resolved FROM issues WHERE project = $project AND fingerprint = $fingerprint")?
+        found = find_issue(tx, project, fingerprint)?
     }
+    if found.is_none() && tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return .Unwanted }
+    let release = w.label(tx, project, RELEASE, report.release, mut stored, now)?
+    let environment = w.label(tx, project, ENVIRONMENT, report.environment, mut stored, now)?
     let saved = Saved.Again
+    let home: i64 = 0
     let issue: i64 = if found is .Some(known) {
         let id = known.id
         // The newest error speaks for the issue in lists.
         let _ = tx.exec(sql"UPDATE issues SET count = count + 1, last_seen = $now, title = ${shown.title}, message = ${shown.message}, place = ${shown.place}, level = ${shown.level} WHERE id = $id")?
-        if known.resolved.is_some() {
-            let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = $now WHERE id = $id")?
-            saved = .CameBack
-        }
+        home = known.home
+        if home != id { let _ = tx.exec(sql"UPDATE issues SET last_seen = $now WHERE id = $home")? }
+        saved = stir(tx, known, release, now)?
         id
     } else {
-        if tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return .Unwanted }
         saved = .New
         stored.issues += 1
         tx.scalar<i64>(
@@ -290,10 +315,16 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
         )?
     }
     let count = tx.scalar<i64>(sql"INSERT INTO hours(issue, hour, count) VALUES($issue, $hour, 1) ON CONFLICT(issue, hour) DO UPDATE SET count = count + 1 RETURNING count")?
-    // Even then it can be new, or have come back.
-    if saved != .Again {
-        add_event(tx, issue, saved == .CameBack, now)?
-        notify(tx, project, issue, saved == .CameBack)?
+    if add_seen(tx, issue, release, environment, now)? { stored.bytes += ROWS }
+    if saved == .New {
+        home = issue
+        let _ = tx.exec(sql"UPDATE issues SET home = $issue WHERE id = $issue")?
+    }
+    if saved == .Again && found is .Some(known) && known.is_open() && is_spiking(tx, known, count, hour, now)? { saved = .Spiking }
+    // Also if it is only counted.
+    if saved.why() is .Some(why) {
+        add_event(tx, home, why, now)?
+        notify(tx, project, home, why)?
     }
     if (w.limit > 0 && count > w.limit) || stored.bytes >= MOST_BYTES {
         let _ = tx.exec(sql"UPDATE issues SET skipped = skipped + 1 WHERE id = $issue")?

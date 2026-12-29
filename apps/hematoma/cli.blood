@@ -5,15 +5,17 @@ namespace hematoma.app.cli
 /// Which operands and options a command takes is read from here.
 pub const COMMANDS: str = """
     hematoma connect URL [CODE] [--name NAME]
-    hematoma listen [--project NAME] [--event new|came_back] [--issue ID] [--count N] [--follow] [--timeout TIME] [--after ID]
+    hematoma listen [--project NAME] [--event new|came_back|spiking] [--issue ID] [--count N] [--follow] [--timeout TIME] [--after ID]
     hematoma projects [--json]
     hematoma project NAME [--repo REPO] [--json]
-    hematoma issues [--project NAME] [--resolved] [--words WORDS] [--json]
+    hematoma issues [--project NAME] [--resolved] [--ignored] [--environment NAME] [--release VERSION] [--words WORDS] [--json]
     hematoma issue ID [--json]
     hematoma error ID [--json]
     hematoma find WHO [--json]
-    hematoma resolve ID
+    hematoma resolve ID [--in RELEASE]
+    hematoma ignore ID [--for TIME] [--errors N]
     hematoma reopen ID
+    hematoma release VERSION [--project NAME]
     hematoma upload-key PROJECT
     hematoma alert URL [--project NAME]
     """
@@ -47,6 +49,14 @@ struct Order {
     operands: Vec<str> = []
     json: bool = false
     resolved: bool = false
+    ignored: bool = false
+    environment: str = ""
+    release: str = ""
+    /// Where an issue is fixed.
+    fixed_in: str = ""
+    /// In nanoseconds.
+    ignore_for: u64 = 0
+    ignore_errors: u64 = 0
     name: str = ""
     project: str = ""
     repo: str = ""
@@ -86,6 +96,7 @@ fn read_order(args: Vec<str>) -> Order fails { Stop } {
             match name {
                 "--json" => { order.json = true },
                 "--resolved" => { order.resolved = true },
+                "--ignored" => { order.ignored = true },
                 _ => { order.count = 0 },
             }
             continue
@@ -101,7 +112,7 @@ fn read_order(args: Vec<str>) -> Order fails { Stop } {
             "--repo" => { order.repo = value },
             "--words" => { order.words = value },
             "--event" => {
-                if value != "new" && value != "came_back" { fail Stop { why: "--event is new or came_back" } }
+                if value != "new" && value != "came_back" && value != "spiking" { fail Stop { why: "--event is new, came_back or spiking" } }
                 order.event = "issue.$value"
             },
             "--issue" => { order.issue = read_id(value, "an issue")? },
@@ -109,7 +120,15 @@ fn read_order(args: Vec<str>) -> Order fails { Stop } {
                 order.count = (std.num.parse_u32(value) ?? 0).to_u64()
                 if order.count == 0 { fail Stop { why: "--count needs a number of events, from 1" } }
             },
-            "--timeout" => { order.timeout = read_time(value)? },
+            "--timeout" => { order.timeout = read_time(name, value)? },
+            "--environment" => { order.environment = value },
+            "--release" => { order.release = value },
+            "--in" => { order.fixed_in = value },
+            "--for" => { order.ignore_for = read_time(name, value)? },
+            "--errors" => {
+                order.ignore_errors = (std.num.parse_u32(value) ?? 0).to_u64()
+                if order.ignore_errors == 0 { fail Stop { why: "--errors needs a number, from 1" } }
+            },
             _ => {
                 let after = std.num.parse_i64(value) ?? -1
                 if after < 0 { fail Stop { why: "--after needs the id of an event, or 0 for all" } }
@@ -117,6 +136,8 @@ fn read_order(args: Vec<str>) -> Order fails { Stop } {
             },
         }
     }
+    if given.contains("--resolved") && given.contains("--ignored") { fail Stop { why: "An issue is resolved or ignored, not both. Choose one" } }
+    if given.contains("--for") && given.contains("--errors") { fail Stop { why: "--for ignores it for a time and --errors for a number of errors. Choose one" } }
     if given.contains("--count") && given.contains("--follow") { fail Stop { why: "--count ends after some events and --follow never does. Choose one" } }
     let (least, most) = operands_of(usage)
     if order.operands.len() < least || order.operands.len() > most || order.operands.contains("") { fail Stop { why: "Use it like this: $usage" } }
@@ -159,12 +180,12 @@ fn read_id(text: str, what: str) -> i64 fails { Stop } {
     id
 }
 
-/// 30s, 30m or 2h, in nanoseconds.
-fn read_time(text: str) -> u64 fails { Stop } {
-    let units: u64 = match text { _ if text.ends_with("s") => 1, _ if text.ends_with("m") => 60, _ if text.ends_with("h") => 3600, _ => 0 }
+/// 30s, 30m, 2h or 3d, in nanoseconds.
+fn read_time(name: str, text: str) -> u64 fails { Stop } {
+    let units: u64 = match text { _ if text.ends_with("s") => 1, _ if text.ends_with("m") => 60, _ if text.ends_with("h") => 3600, _ if text.ends_with("d") => 86_400, _ => 0 }
     let number: u64 = if units == 0 { 0 } else { (std.num.parse_u32(text[..text.len() - 1]) ?? 0).to_u64() }
     let seconds = number * units
-    if seconds == 0 || seconds > 366 * 86_400 { fail Stop { why: "--timeout needs a time like 30s, 30m or 2h" } }
+    if seconds == 0 || seconds > 366 * 86_400 { fail Stop { why: "$name needs a time like 30s, 30m, 2h or 3d" } }
     seconds * SECOND
 }
 
@@ -205,12 +226,14 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
             print_table(rows, "")?
         },
         "issues" => {
-            let path = "/v1/issues?resolved=${order.resolved}&words=${escaped(order.words)}"
+            let state = if order.resolved { "resolved" } else if order.ignored { "ignored" } else { "open" }
+            // Version 0.3 knows only the first of these two.
+            let path = "/v1/issues?resolved=${order.resolved}&state=$state&words=${escaped(order.words)}&environment=${escaped(order.environment)}&release=${escaped(order.release)}"
             if !order.project.is_empty() { path.push("&project=${find_project(server, order.project)?.id}") }
             let answer = get(server, path)?
             if order.json { return print_json(answer)? }
             let page = read_rows(answer, "issues", true) ?? fail unreadable(server)
-            print_table(page.rows, if order.resolved { "There are no resolved issues like that" } else { "There are no open issues like that" })?
+            print_table(page.rows, "There are no $state issues like that")?
             if page.more { std.sys.Stdio.eprintln("These are the latest. Use --words or --project to find older ones") }
         },
         "issue" | "error" => {
@@ -227,10 +250,27 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
             print_table(page.rows, "There are no errors of ${cell(what, 100)}. Use the exact id or email address, or the id that the SDK gave the error")?
             if page.more { std.sys.Stdio.eprintln("These are the latest. The dashboard has the older ones") }
         },
-        "resolve" | "reopen" => {
+        "resolve" => {
             let id = read_id(what, "an issue")?
-            named(try post(server, "/v1/issues/$id/${order.command}", ""), "There is no issue $id")?
-            print(if order.command == "resolve" { "Issue $id is resolved" } else { "Issue $id is open again" })?
+            let answer = named(try post(server, "/v1/issues/$id/resolve", std.json.encode(Fixed { place: order.fixed_in.clone() })), "There is no issue $id")?
+            let note = cell(std.json.Cursor.new(answer.body).str_or("note", "") ?? "", 300)
+            print("Issue $id is resolved${if note.is_empty() { "" } else { ". $note" }}")?
+        },
+        "reopen" => {
+            let id = read_id(what, "an issue")?
+            named(try post(server, "/v1/issues/$id/reopen", ""), "There is no issue $id")?
+            print("Issue $id is open again")?
+        },
+        "ignore" => {
+            let id = read_id(what, "an issue")?
+            let minutes = (order.ignore_for + 60 * SECOND - 1) / (60 * SECOND)
+            named(try post(server, "/v1/issues/$id/ignore", "{\"minutes\":$minutes,\"count\":${order.ignore_errors}}"), "There is no issue $id")?
+            print("Issue $id is ignored. To take that back: hematoma reopen $id")?
+        },
+        "release" => {
+            let project = only_project(server, order.project)?
+            post(server, "/v1/projects/${project.id}/releases", std.json.encode(NewRelease { version: what.clone() }))?
+            print("${cell(project.name, 60)} has the release ${cell(what, 200)}")?
         },
         "upload-key" => {
             let project = find_project(server, what)?
@@ -244,7 +284,7 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
             // The links in the messages begin with the origin of whoever adds the alert.
             let request = http.ClientRequest.post("${server.url}/v1/alerts").with_json_body(std.json.encode(NewAlert { project, url: what })).with_header("Origin", origin_of(server.url)) ?? fail unreadable(server)
             send(server, request)?
-            print("The alert is added. It hears about issues that are new or came back")?
+            print("The alert is added. It hears about issues that are new, came back, or have many more errors than usual")?
         },
     }
 }
@@ -263,6 +303,12 @@ struct NewProject {
     @std.Json(omit_empty)
     repo: str
 }
+
+@derive(std.Json)
+struct Fixed { @std.Json(rename: "in") place: str }
+
+@derive(std.Json)
+struct NewRelease { version: str }
 
 @derive(std.Json)
 struct NewAlert {
@@ -298,6 +344,13 @@ fn read_projects(answer: http.ClientResponse) -> Vec<Project> fails { Stop } {
 }
 
 fn find_project(server: Server, name: str) -> Project needs { std.sys.Host } fails { Stop } { choose_project(read_projects(get(server, "/v1/projects")?)?, name)? }
+
+/// The one with this name, or the only one there is.
+fn only_project(server: Server, name: str) -> Project needs { std.sys.Host } fails { Stop } {
+    if !name.is_empty() { return find_project(server, name)? }
+    let projects = read_projects(get(server, "/v1/projects")?)?
+    if projects.len() == 1 { projects[0].clone() } else { fail Stop { why: "Which project? Use --project NAME" } }
+}
 
 /// The one with this name. Then the one with this name in other letters, and then the one with this id.
 fn choose_project(projects: Vec<Project>, name: str) -> Project fails { Stop } {

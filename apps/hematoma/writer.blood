@@ -7,7 +7,13 @@ enum Change {
     Save { arrivals: Vec<hematoma.core.Arrival>, id: str }
     AddProject { name: str, key: str, repo: str, base: str }
     SetRepo { project: i64, repo: str, keep: bool }
-    Resolve { issue: i64, resolved: bool }
+    Resolve { issue: i64, fix: hematoma.core.Fix }
+    Reopen(i64)
+    /// Until a time, or until this many more errors, or for good if both are 0.
+    Ignore { issue: i64, until: i64, more: i64 }
+    Merge(Vec<i64>)
+    Split(i64)
+    SeeRelease { project: i64, release: str, environment: str, answer: http.Response }
     DeleteIssue(i64)
     DeleteProject(i64)
     AddAlert { project: i64, url: str, home: str, by_agent: bool }
@@ -136,7 +142,7 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                 .Save { arrivals, id } => {
                     for arrival in arrivals {
                         let saved = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
-                        if saved == .New || saved == .CameBack { news = true }
+                        if saved.is_news() { news = true }
                     }
                     http.Response.json(200, Taken { id: id.clone() })
                 },
@@ -152,7 +158,15 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                     .TooMany => refused(429, "There are too many agents. Remove some of them first"),
                 },
                 .DeleteAgent(id) => done(hematoma.core.delete_agent(tx, id)?),
-                .Resolve { issue, resolved } => done(hematoma.core.set_resolved(tx, issue, resolved, now)?),
+                .Resolve { issue, fix } => if hematoma.core.resolve_issue(tx, issue, fix, now)? is .Some(note) { http.Response.json(200, Note { note }) } else { missing() },
+                .Reopen(id) => done(hematoma.core.reopen_issue(tx, id)?),
+                .Ignore { issue, until, more } => done(hematoma.core.ignore_issue(tx, issue, until, more, now)?),
+                .Merge(issues) => match hematoma.core.merge_issues(tx, issues)? {
+                    .Into(id) => http.Response.json(200, IssueId { id }),
+                    .No(why) => refused(409, why),
+                },
+                .Split(id) => done(hematoma.core.split_issue(tx, id)?),
+                .SeeRelease { project, release, environment, answer } => if writer.see_release(tx, project, release, environment, now)? { answer.clone() } else { missing() },
                 .DeleteIssue(id) => done(writer.delete_issue(tx, id)?),
                 .DeleteProject(id) => done(writer.delete_project(tx, id)?),
                 .AddAlert { project, url, home, by_agent } => {
@@ -211,6 +225,13 @@ struct NewToken {
     token: str
     address: str
 }
+
+/// What a person should know about what was done.
+@derive(std.Json)
+struct Note { note: str }
+
+@derive(std.Json)
+struct IssueId { id: i64 }
 
 fn done(found: bool) -> http.Response { if found { http.Response.no_content() } else { missing() } }
 

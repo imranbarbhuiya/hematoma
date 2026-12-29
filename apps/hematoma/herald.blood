@@ -252,11 +252,12 @@ struct EventPage {
 
 const NEW: str = "issue.new"
 const CAME_BACK: str = "issue.came_back"
+const SPIKING: str = "issue.spiking"
 
 fn event_json(event: hematoma.core.Event, base: str) -> EventJson {
     EventJson {
         id: event.id,
-        event: if event.came_back == 1 { CAME_BACK.clone() } else { NEW.clone() },
+        event: match event.why { hematoma.core.NEW => NEW.clone(), hematoma.core.SPIKING => SPIKING.clone(), _ => CAME_BACK.clone() },
         at: event.at,
         issue: event.issue,
         project: event.project.clone(),
@@ -281,13 +282,14 @@ fn event_kind(name: str) -> Option<hematoma.core.EventKind> {
         "" => .Some(.Any),
         "issue.new" => .Some(.New),
         "issue.came_back" => .Some(.CameBack),
+        "issue.spiking" => .Some(.Spiking),
         _ => .None,
     }
 }
 
 /// Answers at once, or once there is something, or when the time is up.
 fn listen(req: http.Request, base: str, agent: i64) -> Next needs { sql.Db } fails { sql.Error } {
-    let .Some(kind) = event_kind(query(req, "event")) else { return .Reply(refused(400, "The events are $NEW and $CAME_BACK")) }
+    let .Some(kind) = event_kind(query(req, "event")) else { return .Reply(refused(400, "The events are $NEW, $CAME_BACK and $SPIKING")) }
     let project = project_asked(req)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? }
     let issue = query(req, "issue")
     let filter = hematoma.core.EventFilter { project, issue: if issue.is_empty() { 0 } else { std.num.parse_i64(issue) ?? return .Reply(refused(400, "issue is the number of an issue")) }, kind }
