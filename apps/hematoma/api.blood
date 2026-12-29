@@ -373,7 +373,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
         },
         TEST_ALERT => return .Change(.TestAlert(id)),
         DELETE_ALERT => {
-            if hematoma.core.alert_of(id)? is .Some(alert) && !caller.owner && alert.member != caller.member { return .Reply(refused(403, "Only an owner or who added this alert can remove it")) }
+            if !may_delete_alert(id, caller)? { return .Reply(refused(403, NOT_YOUR_ALERT)) }
             return .Change(.DeleteAlert(id))
         },
         ERROR => {
@@ -460,6 +460,10 @@ fn state_named(name: str) -> Option<hematoma.core.State> {
 }
 
 /// "now" and "next" are words. Whoever has a release of that name can press the button for it.
+const NOT_YOUR_ALERT: str = "Only an owner or who added this alert can remove it"
+
+fn may_delete_alert(id: i64, by: hematoma.core.Caller) -> bool needs { sql.Db } fails { sql.Error } { by.owner || (if hematoma.core.alert_of(id)? is .Some(alert) { alert.member == by.member } else { true }) }
+
 /// Why an agent can't resolve an issue in this release, or "". One that nobody knows would keep the issue closed for good.
 fn refuse_release(name: str, issue: i64, by: hematoma.core.Caller) -> str needs { sql.Db } fails { sql.Error } {
     if by.agent == 0 || !(fix_named(name) is .In(_)) { return "" }

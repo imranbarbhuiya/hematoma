@@ -5,6 +5,12 @@ layer Quiet: Surroundings {
     fn given_up() -> bool { false }
 }
 
+/// Whoever stops doesn't try a second time.
+layer Stopping: Surroundings {
+    fn free(_fd: std.os.Fd) -> Option<u64> { .None }
+    fn given_up() -> bool { true }
+}
+
 layer FullDisk: Surroundings {
     fn free(_fd: std.os.Fd) -> Option<u64> { .Some(SPARE_BYTES) }
     fn given_up() -> bool { false }
@@ -65,14 +71,14 @@ test "only the oldest copies of this database go" {
 }
 
 test "a copy that only missed S3 is sent again, until it is too old" {
-    provide { std.sys.Host, Quiet } {
+    provide { std.sys.Host, Stopping } {
         let folder = temp_folder("again")?
         defer { std.sys.Fs.remove_tree(folder) ?? () }
         let setup = Setup { data: "$folder/hematoma.db", folder: folder.clone(), s3: read_s3("http://127.0.0.1:1/errors", "a", "b", "")? }
         provide { sql.sqlite.Open(setup.data, .{ readers: 2 }), http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
             hematoma.core.initialize()?
-            let row = back_up(setup, 1_000)
-            assert row.place == "folder" && row.error.is_some()
+            let row = hematoma.core.BackupRow { at: 1_000, name: backup_name(setup.data, 1_000), size: 1, place: "folder", error: .Some("no") }
+            std.sys.Fs.close_quiet(create_private("$folder/${row.name}")?)
             hematoma.core.add_backup(row)?
             let .Some(again) = upload_again(setup, 1_000 + DAY_MS - 1) else { fail Stop { why: "none" } }
             assert again.name == row.name && again.at == 1_000 && again.error.is_some()

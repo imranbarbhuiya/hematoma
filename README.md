@@ -1,6 +1,6 @@
 # Hematoma
 
-An error tracker that keeps every error. It is one program of 8 to 9 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood).
+An error tracker that keeps every error. It is one program of 8 to 9 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood). [hematoma.parbez.me](https://hematoma.parbez.me) has a dashboard to try, the guides and the API.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
@@ -178,7 +178,7 @@ Upload before you deploy: an error that comes before its map can be read later, 
 
 ## Agents
 
-The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, add projects and alerts, and resolve, ignore, assign and comment issues, but can't delete anything. It sees the projects that you see, and the history says that it acted for you. Under **Agents** you see each one and can remove it. What it added stays, and so does its token when you change your password. Every server has a guide for agents at `/agents.md`.
+The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, add projects, add and delete alerts, and resolve, ignore, assign and comment issues, but can't delete issues or projects. It sees the projects that you see, and the history says that it acted for you. Under **Agents** you see each one and can remove it. What it added stays, and so does its token when you change your password. Every server has a guide for agents at `/agents.md`.
 
 **Open in.** An issue opens in T3 Code, ChatGPT, Claude, Claude Code, Antigravity or Cursor, with a prompt that says what broke and where. Give the project its repository, and those that can open the right folder do.
 

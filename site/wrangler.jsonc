@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hematoma",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  // To move the site, change this and the address in package.json.
+  "routes": [{ "pattern": "hematoma.parbez.me", "custom_domain": true }],
+  // Else the local server calls itself hematoma.parbez.me, and the worker sends it to HTTPS.
+  "dev": { "host": "localhost" },
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "html_handling": "force-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/*", "!/fonts/*"],
+  },
+}

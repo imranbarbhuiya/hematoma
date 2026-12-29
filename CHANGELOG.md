@@ -11,7 +11,7 @@
 - **Warnings about the server:** a disk that is nearly full, errors that were turned away, failed backups and alerts. They come to the alerts for all projects. `/metrics` is for Prometheus.
 - **Alerts for issues that suddenly have far more errors than usual,** and the event `issue.spiking`.
 - **GitHub issues.** Make one out of an issue, or link one. With a token, resolving closes it there too.
-- Agents can ignore, assign, comment and link issues, by MCP and on the command line.
+- **Agents can ignore, assign, comment and link issues, and delete alerts,** by MCP and on the command line. Only a person deletes issues and projects.
 
 When you update:
 

@@ -30,11 +30,11 @@ fn rule_of(route: u32) -> (Rank, Subject) {
         ISSUE | ISSUE_TEXT | RESOLVE | REOPEN | IGNORE | COMMENT | ASSIGN | LINK => (.Agent, .Issue),
         ERROR | ERROR_TEXT => (.Agent, .Error),
         SET_REPO | ADD_UPLOAD_KEY | UPLOADS | ADD_RELEASE => (.Agent, .Project),
-        TEST_ALERT => (.Agent, .Alert),
+        // No error is lost with an alert.
+        TEST_ALERT | DELETE_ALERT => (.Agent, .Alert),
         STATUS | METRICS => (.Agent, .Everything),
         MERGE | AGENTS | ADD_AGENT | DELETE_AGENT | DELETE_COMMENT | PASSWORD => (.Person, .Nothing),
         SPLIT | GITHUB => (.Person, .Issue),
-        DELETE_ALERT => (.Person, .Alert),
         _ => (.Owner, .Nothing),
     }
 }

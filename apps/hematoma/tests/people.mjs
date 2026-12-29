@@ -94,7 +94,11 @@ test('a member sees and changes only the projects they were given', async () => 
   const [own] = (await json(await server.api('/v1/issues?project=shop'))).issues
   const secret = (await json(await server.api(`/v1/issues/${hidden.id}`))).newest
 
+  for (const project of [shop, bank]) await post(server, '/v1/alerts', { url: 'http://127.0.0.1:9/', project: project.id })
+
   for (const who of [kim, agent]) {
+    // Whose alert it is decides who removes it, if it is there for them.
+    for (const [alert, status] of [[1, 403], [2, 404]]) assert.equal((await who.send(`/v1/alerts/${alert}`, {}, 'DELETE')).status, status)
     assert.deepEqual((await json(await who.get('/v1/projects'))).map((p) => p.name), ['shop'])
     assert.deepEqual((await json(await who.get('/v1/issues'))).issues.map((i) => i.id), [own.id])
     assert.deepEqual((await json(await who.get('/v1/search?for=u1'))).errors.map((e) => e.issue), [own.id])
@@ -114,7 +118,7 @@ test('a member sees and changes only the projects they were given', async () => 
     for (const [path, method] of [[`/v1/issues/${own.id}`, 'DELETE'], [`/v1/projects/${shop.id}`, 'DELETE'], ['/v1/members', 'POST'], [`/v1/members/${kim.id}`, 'POST'], [`/v1/members/${kim.id}`, 'DELETE'], [`/v1/members/${kim.id}/invite`, 'POST'], [`/v1/projects/${shop.id}/hide`, 'POST'], [`/v1/projects/${shop.id}/github`, 'POST'], ['/v1/backup', 'POST']]) assert.equal((await who.send(path, { owner: true, all: true }, method)).status, 403, path)
   }
   assert.equal((await kim.send('/v1/merge', { issues: [own.id, hidden.id] })).status, 404)
-  for (const [name, args] of [['get_issue', { issue: hidden.id }], ['get_error', { error: secret, raw: true }], ['resolve_issue', { issue: hidden.id }], ['comment_issue', { issue: hidden.id, text: 'x' }], ['source_map_key', { project: 'bank' }], ['list_issues', { project: 'bank' }], ['create_project', { name: 'bank' }], ['add_alert', { url: 'https://a.example/x' }]]) {
+  for (const [name, args] of [['delete_alert', { alert: 1 }], ['delete_alert', { alert: 2 }], ['get_issue', { issue: hidden.id }], ['get_error', { error: secret, raw: true }], ['resolve_issue', { issue: hidden.id }], ['comment_issue', { issue: hidden.id, text: 'x' }], ['source_map_key', { project: 'bank' }], ['list_issues', { project: 'bank' }], ['create_project', { name: 'bank' }], ['add_alert', { url: 'https://a.example/x' }]]) {
     const { text, isError } = await agent.tool(name, args)
     assert.ok(isError && !text.includes(bank.key), `${name}: ${text}`)
   }

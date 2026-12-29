@@ -9,3 +9,5 @@ node_modules/
 /bench/errors/*.jsonl
 .DS_Store
 /hematoma
+/site/dist/
+/site/.wrangler/

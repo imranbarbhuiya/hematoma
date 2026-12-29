@@ -21,6 +21,8 @@ pub const COMMANDS: str = """
     hematoma release VERSION [--project NAME]
     hematoma upload-key PROJECT
     hematoma alert URL [--project NAME]
+    hematoma alerts [--json]
+    hematoma delete-alert ID
     hematoma status [--json]
     hematoma backup
     """
@@ -312,6 +314,16 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
             if key.is_empty() { fail unreadable(server) }
             print("export SENTRY_URL=${shell_word(server.url)}\nexport SENTRY_AUTH_TOKEN=${shell_word(key)}\nexport SENTRY_ORG=hematoma SENTRY_PROJECT=${project.id}")?
         },
+        "alerts" => {
+            let answer = get(server, "/v1/alerts")?
+            if order.json { return print_json(answer)? }
+            print_table(read_alerts(answer, read_projects(get(server, "/v1/projects")?)?) ?? fail unreadable(server), "There are no alerts yet. Add one: hematoma alert URL")?
+        },
+        "delete-alert" => {
+            let id = read_id(what, "an alert")?
+            named(try send(server, http.ClientRequest.delete("${server.url}/v1/alerts/$id")), "There is no alert $id")?
+            print("Alert $id is deleted")?
+        },
         _ => {
             let project: i64 = if order.project.is_empty() { 0 } else { find_project(server, order.project)?.id }
             // The links in the messages begin with the origin of whoever adds the alert.
@@ -452,6 +464,21 @@ fn read_rows(answer: http.ClientResponse, list: str, issues: bool) -> Rows needs
         rows.push(row)
     }
     Rows { rows, more: page.bool_or("more", false)? }
+}
+
+fn read_alerts(answer: http.ClientResponse, projects: Vec<Project>) -> Vec<Vec<str>> fails { std.json.Bad } {
+    let rows: Vec<Vec<str>> = []
+    let list = std.json.Cursor.new(answer.body)
+    while list.next_elem()? is .Some(item) {
+        let of = item.field("project")?.as_i64()?
+        let name = if of == 0 { "all projects" } else { "project $of" }
+        for project in projects { if project.id == of { name = cell(project.name, 60) } }
+        let error = item.str_or("error", "")?
+        let row: Vec<str> = ["${item.field("id")?.as_i64()?}", cell(item.str_or("to", "")?, 100), name]
+        if !error.is_empty() { row.push("failed: ${cell(error, 120)}") }
+        rows.push(row)
+    }
+    rows
 }
 
 fn age(now: i64, at: i64) -> str {

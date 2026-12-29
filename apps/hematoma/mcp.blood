@@ -32,7 +32,9 @@ const TOOLS: str = r##"[
 {"name":"comment_issue","title":"Comment on an issue","description":"Adds a comment to the timeline of an issue, such as what the cause is or where the fix is. The people who look at the issue read it.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"},"text":{"type":"string","description":"At most 10000 characters of plain text"}},"required":["issue","text"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},
 {"name":"assign_issue","title":"Assign an issue","description":"Says who takes care of an issue.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"},"to":{"type":"string","description":"The name of a person, \"me\" for the user you work for, or \"nobody\""}},"required":["issue","to"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
 {"name":"link_issue","title":"Link an issue","description":"Links an issue to where the work on it goes on, such as an issue or a pull request on GitHub. An empty address removes the link. What you link is not closed on GitHub when this is resolved, unless the user says so in the dashboard.","inputSchema":{"type":"object","properties":{"issue":{"type":"integer","description":"Id of the issue"},"url":{"type":"string"}},"required":["issue","url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-{"name":"add_alert","title":"Add an alert","description":"Sends a message to a webhook address of Slack or Discord, or any address that takes JSON, when an issue is new, comes back, or has many more errors than usual. It sends a test right away. Only add an address that the user gave you.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"}},"required":["url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}
+{"name":"add_alert","title":"Add an alert","description":"Sends a message to a webhook address of Slack or Discord, or any address that takes JSON, when an issue is new, comes back, or has many more errors than usual. It sends a test right away. Only add an address that the user gave you.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"}},"required":["url"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}},
+{"name":"list_alerts","title":"List alerts","description":"Where messages about new issues go, with the id of each alert, its project (0 for all), and what went wrong with its last message. Of an address it shows only the host and the end.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"delete_alert","title":"Delete an alert","description":"No more messages go there. Its whole address can't be read again, so only delete an alert that the user wants gone.","inputSchema":{"type":"object","properties":{"alert":{"type":"integer","description":"Id of the alert, from list_alerts"}},"required":["alert"]},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}}
 ]"##
 
 const EVENT_INPUT: str = r##"{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"},"issue":{"type":"integer","description":"Only this issue"}}}"##
@@ -219,6 +221,14 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
             if !why.is_empty() { return wrong(id, why) }
             if !hematoma.core.sees(scope, project)? { return wrong(id, ONE_PROJECT) }
             .Act { call: id.clone(), by: call.caller.clone(), change: .AddAlert { project, url, home: call.base.clone() } }
+        },
+        "list_alerts" => .Reply(tool_result(id, std.json.encode(hematoma.core.list_alerts(scope)?))),
+        "delete_alert" => {
+            let alert = whole(given, "alert")
+            let there = hematoma.core.alert_of(alert)?
+            if there.is_none() || (there is .Some(known) && !hematoma.core.sees(scope, known.project)?) { return wrong(id, "There is no alert $alert") }
+            if !may_delete_alert(alert, call.caller)? { return wrong(id, NOT_YOUR_ALERT) }
+            .Act { call: id.clone(), by: call.caller.clone(), change: .DeleteAlert(alert) }
         },
         "comment_issue" => .Act { call: id.clone(), by: call.caller.clone(), change: .Comment { issue, text: comment_in(given.str_or("text", "") ?? "") ?? return wrong(id, WRONG_COMMENT) } },
         "assign_issue" => {

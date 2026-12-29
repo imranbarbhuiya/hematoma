@@ -1,0 +1,17 @@
+{
+  "name": "hematoma-website",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs https://hematoma.parbez.me",
+    "check": "node check.mjs",
+    "serve": "node serve.mjs",
+    "deploy": "npm run build && npm run check && wrangler deploy"
+  },
+  "devDependencies": {
+    "marked": "18.4.5",
+    "shiki": "4.8.3",
+    "wrangler": "4.177.0"
+  }
+}
