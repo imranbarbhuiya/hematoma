@@ -209,12 +209,25 @@ struct Piece {
     frame: std.bytes.Bytes
 }
 
+@derive(Copy)
+pub enum MapUse {
+    Group
+    Display
+}
+
+@derive(Copy, Eq)
+struct Spot {
+    map: i64
+    at: u64
+}
+
 /// Nothing if no frame has a map.
-pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64) -> Option<Readable> needs { sql.Db } fails { sql.Error, Damaged } {
+pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64, purpose: MapUse = .Group) -> Option<Readable> needs { sql.Db } fails { sql.Error, Damaged } {
     let root = std.json.Cursor.new(body)
     let images = images_of(root)
     if images.is_empty() || sql"SELECT id FROM maps WHERE project = $project LIMIT 1".scalar_opt<i64>()?.is_none() { return .None }
     let pieces: Vec<Piece> = []
+    let shown: Vec<Spot> = []
     let left = MOST_FRAMES
     let grown: u64 = 0
     if list(root, "exception") is .Some(found) {
@@ -223,7 +236,7 @@ pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64) -> 
             let frames = frames(exception) ?? continue
             while left > 0 && grown < MAX_FRAMES && next_place(mut frames) is .Some((frame, at)) {
                 left -= 1
-                let .Some(better) = original_frame(mut places, project, frame, mut images, now)? else { continue }
+                let .Some(better) = original_frame(mut places, project, frame, mut images, now, purpose, mut shown)? else { continue }
                 grown += better.len()
                 let from = before + at
                 pieces.push(Piece { from, to: from + (frame.raw() ?? continue).len(), frame: better })
@@ -258,7 +271,7 @@ fn images_of(root: std.json.Cursor) -> Vec<Image> {
 
 fn whole_number(c: std.json.Cursor, key: str) -> u64 { c.u64_or(key, 0) ?? 0 }
 
-fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
+fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Vec<Spot>) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
     // Both count from 1.
     let line = whole_number(frame, "lineno")
     let column = std.num.max(whole_number(frame, "colno"), 1)
@@ -272,7 +285,15 @@ fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut 
             images[i].map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug".query_opt<MapRow>()?)
         }
         let .Some(.Some(row)) = images[i].map else { return .None }
-        let .Some(written) = places.find(project, row.id, line - 1, column - 1, now)? else { return .None }
+        // A read has its own allowance, even for places the worker already knows.
+        if purpose is .Display {
+            let spot = Spot { map: row.id, at: position(line - 1, column - 1) }
+            if !shown.contains(spot) {
+                if shown.len() >= MOST_LOOKUPS { return .None }
+                shown.push(spot)
+            }
+        }
+        let .Some(written) = places.find(project, row.id, line - 1, column - 1, now, purpose)? else { return .None }
         return .Some(write_frame(frame, written))
     }
     .None
@@ -326,10 +347,10 @@ fn Places.make_room(mut p: Places) {
     p.size -= size
 }
 
-fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, now: i64) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, now: i64, purpose: MapUse = .Group) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     let key = "$map $line $column"
     if p.shelves.get_view(project) is .Some(shelf) && shelf.known.get_cloned(key) is .Some(known) { return known }
-    if !p.may_look_up(project, now) { return .None }
+    if purpose is .Group && !p.may_look_up(project, now) { return .None }
     let written = look_up(map, line, column)?
     let size = PLACE + (if written is .Some(w) { w.file.len() + w.context.len() + (w.function ?? "").len() } else { 0 })
     let shelf = p.shelves.remove(project) ?? Shelf { known: Map.new(), size: 0 }

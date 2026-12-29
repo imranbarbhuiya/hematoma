@@ -215,8 +215,8 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
         _ => match visitor(access, door, req, now_ms())? {
             .Known { caller, home } => {
                 let base = if home.is_empty() { own_address(req) } else { home }
-                if route == MCP { return mcp(req, base, caller)? }
-                match manage(access, door, wires, setup, route, req, base, caller)? {
+                if route == MCP { return mcp(req, base, caller, mut places)? }
+                match manage(access, door, mut places, wires, setup, route, req, base, caller)? {
                     .Change(change) => .Act { call: "", by: caller, change },
                     next => next,
                 }
@@ -227,7 +227,7 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
     }
 }
 
-fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup, route: u32, req: http.Request, base: str, caller: hematoma.core.Caller) -> Next
+fn manage(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.Places, wires: Wires, setup: Setup, route: u32, req: http.Request, base: str, caller: hematoma.core.Caller) -> Next
     needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { sql.Error, hematoma.core.Damaged }
 {
@@ -395,9 +395,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
             out.push_str(std.json.encode(info))
             out.push_str(",\"error\":")
             out.push_bytes(body)
-            // With places of its own, so that a flood of errors can't use up the lookups for this one.
-            let places = hematoma.core.Places.new()
-            if with_maps(mut places, info.project, body) is .Some(readable) {
+            if with_maps(mut places, info.project, body, .Display) is .Some(readable) {
                 out.push_str(",\"readable\":")
                 out.push_bytes(readable.body)
             }
@@ -405,7 +403,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
             http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("application/json")
         },
         ERROR_TEXT | ISSUE_TEXT => {
-            let .Some(text) = (if route == ERROR_TEXT { text_of_error(id)? } else { text_of_issue(id)? }) else { return .Reply(missing()) }
+            let .Some(text) = (if route == ERROR_TEXT { text_of_error(id, mut places)? } else { text_of_issue(id, mut places)? }) else { return .Reply(missing()) }
             // The dashboard shows it to a person, who knows what an error is.
             http.Response.text(200, if query(req, "marks") == "no" { text } else { as_data(text) })
         },
@@ -580,19 +578,18 @@ fn repo_name(given: str) -> Option<str> {
     .Some(rest)
 }
 
-fn text_of_error(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
+fn text_of_error(id: i64, mut places: hematoma.core.Places) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
     let .Some(info) = hematoma.core.error_info(id)? else { return .None }
     let .Some(watched) = hematoma.core.read_issue(info.issue, std.i64.MAX, now_ms())? else { return .None }
     let .Some(body) = hematoma.core.read_error(id)? else { return .None }
-    let places = hematoma.core.Places.new()
-    let error = if with_maps(mut places, info.project, body) is .Some(readable) { readable.body } else { body }
+    let error = if with_maps(mut places, info.project, body, .Display) is .Some(readable) { readable.body } else { body }
     .Some(hematoma.core.error_text(watched.issue, watched.timeline, name_of(info.project)?, .Some(info), error))
 }
 
 /// The issue with its newest error.
-fn text_of_issue(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
+fn text_of_issue(id: i64, mut places: hematoma.core.Places) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged } {
     let .Some(watched) = hematoma.core.read_issue(id, std.i64.MAX, now_ms())? else { return .None }
-    if watched.newest is .Some(error) && text_of_error(error)? is .Some(text) { return .Some(text) }
+    if watched.newest is .Some(error) && text_of_error(error, mut places)? is .Some(text) { return .Some(text) }
     .Some(hematoma.core.error_text(watched.issue, watched.timeline, name_of(watched.issue.project)?, .None, []))
 }
 
@@ -643,7 +640,7 @@ fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) 
             let sent = body.slice(from, to)
             let error = hematoma.core.scrub(sent, entrance.hide)? ?? sent
             if error.len() > hematoma.core.MAX_ERROR { fail Refusal.TooLarge }
-            let readable = with_maps(mut places, project, error)
+            let readable = with_maps(mut places, project, error, .Group)
             let report = hematoma.core.read_report(if readable is .Some(r) { r.body } else { error })?
             if report.uuid.is_empty() { report.uuid = std.sys.Random.bytes(16) ?? return .Reply(busy()) }
             arrivals.push(hematoma.core.Arrival { project, report, body: error, maps: if readable is .Some(r) { r.maps } else { [] } })
@@ -663,8 +660,8 @@ fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) 
 }
 
 /// Whatever is wrong with the maps, the error is saved.
-fn with_maps(mut places: hematoma.core.Places, project: i64, error: [u8]) -> Option<hematoma.core.Readable> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    hematoma.core.make_readable(mut places, project, error, now_ms()) catch {
+fn with_maps(mut places: hematoma.core.Places, project: i64, error: [u8], purpose: hematoma.core.MapUse) -> Option<hematoma.core.Readable> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    hematoma.core.make_readable(mut places, project, error, now_ms(), purpose) catch {
         _ => {
             std.sys.Stdio.eprintln("Could not read a source map. The error goes on without it")
             .None

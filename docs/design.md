@@ -96,11 +96,11 @@ A map is matched by its debug id, which the build puts into the minified file an
 
 **When** an error arrives, its frames are looked up before it is grouped, so the title, the place and the fingerprint come from the code that was written, and an issue stays one issue in the next build. The error is stored as it was sent. The dashboard looks its frames up again. So maps have to be there before the errors: one that came earlier can be read afterwards, but stays in the issue of its minified code.
 
-The key of a project is public, so anyone can send errors with made-up places. Each worker looks up at most 500 places a second of one project, besides those it remembers, and an error gets at most 2 MiB of code. Frames beyond that are grouped as they were sent. The dashboard does not share this limit, so a flood hides nothing there.
+The key of a project is public, so anyone can send errors with made-up places. Each worker looks up at most 500 places a second of one project, besides those it remembers, and an error gets at most 2 MiB of code. Frames beyond that are grouped as they were sent. The dashboard gets its own allowance of 500 distinct places per error, so a flood hides nothing there.
 
 A map goes 90 days after its upload if no error ever needed it. One that was needed stays. With `--keep` it goes 90 days after the last error that needed it, or after twice the time of `--keep` if that is longer. A project takes its maps along.
 
-An app that crashes in a loop asks for the same places again and again, so each worker remembers up to 2 MiB of them. When that is full, it forgets those of the project that has the most.
+An app that crashes in a loop asks for the same places again and again, so each worker remembers up to 2 MiB of them for incoming errors and dashboard reads together. When that is full, it forgets those of the project that has the most. It checks the project and the current map before using a remembered place, so a replacement map takes effect at once.
 
 ## Deleting
 
