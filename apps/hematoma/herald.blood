@@ -42,7 +42,7 @@ fn tell_herald(herald: std.sync.Channel<Ring>, move ring: Ring) {
     match move herald.try_send(move ring) {
         .Ok(_) => (),
         .Err(back) => {
-            match move back { .Full(ring) | .Closed(ring) => leave(move ring) }
+            match move back { .Full(late) | .Closed(late) => leave(move late) }
         },
     }
 }
@@ -88,14 +88,13 @@ fn herald_loop(rings: std.sync.Channel<Ring>, server: http.ServerHandle) needs {
             }
             ring = rings.recv_timeout(0)
         }
-        let stopping = server.is_stopping()
-        waiting = tell_waiting(move waiting, news, stopping)
+        waiting = tell_waiting(move waiting, news, server)
         streams = tell_streams(streams, news)
     }
 }
 
 /// Whether there may be something to tell.
-fn hear(move ring: Ring, mut waiting: Vec<Waiting>, mut streams: Vec<Stream>) -> bool needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+fn hear(move ring: Ring, mut waiting: Vec<Waiting>, mut streams: Vec<Stream>) -> bool needs { http.SseHub, std.sys.Clock } {
     match move ring {
         .News => true,
         .Join { listener, job } => {
@@ -139,9 +138,10 @@ fn turn_listener_away(listener: Listener, move job: Job) {
     }
 }
 
-fn tell_waiting(move waiting: Vec<Waiting>, news: bool, stopping: bool) -> Vec<Waiting> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn tell_waiting(move waiting: Vec<Waiting>, news: bool, server: http.ServerHandle) -> Vec<Waiting> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let left = Vec.new_linear<Waiting>()
     let now = steady_ms()
+    let stopping = server.is_stopping()
     for one in move waiting {
         let over = stopping || now >= one.until
         let found = if news || over { events_for(one.listener.filter, one.listener.after) } else { [] }

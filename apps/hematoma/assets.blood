@@ -1109,7 +1109,7 @@ Add the MCP server, so that you and other agents can read issues later. For Clau
 claude mcp add --transport http hematoma ADDRESS/mcpMCP_AUTH
 ```
 
-For other agents, the address is `ADDRESS/mcp`, over streamable HTTP{{password}}, with the header `Authorization: Bearer TOKEN`{{/password}}. Don't write the token into a settings file that is committed.
+For other agents, the address is `ADDRESS/mcp`, over streamable HTTP{{password}}, with the header `Authorization: Bearer TOKEN`{{/password}}. {{password}}`hematoma connect` saved the token in `~/.config/hematoma/server.json`. {{/password}}Don't write the token into a settings file that is committed.
 
 There are three ways to hear of an issue that is new or came back:
 
@@ -1117,10 +1117,12 @@ There are three ways to hear of an issue that is new or came back:
 - **A command that waits.** `hematoma listen --project NAME` ends with the first event and prints it as one line of JSON. Run it in the background and act when it ends. With `--timeout 30m` it gives up after that time, with exit code 8. With `--follow` it goes on, one line for each event:
 
   ```sh
-  hematoma listen --project NAME --follow | while read -r event; do
-    claude -p "Hematoma says: $event. Read the issue with 'hematoma issue ID', find the cause in this repository, and propose a fix." </dev/null
+  hematoma listen --project NAME --follow | jq --unbuffered .issue | while read -r issue; do
+    claude -p "Read issue $issue with 'hematoma issue $issue', find its cause in this repository, and propose a fix." </dev/null
   done
   ```
+
+  Give the agent only the number, as here. The title of an event comes from the error, so a stranger can have written it.
 
 - **Plain HTTP.** This waits for up to 30 seconds. Ask again with the `cursor` of the answer as `after`:
 

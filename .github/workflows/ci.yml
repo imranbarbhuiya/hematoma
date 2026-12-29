@@ -29,6 +29,7 @@ jobs:
       - run: blood build apps/hematoma --release -o hematoma
       - run: ls -l hematoma
       - run: node --test-force-exit apps/hematoma/tests/http.mjs ./hematoma
+      - run: node --test-force-exit apps/hematoma/tests/agents.mjs ./hematoma
       - run: node --test-force-exit apps/hematoma/tests/cli.mjs ./hematoma
       - name: Errors of the real SDKs
         run: |

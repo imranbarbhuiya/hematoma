@@ -74,6 +74,7 @@ async function mock({ password = PASSWORD, port = nextPort++ } = {}) {
     if (/^POST .v1.issues.3.(resolve|reopen)$/.test(route)) return answer(response, 204)
     if (route === 'GET /v1/events') {
       if (!query.has('after')) return answer(response, 200, { events: [], cursor: newest() })
+      if (Number(query.get('after')) > newest()) query.set('after', newest())
       const until = Date.now() + Number(query.get('wait') ?? 0) * 1000
       const look = () => {
         const events = matching(query).slice(0, 100)
@@ -324,6 +325,24 @@ test('no event is lost or doubled when the server restarts and answers break off
   assert.equal(code, 0, err)
   assert.deepEqual(await listen.lines(6), [1, 2, 3, 4, 5, 6])
   assert.match(err, /answers again/)
+  await server.stop()
+})
+
+test('a server that was set back to a backup is still heard', async () => {
+  const server = await mock()
+  for (let i = 0; i < 9; i++) server.add()
+  const listen = run(['listen', '--count', '3'], as(server))
+  await server.listener()
+  await server.stop()
+  server.events.length = 5
+  await server.start()
+  await server.listener()
+  for (const id of [6, 7, 8]) {
+    await server.listener()
+    server.add()
+    assert.equal((await listen.lines(id - 5)).at(-1), id)
+  }
+  assert.equal((await listen.ended).code, 0)
   await server.stop()
 })
 

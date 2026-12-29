@@ -108,7 +108,7 @@ It looks the same everywhere: `{"id": 7, "event": "issue.new", "at": …, "issue
 - `hematoma listen` is a loop around that. It prints one event per line and ends after the first, so a script or an agent can wait for it. Its first request asks only for the cursor, without waiting, because nobody knows where a request that broke off began. After that it keeps the cursor through broken connections, restarts of the server and 429, and stops only when it is refused. When its time is up it ends with exit code 8, also while a request hangs.
 - The MCP server has them as [MCP events](https://modelcontextprotocol.io), by `events/stream` and `events/poll`. Not by webhook: alerts do that, and few clients run where a server could reach them.
 
-One task, the **herald**, holds all who wait. The writer rings it after a commit, and it reads the new events once for everybody. At most 100 can wait or listen at once, and the next one is told so. A stream says every 25 seconds that it is alive, and that is also when the herald looks whether its token still counts.
+One task, the **herald**, holds all who wait. The writer rings it after a commit, and it reads the new events for each of them. At most 100 can wait or listen at once, and the next one is told so. A stream says every 25 seconds that it is alive, and that is also when the herald looks whether its token still counts.
 
 ## Agents
 

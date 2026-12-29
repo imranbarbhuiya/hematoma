@@ -697,6 +697,8 @@ fn ask_for_events(server: Server, order: Order, progress: std.sync.Mutex<Progres
 
 /// The new cursor. The last event that was asked for ends the program right here, before anything else can.
 fn print_events(mut progress: Progress, page: Page) -> i64 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    // Only a server that was set back to a backup is behind. What it tells now is new, with numbers that were used before.
+    if page.cursor < progress.cursor { progress.cursor = -1 }
     for event in page.events {
         if event.id <= progress.cursor { continue }
         print(event.line)?
@@ -704,9 +706,8 @@ fn print_events(mut progress: Progress, page: Page) -> i64 needs { std.sys.Proce
         if progress.left == 1 { std.sys.Process.exit(0) }
         progress.left = std.num.max(progress.left, 1) - 1
     }
-    // An older cursor without events is of a server that was set back to a backup.
-    progress.cursor = if page.events.is_empty() { page.cursor } else { std.num.max(progress.cursor, page.cursor) }
-    progress.cursor
+    progress.cursor = page.cursor
+    page.cursor
 }
 
 struct Event {
