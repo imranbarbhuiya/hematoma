@@ -160,7 +160,7 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
     let id = call.id
     let project: i64 = 0
     if !raw_of(given, "project").is_empty() { project = project_from(given)? catch { Unfit { why } => return wrong(id, why), _ => ? } }
-    let issue = given.i64_or("issue", 0) ?? 0
+    let issue = whole(given, "issue")
     match name {
         "list_projects" => .Reply(tool_result(id, std.json.encode(projects_json(call.base)?))),
         "create_project" => {
@@ -184,7 +184,7 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
         },
         "get_issue" => .Reply(tool_result(id, as_data(text_of_issue(issue)? ?? return wrong(id, "There is no issue $issue")))),
         "get_error" => {
-            let error = given.i64_or("error", 0) ?? 0
+            let error = whole(given, "error")
             let raw = given.bool_or("raw", false) ?? false
             let text = if raw { sent(error)? } else { text_of_error(error)? }
             .Reply(tool_result(id, as_data(text ?? return wrong(id, "There is no error $error"))))
@@ -201,6 +201,9 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
     }
 }
 
+/// Some models send a number as text.
+fn whole(given: std.json.Cursor, name: str) -> i64 { std.num.parse_i64(given.str_or(name, "") ?? raw_of(given, name)) ?? 0 }
+
 fn wrong(id: str, why: str) -> Next { .Reply(tool_result(id, why, true)) }
 
 fn sent(error: i64) -> Option<str> needs { sql.Db } fails { sql.Error, hematoma.core.Damaged } {
@@ -210,7 +213,10 @@ fn sent(error: i64) -> Option<str> needs { sql.Db } fails { sql.Error, hematoma.
 
 /// By its id or its name.
 fn project_from(given: std.json.Cursor) -> i64 needs { sql.Db } fails { sql.Error, Unfit } {
-    let name = given.str_or("project", "") ?? raw_of(given, "project")
+    project_named(given.str_or("project", "") ?? raw_of(given, "project"))?
+}
+
+fn project_named(name: str) -> i64 needs { sql.Db } fails { sql.Error, Unfit } {
     let projects = hematoma.core.list_projects()?
     for project in projects { if project.name == name { return project.id } }
     for project in projects { if std.text.eq_ignore_ascii_case(project.name, name) || "${project.id}" == name { return project.id } }
@@ -228,7 +234,7 @@ fn wanted(call: Call) -> Result<(hematoma.core.EventFilter, i64, bool), http.Res
     let given = child(call.params, "arguments")
     let project: i64 = 0
     if !raw_of(given, "project").is_empty() { project = project_from(given)? catch { Unfit { why } => return .Err(rpc_error(200, call.id, BAD_PARAMS, why)), _ => ? } }
-    let filter = hematoma.core.EventFilter { project, issue: given.i64_or("issue", 0) ?? 0, kind: event_kind(name) ?? .Any }
+    let filter = hematoma.core.EventFilter { project, issue: whole(given, "issue"), kind: event_kind(name) ?? .Any }
     let last = hematoma.core.last_event()?
     let cursor = raw_of(call.params, "cursor")
     if cursor.is_empty() || cursor == "null" { return .Ok((filter, last, false)) }

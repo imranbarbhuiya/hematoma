@@ -189,7 +189,8 @@ fn tell_streams(streams: Vec<Stream>, news: bool) -> Vec<Stream> needs { sql.Db,
         }
         let found = if news || stream.behind { events_for(stream.filter, stream.after) } else { [] }
         if (!found.is_empty() || now >= stream.next) && !may_go_on(stream.agent) {
-            let _ = push(stream, ended_note(stream.call))
+            // The result is the last that a client waits for, and then it hangs up.
+            let _ = push(stream, ended_note(stream.call)) && push(stream, "{\"jsonrpc\":\"2.0\",\"id\":${stream.call},\"result\":{\"resultType\":\"complete\"}}")
             continue
         }
         let fine = true
@@ -287,7 +288,9 @@ fn event_kind(name: str) -> Option<hematoma.core.EventKind> {
 /// Answers at once, or once there is something, or when the time is up.
 fn listen(req: http.Request, base: str, agent: i64) -> Next needs { sql.Db } fails { sql.Error } {
     let .Some(kind) = event_kind(query(req, "event")) else { return .Reply(refused(400, "The events are $NEW and $CAME_BACK")) }
-    let filter = hematoma.core.EventFilter { project: number(req, "project"), issue: number(req, "issue"), kind }
+    let project = project_asked(req)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? }
+    let issue = query(req, "issue")
+    let filter = hematoma.core.EventFilter { project, issue: if issue.is_empty() { 0 } else { std.num.parse_i64(issue) ?? return .Reply(refused(400, "issue is the number of an issue")) }, kind }
     let asked = query(req, "after")
     let last = hematoma.core.last_event()?
     // Whoever is ahead of this server listened to the file before somebody went back to a copy.

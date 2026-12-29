@@ -13,12 +13,13 @@ With the `hematoma` command, for macOS on Apple silicon and for Linux. Skip the 
 
 ```sh
 mkdir -p ~/.local/bin
+export PATH="$HOME/.local/bin:$PATH"
 # or hematoma-linux-amd64.tar.gz, or hematoma-linux-arm64.tar.gz
 curl -fsSL https://github.com/imranbarbhuiya/hematoma/releases/latest/download/hematoma-macos-arm64.tar.gz | tar -xz -C ~/.local/bin hematoma
-~/.local/bin/hematoma connect ADDRESS CODE --name "NAME OF THE AGENT AND THE COMPUTER"
+hematoma connect ADDRESS CODE --name "NAME OF THE AGENT AND THE COMPUTER"
 ```
 
-It saves the token in `~/.config/hematoma/server.json`, and every other command reads it there.
+It saves the token in `~/.config/hematoma/server.json`, and every other command reads it there. If your shell forgets `PATH` from one command to the next, write `~/.local/bin/hematoma` wherever this guide says `hematoma`.
 
 Without the command, for example on Windows, trade the code yourself. Do one or the other, because the code works once:
 
@@ -40,7 +41,7 @@ hematoma connect ADDRESS
 
 ## 2. Add the project
 
-Use the name of the app. If there is a project of that name already, you get that one.
+Use the name of the app. If there is a project of that name already, you get that one. The repository is for "Open in" in the dashboard, which knows only GitHub. Leave it out if it is elsewhere.
 
 ```sh
 hematoma project NAME --repo "$(git remote get-url origin)"
@@ -163,6 +164,7 @@ Say what you changed and in which files, that the test error arrived, that they 
 
 | Request | What it does |
 |---|---|
+| `GET /v1/me` | Whether the token works |
 | `GET /v1/projects` | Projects, with their `id`, `key` and `dsn` |
 | `POST /v1/projects` `{name, repo}` | Adds a project, or finds it |
 | `GET /v1/issues?project=&words=&resolved=true` | Issues, 50 at a time. For more, `before` and `before_id` of the last one |
@@ -172,5 +174,7 @@ Say what you changed and in which files, that the test error arrived, that they 
 | `GET /v1/search?for=` | The errors of a person, by exact id or email address |
 | `POST /v1/issues/ID/resolve`, `/reopen` | After a fix, or if it wasn't one |
 | `GET /v1/events?after=&project=&issue=&event=&wait=` | What is new or came back |
+
+`project` is the name or the id of a project.
 
 Agents can't delete anything. The user does that in the dashboard.

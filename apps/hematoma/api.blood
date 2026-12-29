@@ -187,7 +187,7 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) 
         },
         ISSUES => {
             let filter = hematoma.core.IssueFilter {
-                project: number(req, "project"),
+                project: project_asked(req)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? },
                 resolved: query(req, "resolved") == "true",
                 words: query(req, "words"),
                 before: number(req, "before"),
@@ -294,7 +294,9 @@ fn new_project(given: str, repo: str, base: str) -> Option<Change> needs { std.s
     let name = given.trim().clone()
     if name.is_empty() || name.len() > 100 { fail Unfit { why: "A project needs a name of at most 100 characters" } }
     if hematoma.core.visible(name) != name || name.contains("\t") { fail Unfit { why: "The name of a project is one line of plain text" } }
-    let .Some(known) = repo_name(repo) else { fail Unfit { why: WRONG_REPO.clone() } }
+    // Only "Open in" needs it, so one that is elsewhere is no reason to stop.
+    let elsewhere = repo.contains("://") || repo.contains("@")
+    let known = repo_name(repo) ?? if elsewhere { "" } else { fail Unfit { why: WRONG_REPO.clone() } }
     let random = std.sys.Random.bytes(16) ?? return .None
     .Some(.AddProject { name, key: std.enc.hex_str(random), repo: known, base: base.clone() })
 }
@@ -333,6 +335,12 @@ fn text_of_issue(id: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.
     let .Some(watched) = hematoma.core.read_issue(id, std.i64.MAX)? else { return .None }
     if watched.newest is .Some(error) && text_of_error(error)? is .Some(text) { return .Some(text) }
     .Some(hematoma.core.error_text(watched.issue, name_of(watched.issue.project)?, .None, []))
+}
+
+/// By its name or its id. 0 if none is asked for.
+fn project_asked(req: http.Request) -> i64 needs { sql.Db } fails { sql.Error, Unfit } {
+    let name = query(req, "project")
+    if name.is_empty() || name == "0" { 0 } else { project_named(name)? }
 }
 
 fn name_of(project: i64) -> str needs { sql.Db } fails { sql.Error } {

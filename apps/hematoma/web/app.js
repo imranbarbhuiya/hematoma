@@ -35,8 +35,10 @@ async function api(path, options) {
   if (response.status === 401 && path !== 'login') throw new LoggedOut()
   if (response.status === 204) return null
   const text = await response.text()
-  if (response.headers.get('Content-Type')?.startsWith('text/plain')) return text
-  const answer = JSON.parse(text, exact)
+  if (response.ok && response.headers.get('Content-Type')?.startsWith('text/plain')) return text
+  let answer
+  // A proxy has pages of its own for when the server is away.
+  try { answer = JSON.parse(text, exact) } catch { throw new Error(`The server can’t be reached. Something in between answered ${response.status}.`) }
   if (!response.ok) throw new Error(answer.error)
   return answer
 }

@@ -198,7 +198,7 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
         "project" => {
             let answer = post(server, "/v1/projects", std.json.encode(NewProject { name: what, repo: without_login(order.repo) }))?
             let project = read_project(std.json.Cursor.new(answer.body)) ?? fail unreadable(server)
-            if !std.text.lower(order.repo).contains(std.text.lower(project.repo)) && !order.repo.is_empty() { std.sys.Stdio.eprintln("The project had the repository ${cell(project.repo, 200)} already, and keeps it") }
+            if project.repo.is_empty() && !order.repo.is_empty() { std.sys.Stdio.eprintln("The repository is not on GitHub, so it is left out") } else if !std.text.lower(order.repo).contains(std.text.lower(project.repo)) && !order.repo.is_empty() { std.sys.Stdio.eprintln("The project had the repository ${cell(project.repo, 200)} already, and keeps it") }
             if order.json { return print_json(answer)? }
             let rows: Vec<Vec<str>> = [["ID", "${project.id}"], ["DSN", cell(project.dsn, 300)], ["Key", cell(project.key, 100)]]
             if !project.repo.is_empty() { rows.push(["Repo", cell(project.repo, 200)]) }

@@ -39,6 +39,7 @@ curl -fsSL https://github.com/imranbarbhuiya/hematoma/releases/latest/download/h
 
 ```sh
 mkdir -p ~/.local/bin ~/.local/share/hematoma
+export PATH="$HOME/.local/bin:$PATH"
 curl -fsSL https://github.com/imranbarbhuiya/hematoma/releases/latest/download/hematoma-macos-arm64.tar.gz | tar -xz -C ~/.local/bin hematoma
 mv hematoma.env ~/.local/share/hematoma/env
 cat > ~/Library/LaunchAgents/hematoma.plist <<END
