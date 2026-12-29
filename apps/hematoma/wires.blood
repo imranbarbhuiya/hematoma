@@ -6,6 +6,7 @@ struct Wires {
     writes: std.sync.Channel<Write>
     /// Bytes of errors and uploads that wait for the disk.
     held: std.sync.Atomic<u64>
+    dictionaries: std.sync.Mutex<hematoma.core.Dictionaries>
     /// A message may be due.
     alerts: std.sync.Channel<bool>
     /// An upload of source maps waits to be read.
@@ -25,6 +26,7 @@ fn Wires.new(now: i64) -> Wires {
     Wires {
         writes: std.sync.Channel.new<Write>(WAITING),
         held: std.sync.Atomic.new<u64>(0),
+        dictionaries: std.sync.Mutex.new(hematoma.core.Dictionaries.new()),
         alerts: std.sync.Channel.new<bool>(1),
         uploads: std.sync.Channel.new<bool>(1),
         herald: std.sync.Channel.new<Ring>(4_096),
@@ -37,7 +39,7 @@ fn Wires.new(now: i64) -> Wires {
 }
 
 fn Wires.release(move w: Wires) {
-    let Wires { writes, alerts, uploads, herald, github, backups, watch, limited, .. } = move w
+    let Wires { writes, alerts, uploads, herald, github, backups, watch, limited, dictionaries, .. } = move w
     writes.close_drain { move write => turn_back(move write) }
     alerts.release()
     uploads.release()
@@ -46,6 +48,7 @@ fn Wires.release(move w: Wires) {
     backups.release()
     watch.release()
     let _ = limited.into_inner()
+    dictionaries.into_inner().release()
 }
 
 /// What the server did since it started. Reading these costs nothing, so they are no queries.

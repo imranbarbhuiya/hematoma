@@ -72,7 +72,7 @@ Every commit flushes the SQLite log. At 4,096 pages SQLite tries to copy the lat
 Errors of one kind are nearly the same text.
 
 - An issue's errors are kept in **chapters** of at most 1,024. A chapter's first error is stored compressed on its own, and is the dictionary for the others.
-- A new error is compressed against it and stored **loose**.
+- A new error is compressed against it and stored **loose**. After commit, the writer shares up to 32 dictionaries of at most 16 KiB each. A worker can compress a small error while the writer is busy. The writer uses those bytes only if the chapter still has the same first error. Otherwise it compresses the error itself. Both copies count against the queue limit.
 - When a chapter has 32 loose errors, they are written again as one compressed **pack**, with the same dictionary, in the same transaction. Reading one error opens at most one pack.
 
 What the measurements decided:
