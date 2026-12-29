@@ -1,0 +1,764 @@
+namespace hematoma.app.cli
+
+// The commands. They ask a server through the same API as the dashboard and agents do.
+
+/// Which operands and options a command takes is read from here.
+pub const COMMANDS: str = """
+    hematoma connect URL [CODE] [--name NAME]
+    hematoma listen [--project NAME] [--event new|came_back] [--issue ID] [--count N] [--follow] [--timeout TIME] [--after ID]
+    hematoma projects [--json]
+    hematoma project NAME [--repo REPO] [--json]
+    hematoma issues [--project NAME] [--resolved] [--words WORDS] [--json]
+    hematoma issue ID [--json]
+    hematoma error ID [--json]
+    hematoma find WHO [--json]
+    hematoma resolve ID
+    hematoma reopen ID
+    hematoma upload-key PROJECT
+    hematoma alert URL [--project NAME]
+    """
+
+const SECOND: u64 = 1_000_000_000
+/// How long the server may hold a request for events, in seconds.
+const HOLD: u64 = 25
+const LONGEST_PAUSE: u64 = 30
+const TIMED_OUT: u8 = 8
+/// How long somebody is waited for who doesn't read what is printed, in hundredths of a second.
+const PATIENCE: u64 = 100
+
+struct Stop {
+    why: str
+    again: Again = .Never
+    /// How many seconds the server asks to wait, or 0.
+    pause: u64 = 0
+    status: u16 = 0
+}
+
+/// Whether the same request can work later. A certificate that was never good won't be, but one that was may.
+@derive(Copy)
+enum Again {
+    Never
+    OnceReached
+    Always
+}
+
+struct Order {
+    command: str
+    operands: Vec<str> = []
+    json: bool = false
+    resolved: bool = false
+    name: str = ""
+    project: str = ""
+    repo: str = ""
+    words: str = ""
+    event: str = ""
+    issue: i64 = 0
+    /// How many events end `listen`, or 0 for none.
+    count: u64 = 1
+    /// In nanoseconds, or 0 for ever.
+    timeout: u64 = 0
+    after: Option<i64> = .None
+}
+
+fn read_order(args: Vec<str>) -> Order fails { Stop } {
+    let order = Order { command: args.get_cloned(0) ?? "" }
+    let .Some(usage) = usage_of(order.command) else { fail Stop { why: "There is no command ${clean(order.command)}. Try --help" } }
+    let given: Vec<str> = []
+    let i: u64 = 1
+    let only_operands = false
+    while i < args.len() {
+        let arg = args.get_cloned(i) ?? ""
+        i += 1
+        if only_operands || !arg.starts_with("-") {
+            order.operands.push(arg)
+            continue
+        }
+        if arg == "--" {
+            only_operands = true
+            continue
+        }
+        let (name, joined) = split_option(arg)
+        let takes_value = usage.contains("[$name ")
+        if !takes_value && !usage.contains("[$name]") { fail Stop { why: "There is no option ${clean(name)}. Use it like this: $usage" } }
+        given.push(name.clone())
+        if !takes_value {
+            if joined.is_some() { fail Stop { why: "$name takes no value" } }
+            match name {
+                "--json" => { order.json = true },
+                "--resolved" => { order.resolved = true },
+                _ => { order.count = 0 },
+            }
+            continue
+        }
+        let value = joined.clone() ?? args.get_cloned(i) ?? "--"
+        if joined.is_none() {
+            i += 1
+            if value.starts_with("--") { fail Stop { why: "$name needs a value" } }
+        }
+        match name {
+            "--name" => { order.name = value },
+            "--project" => { order.project = value },
+            "--repo" => { order.repo = value },
+            "--words" => { order.words = value },
+            "--event" => {
+                if value != "new" && value != "came_back" { fail Stop { why: "--event is new or came_back" } }
+                order.event = "issue.$value"
+            },
+            "--issue" => { order.issue = read_id(value, "an issue")? },
+            "--count" => {
+                order.count = (std.num.parse_u32(value) ?? 0).to_u64()
+                if order.count == 0 { fail Stop { why: "--count needs a number of events, from 1" } }
+            },
+            "--timeout" => { order.timeout = read_time(value)? },
+            _ => {
+                let after = std.num.parse_i64(value) ?? -1
+                if after < 0 { fail Stop { why: "--after needs the id of an event, or 0 for all" } }
+                order.after = .Some(after)
+            },
+        }
+    }
+    if given.contains("--count") && given.contains("--follow") { fail Stop { why: "--count ends after some events and --follow never does. Choose one" } }
+    let (least, most) = operands_of(usage)
+    if order.operands.len() < least || order.operands.len() > most || order.operands.contains("") { fail Stop { why: "Use it like this: $usage" } }
+    order
+}
+
+fn usage_of(command: str) -> Option<str> {
+    for line in COMMANDS.lines() { if (line.split(" ").get_cloned(1) ?? "") == command { return .Some(line.trim()) } }
+    .None
+}
+
+/// The least and the most of them.
+fn operands_of(usage: str) -> (u64, u64) {
+    let least: u64 = 0
+    let most: u64 = 0
+    for word in (usage.split(" [--").get_cloned(0) ?? "").split(" ") {
+        most += 1
+        if !word.starts_with("[") { least += 1 }
+    }
+    // The program and the command are words as well.
+    (std.num.max(least, 2) - 2, std.num.max(most, 2) - 2)
+}
+
+fn split_option(arg: str) -> (str, Option<str>) {
+    let at = arg.find("=") ?? return (arg.clone(), .None)
+    (arg[..at].clone(), .Some(arg[at + 1..].clone()))
+}
+
+fn read_id(text: str, what: str) -> i64 fails { Stop } {
+    let id = std.num.parse_i64(text) ?? 0
+    if id < 1 { fail Stop { why: "${clean(text)} is not the number of $what" } }
+    id
+}
+
+/// 30s, 30m or 2h, in nanoseconds.
+fn read_time(text: str) -> u64 fails { Stop } {
+    let units: u64 = match text { _ if text.ends_with("s") => 1, _ if text.ends_with("m") => 60, _ if text.ends_with("h") => 3600, _ => 0 }
+    let number: u64 = if units == 0 { 0 } else { (std.num.parse_u32(text[..text.len() - 1]) ?? 0).to_u64() }
+    let seconds = number * units
+    if seconds == 0 || seconds > 366 * 86_400 { fail Stop { why: "--timeout needs a time like 30s, 30m or 2h" } }
+    seconds * SECOND
+}
+
+/// Runs one command and says how it ended.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try {
+        let order = read_order(args)?
+        if order.command == "connect" { connect(order)? } else {
+            let server = saved_server()?
+            if order.command == "listen" { return listen(server, order)? }
+            obey(server, order)?
+        }
+        0
+    } catch {
+        Stop { why, .. } => { std.sys.Stdio.eprintln(why); 1 },
+        // Whoever read the output has enough of it.
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else { std.sys.Stdio.eprintln("The output can't be written: $kind"); 1 },
+    }
+}
+
+fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.sys.IoError } {
+    let what = order.operands.get_cloned(0) ?? ""
+    match order.command {
+        "projects" => {
+            let answer = get(server, "/v1/projects")?
+            if order.json { return print_json(answer)? }
+            let rows: Vec<Vec<str>> = []
+            for project in read_projects(answer)? { rows.push(["${project.id}", cell(project.name, 60), cell(project.dsn, 300)]) }
+            print_table(rows, "There are no projects yet. Add one: hematoma project NAME")?
+        },
+        "project" => {
+            let answer = post(server, "/v1/projects", std.json.encode(NewProject { name: what, repo: order.repo.clone() }))?
+            let project = read_project(std.json.Cursor.new(answer.body)) ?? fail unreadable(server)
+            if !std.text.lower(order.repo).contains(std.text.lower(project.repo)) && !order.repo.is_empty() { std.sys.Stdio.eprintln("The project had the repository ${cell(project.repo, 200)} already, and keeps it") }
+            if order.json { return print_json(answer)? }
+            let rows: Vec<Vec<str>> = [["ID", "${project.id}"], ["DSN", cell(project.dsn, 300)], ["Key", cell(project.key, 100)]]
+            if !project.repo.is_empty() { rows.push(["Repo", cell(project.repo, 200)]) }
+            print_table(rows, "")?
+        },
+        "issues" => {
+            let path = "/v1/issues?resolved=${order.resolved}&words=${escaped(order.words)}"
+            if !order.project.is_empty() { path.push("&project=${find_project(server, order.project)?.id}") }
+            let answer = get(server, path)?
+            if order.json { return print_json(answer)? }
+            let page = read_rows(answer, "issues", true) ?? fail unreadable(server)
+            print_table(page.rows, if order.resolved { "There are no resolved issues like that" } else { "There are no open issues like that" })?
+            if page.more { std.sys.Stdio.eprintln("These are the latest. Use --words or --project to find older ones") }
+        },
+        "issue" | "error" => {
+            let id = read_id(what, "an ${order.command}")?
+            let path = "/v1/${order.command}s/$id"
+            if order.json { return print_json(named(try get(server, path), "There is no ${order.command} $id")?)? }
+            let text = named(try get(server, "$path/text"), "There is no ${order.command} $id")?
+            print(clean(std.text.from_utf8_lossy(text.body)).trim())?
+        },
+        "find" => {
+            let answer = get(server, "/v1/search?for=${escaped(what)}")?
+            if order.json { return print_json(answer)? }
+            let page = read_rows(answer, "errors", false) ?? fail unreadable(server)
+            print_table(page.rows, "There are no errors of ${cell(what, 100)}. Use the exact id or email address, or the id that the SDK gave the error")?
+            if page.more { std.sys.Stdio.eprintln("These are the latest. The dashboard has the older ones") }
+        },
+        "resolve" | "reopen" => {
+            let id = read_id(what, "an issue")?
+            named(try post(server, "/v1/issues/$id/${order.command}", ""), "There is no issue $id")?
+            print(if order.command == "resolve" { "Issue $id is resolved" } else { "Issue $id is open again" })?
+        },
+        "upload-key" => {
+            let project = find_project(server, what)?
+            let answer = post(server, "/v1/projects/${project.id}/upload-key", "{\"keep\":true}")?
+            let key = std.json.Cursor.new(answer.body).str_or("key", "") ?? ""
+            if key.is_empty() { fail unreadable(server) }
+            print("export SENTRY_URL=${shell_word(server.url)}\nexport SENTRY_AUTH_TOKEN=${shell_word(key)}\nexport SENTRY_ORG=hematoma SENTRY_PROJECT=${project.id}")?
+        },
+        _ => {
+            let project: i64 = if order.project.is_empty() { 0 } else { find_project(server, order.project)?.id }
+            // The links in the messages begin with the origin of whoever adds the alert.
+            let request = http.ClientRequest.post("${server.url}/v1/alerts").with_json_body(std.json.encode(NewAlert { project, url: what })).with_header("Origin", origin_of(server.url)) ?? fail unreadable(server)
+            send(server, request)?
+            print("The alert is added. It hears about issues that are new or came back")?
+        },
+    }
+}
+
+/// Says what is missing, where the server only knows that something is.
+fn named(answer: Result<http.ClientResponse, Stop>, missing: str) -> http.ClientResponse fails { Stop } {
+    match answer {
+        .Ok(response) => response.clone(),
+        .Err(stop) => fail if stop.status == 404 && stop.again is .Never { Stop { why: missing.clone() } } else { stop.clone() },
+    }
+}
+
+@derive(std.Json)
+struct NewProject {
+    name: str
+    @std.Json(omit_empty)
+    repo: str
+}
+
+@derive(std.Json)
+struct NewAlert {
+    project: i64
+    url: str
+}
+
+@derive(std.Json)
+struct NewAgent {
+    code: str
+    name: str
+}
+
+struct Project {
+    id: i64
+    name: str
+    key: str = ""
+    repo: str = ""
+    dsn: str = ""
+}
+
+fn read_project(from: std.json.Cursor) -> Project fails { std.json.Bad } {
+    Project { id: from.field("id")?.as_i64()?, name: from.field("name")?.as_str()?, key: from.str_or("key", "")?, repo: from.str_or("repo", "")?, dsn: from.str_or("dsn", "")? }
+}
+
+fn read_projects(answer: http.ClientResponse) -> Vec<Project> fails { Stop } {
+    let projects: Vec<Project> = []
+    try {
+        let list = std.json.Cursor.new(answer.body)
+        while list.next_elem()? is .Some(item) { projects.push(read_project(item)?) }
+    } catch { std.json.Bad { .. } => fail unreadable(Server { url: answer.url.clone(), token: "" }) }
+    projects
+}
+
+fn find_project(server: Server, name: str) -> Project needs { std.sys.Host } fails { Stop } { choose_project(read_projects(get(server, "/v1/projects")?)?, name)? }
+
+/// The one with this name. Then the one with this name in other letters, and then the one with this id.
+fn choose_project(projects: Vec<Project>, name: str) -> Project fails { Stop } {
+    for project in projects { if project.name == name { return project.clone() } }
+    let alike: Vec<Project> = []
+    for project in projects { if std.text.eq_fold(project.name, name) { alike.push(project.clone()) } }
+    if alike.len() == 1 { return alike[0].clone() }
+    if alike.is_empty() { for project in projects { if "${project.id}" == name { return project.clone() } } }
+    if projects.is_empty() { fail Stop { why: "There are no projects yet. Add one: hematoma project NAME" } }
+    let names: Vec<str> = []
+    for project in projects { names.push(cell(project.name, 60)) }
+    fail Stop { why: "There is no project ${cell(name, 60)}. There is: ${std.text.join(names, ", ")}" }
+}
+
+struct Rows {
+    rows: Vec<Vec<str>>
+    more: bool
+}
+
+/// What a person needs of each issue or error, to choose one.
+fn read_rows(answer: http.ClientResponse, list: str, issues: bool) -> Rows needs { std.sys.Clock } fails { std.json.Bad } {
+    let rows: Vec<Vec<str>> = []
+    let page = std.json.Cursor.new(answer.body)
+    let items = page.field(list)?
+    let now = std.time.wall_ns() / 1_000_000
+    while items.next_elem()? is .Some(item) {
+        let message = item.str_or("message", "")?
+        let title = item.str_or("title", "")?
+        if !message.is_empty() && message != title { title.push(": $message") }
+        let row: Vec<str> = ["${item.field("id")?.as_i64()?}", age(now, item.i64_or(if issues { "last_seen" } else { "at" }, now)?)]
+        row.push(if issues { "${item.i64_or("count", 0)?}×" } else { "issue ${item.i64_or("issue", 0)?}" })
+        row.push(cell(title, 120))
+        if issues { row.push(cell(item.str_or("place", "")?, 80)) }
+        rows.push(row)
+    }
+    Rows { rows, more: page.bool_or("more", false)? }
+}
+
+fn age(now: i64, at: i64) -> str {
+    let minutes = std.num.max(now.checked_sub(at) ?? 0, 0) / 60_000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m ago" }
+    if minutes < 48 * 60 { return "${minutes / 60}h ago" }
+    "${minutes / 1440}d ago"
+}
+
+fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+fn print_json(answer: http.ClientResponse) needs { std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    if !is_json(answer.body) { fail unreadable(Server { url: answer.url.clone(), token: "" }) }
+    print(one_line(std.text.from_utf8_lossy(answer.body)))?
+}
+
+fn print_table(rows: Vec<Vec<str>>, nothing: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if rows.is_empty() {
+        std.sys.Stdio.eprintln(nothing)
+        return
+    }
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    for row in rows { std.text.push_row(mut out, row, widths) }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Strangers wrote the errors. A terminal obeys control characters, and others turn the text around.
+fn clean(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if (c < 32 && c != '\n' && c != '\t') || (c >= 127 && c <= 159) { continue }
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f { continue }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// One line of at most so many characters.
+fn cell(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in clean(text).chars() {
+        if n == most {
+            out.push("…")
+            break
+        }
+        n += 1
+        if c == '\n' || c == '\t' { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out.trim()
+}
+
+/// The same JSON. A line break can only be between its parts, and what a terminal may obey only in its texts.
+fn one_line(json: str) -> str {
+    let out = ""
+    for c in json.chars() {
+        if c == '\n' || c == '\r' { out.push(" ") } else if c >= 127 && c <= 159 { out.push("\\u00${std.text.fmt_hex_u64(c.to_u64(), 2)}") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn is_json(body: [u8]) -> bool {
+    let all = std.json.Cursor.new(body)
+    all.skip_value() ?? return false
+    all.at_end()
+}
+
+/// The output of `upload-key` is meant for a shell, which must not run anything in it.
+fn shell_word(text: str) -> str {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != ':' && c != '/' && c != '.' && c != '-' && c != '_' { return "'${text.replace("'", "'\\''")}'" }
+    }
+    text.clone()
+}
+
+fn escaped(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+struct Server {
+    /// Without a slash at its end.
+    url: str
+    /// "" for a server without a password.
+    token: str
+}
+
+fn get(server: Server, path: str) -> http.ClientResponse needs { std.sys.Host } fails { Stop } { send(server, http.ClientRequest.get("${server.url}$path"))? }
+
+fn post(server: Server, path: str, body: str) -> http.ClientResponse needs { std.sys.Host } fails { Stop } {
+    send(server, http.ClientRequest.post("${server.url}$path").with_json_body(if body.is_empty() { "{}" } else { body }))?
+}
+
+/// Gives only good answers. For all others it says what to do.
+fn send(server: Server, move request: http.ClientRequest, seconds: u64 = 30) -> http.ClientResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Stop }
+{
+    let ms = seconds * 1000
+    let asked = request.with_timeout(.{ connect_ms: 10_000, headers_ms: ms, total_ms: 2 * ms, idle_ms: ms }).with_max_response_bytes(16 * 1024 * 1024)
+    if !server.token.is_empty() { asked = asked.with_header("Authorization", "Bearer ${server.token}") ?? fail Stop { why: "The token or password has characters that can't be sent" } }
+    let answer = provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } { try http.Client.execute(asked) }
+    match answer {
+        .Ok(response) => {
+            if response.is_ok() { return response }
+            fail refusal(server, response)
+        },
+        .Err(.Request { kind, .. }) => fail unreachable(server.url, kind),
+        .Err(_) => fail unreadable(server),
+    }
+}
+
+fn unreadable(server: Server) -> Stop { Stop { why: "The answer of ${server.url} can't be read. Is that a Hematoma, and at least version 0.3?", again: .Always } }
+
+fn unreachable(url: str, kind: http.RequestError) -> Stop {
+    match kind {
+        .Dns { .. } => Stop { why: "The host of $url can't be found. Check the address and the network", again: .Always },
+        .Connect { .. } => Stop { why: "Nothing answers at $url. Check that Hematoma runs there", again: .Always },
+        .Timeout { .. } => Stop { why: "$url took too long to answer. Try again later", again: .Always },
+        .Tls { kind: fault, detail } => Stop {
+            why: match fault {
+                .Expired | .UnknownCa | .HostnameMismatch | .BadCert => "The certificate of $url can't be trusted. Renew it, or check the address",
+                _ => if detail.contains("/cacerts") { "This computer has no list of trusted certificates. Install the package ca-certificates" } else { "TLS with $url failed. This program needs TLS 1.3, so turn that on in the proxy there" },
+            },
+            again: .OnceReached,
+        },
+        .InvalidUrl { .. } => Stop { why: "$url is not a good address. Run: hematoma connect URL CODE" },
+        _ => Stop { why: "The connection to $url broke. Try again", again: .Always },
+    }
+}
+
+fn refusal(server: Server, response: http.ClientResponse) -> Stop {
+    let status = response.status
+    let url = server.url
+    let said = cell(std.json.Cursor.new(response.body).str_or("error", "") ?? "", 300)
+    // Proxies answer with pages of their own while the server starts again.
+    let again: Again = if status >= 500 || status == 408 || status == 429 || (status == 404 && said.is_empty()) { .Always } else { .Never }
+    let why = match status {
+        401 => if server.token.is_empty() { "$url has a password. Make a code there under Agents, and run: hematoma connect $url CODE" } else { "$url did not accept the token. Make a code there under Agents, and run: hematoma connect $url CODE" },
+        _ if status >= 300 && status < 400 => "$url sends this on to ${cell(response.header("location") ?? "another address", 200)}. Connect to that address instead",
+        404 => "$url has no such page. Is that a Hematoma, and at least version 0.3?",
+        _ if !said.is_empty() => said,
+        _ => "$url answered $status. Look at its log, or at the proxy in front of it",
+    }
+    Stop { why, again, pause: std.num.min(response.retry_after_secs() ?? 0, 3600), status }
+}
+
+fn connect(order: Order) needs { std.sys.Host } fails { Stop, std.sys.IoError } {
+    let url = read_address(order.operands.get_cloned(0) ?? "")?
+    let password = std.sys.Env.var_non_empty("HEMATOMA_PASSWORD") ?? ""
+    if url.starts_with("http://") && !is_near(url) { std.sys.Stdio.eprintln("Anybody between here and $url can read the token, because it is not https") }
+    // A code works only once, so the file has to be possible before it is used.
+    let folder = settings_folder()?
+    let draft = "$folder/server.json.${std.sys.Process.pid()}"
+    let file = open_draft(folder, draft) ?? fail Stop { why: "The folder $folder can't be written to. Make that possible, or set HEMATOMA_URL and HEMATOMA_TOKEN" }
+    let token = trade(order, url, password) catch {
+        stop => {
+            std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.remove(draft) ?? ()
+            fail stop
+        },
+    }
+    let saved = try {
+        std.sys.Fs.write_all(file, std.json.encode(Settings { url: url.clone(), token }))?
+        std.sys.Fs.sync(file, .Ordered)?
+        std.sys.Fs.rename(draft, "$folder/server.json")?
+    }
+    std.sys.Fs.close_quiet(move file)
+    if saved.is_err() {
+        std.sys.Fs.remove(draft) ?? ()
+        fail Stop { why: "The token could not be saved in $folder. Make a new code when there is space, and connect again" }
+    }
+    print("Connected to $url")?
+}
+
+/// A token for a code, or for the password, or "" where none is needed.
+fn trade(order: Order, url: str, password: str) -> str needs { std.sys.Host } fails { Stop } {
+    let code = order.operands.get_cloned(1) ?? ""
+    if code.is_empty() {
+        if password.is_empty() {
+            get(Server { url: url.clone(), token: "" }, "/v1/me")?
+            return ""
+        }
+        let owner = Server { url: url.clone(), token: password.clone() }
+        let made = post(owner, "/v1/agents", "") catch { stop => fail if stop.status == 401 { Stop { why: "$url did not accept the password in HEMATOMA_PASSWORD" } } else { stop } }
+        code = std.json.Cursor.new(made.body).str_or("code", "") ?? ""
+        if code.is_empty() { fail unreadable(owner) }
+    }
+    let nobody = Server { url: url.clone(), token: "" }
+    let answer = post(nobody, "/v1/connect", std.json.encode(NewAgent { code, name: if order.name.is_empty() { own_name() } else { order.name.clone() } })) catch {
+        stop => fail if stop.status == 401 { Stop { why: "The code is wrong, used or too old. Make a new one at $url under Agents" } } else { stop },
+    }
+    let token = std.json.Cursor.new(answer.body).str_or("token", "") ?? ""
+    if token.is_empty() { fail unreadable(nobody) }
+    token
+}
+
+fn own_name() -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var_non_empty("USER") ?? ""
+    let host = std.sys.Env.hostname() ?? ""
+    let name = cell(if user.is_empty() || host.is_empty() { "$user$host" } else { "$user@$host" }, 60)
+    if name.is_empty() { "cli" } else { name }
+}
+
+/// The address as others can add a path to it. People copy it out of the browser.
+fn read_address(text: str) -> str fails { Stop } {
+    let bad = Stop { why: "${clean(text)} is not an address like https://errors.example.com" }
+    let url = text.trim()
+    for mark in ["#", "?"] { url = url.split(mark).get_cloned(0) ?? "" }
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    let parsed = http.parse_url(url) ?? fail bad
+    if parsed.host.is_empty() || parsed.host.contains("@") || clean(url) != url || url.contains(" ") { fail bad }
+    url
+}
+
+fn origin_of(url: str) -> str { std.text.join(url.split("/").slice(0, 3), "/") }
+
+/// Whether the way there is this computer or a private network.
+fn is_near(url: str) -> bool {
+    let u = http.parse_url(url) ?? return false
+    match http.parse_ip(u.host.replace("[", "").replace("]", "")) {
+        .Some(.V4 { addr }) => is_private(addr),
+        .Some(.V6 { hi, lo }) => (hi == 0 && lo == 1) || hi >> 57 == 0x7e || hi >> 54 == 0x3fa || (hi == 0 && lo >> 32 == 0xffff && is_private(lo.to_u32())),
+        // Names without a dot are of the own network.
+        .None => !u.host.contains(".") || u.host.ends_with(".local") || u.host.ends_with(".localhost") || u.host.ends_with(".internal"),
+    }
+}
+
+fn is_private(addr: u32) -> bool {
+    addr >> 24 == 127 || addr >> 24 == 10 || addr >> 20 == 0xac1 || addr >> 16 == 0xc0a8 || addr >> 16 == 0xa9fe || addr >> 22 == 0x191
+}
+
+@derive(std.Json)
+struct Settings {
+    url: str
+    token: str
+}
+
+fn settings_folder() -> str needs { std.sys.Env } fails { Stop } {
+    let home = std.sys.config_dir_for(.Posix) ?? fail Stop { why: "There is no home folder to keep the token in. Set HEMATOMA_URL and HEMATOMA_TOKEN" }
+    "$home/hematoma"
+}
+
+/// Nobody else can ever open the file or the folder.
+fn open_draft(folder: str, draft: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? {
+        std.sys.Fs.make_dir_all(std.path.parent(folder) ?? "/")?
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+    }
+    std.sys.Fs.remove(draft) ?? ()
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(draft), .CreateNew, 0o600)?
+}
+
+fn saved_server() -> Server needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let token = std.sys.Env.var_non_empty("HEMATOMA_TOKEN")
+    let named = std.sys.Env.var_non_empty("HEMATOMA_URL")
+    let url = if named is .Some(u) { read_address(u)? } else { "" }
+    if !url.is_empty() && token is .Some(t) { return Server { url, token: t.clone() } }
+    let file = "${settings_folder()?}/server.json"
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if !url.is_empty() { return Server { url, token: "" } }
+            fail Stop { why: "This computer is not connected to a Hematoma. Run: hematoma connect URL CODE" }
+        },
+        _ => fail Stop { why: "$file can't be read. Connect again: hematoma connect URL CODE" },
+    }
+    let saved = std.json.decode<Settings>(text) ?? fail Stop { why: "$file is damaged. Connect again: hematoma connect URL CODE" }
+    // A token is never sent to another server than the one it is from.
+    if url.is_empty() || url == saved.url { Server { url: saved.url, token: token ?? saved.token } } else { Server { url, token: "" } }
+}
+
+/// How far `listen` is. Whoever prints or ends holds it, so that a line is never cut and never lost.
+@derive(Copy)
+struct Progress {
+    /// The last event that was printed or passed over, or -1.
+    cursor: i64
+    /// How many are still to print, or 0 for all that ever come.
+    left: u64
+}
+
+/// The asking runs beside this, which waits for the end of the time, a signal, or the reader going away. So these
+/// count also while a request hangs.
+fn listen(server: Server, order: Order) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let deadline: Option<u64> = if order.timeout == 0 { .None } else { .Some(std.sys.Clock.now() + order.timeout) }
+    // Before the other thread starts, so that it leaves the signals to this one.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let progress = std.sync.Mutex.new(Progress { cursor: order.after ?? -1, left: order.count })
+    defer { let _ = progress.into_inner() }
+    scope {
+        let asking = fork { ask_until_done(server, order, progress) }
+        let code = wait_for_end(signals, deadline) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("This computer can't wait for events: $kind"); 1 } }
+        for _ in 0..PATIENCE {
+            if std.sync.Mutex.try_with(progress, { p => end(p, code) }).is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        std.sys.Process.exit(code)
+        asking.join_ok()
+        code
+    }
+}
+
+fn end(progress: Progress, code: u8) needs { std.sys.Process, std.sys.Stdio } {
+    if code == TIMED_OUT { std.sys.Stdio.eprintln(if progress.cursor < 0 { "The time is up, and the server never answered" } else { "The time is up. To go on from here: --after ${progress.cursor}" }) }
+    std.sys.Process.exit(code)
+}
+
+fn wait_for_end(signals: std.sys.SignalWatcher, deadline: Option<u64>) -> u8 needs { std.sys.Clock, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let reader: std.sys.Token = std.sys.Token { raw: 1 }
+    let poller = std.sys.Poll.open()?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))? }
+    // A file can't be watched, and has no reader that goes away.
+    std.sys.Poll.register(mut poller, 1, reader, std.sys.Interest.of(.Writable).with(.Edge)) ?? ()
+    let events = Vec.new<std.sys.PollEvent>()
+    while true {
+        let left: Option<u64> = .None
+        if deadline is .Some(at) {
+            let now = std.sys.Clock.now()
+            if now >= at { return TIMED_OUT }
+            left = .Some(at - now)
+        }
+        std.sys.Poll.wait(mut poller, mut events, left)?
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) { return (128 + signal.number()).to_u8() }
+        for event in events { if event.token.raw == reader.raw && (event.hangup || event.error) { return 0 } }
+    }
+    0
+}
+
+fn ask_until_done(server: Server, order: Order, progress: std.sync.Mutex<Progress>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+{
+    try { ask_for_events(server, order, progress)? } catch {
+        Stop { why, .. } => std.sys.Stdio.eprintln(why),
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { std.sys.Process.exit(0) }
+            std.sys.Stdio.eprintln("The events can't be written: $kind")
+        },
+    }
+    std.sys.Process.exit(1)
+}
+
+fn ask_for_events(server: Server, order: Order, progress: std.sync.Mutex<Progress>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    fails { Stop, std.sys.IoError }
+{
+    let line = Line {}
+    let cursor = order.after ?? -1
+    if cursor < 0 {
+        // Without waiting. If a request that waits breaks off, nobody knows where it began.
+        cursor = read_page(server, ask_again(mut line, server, "/v1/events")?)?.cursor
+        std.sync.Mutex.with(progress, { mut p => { p.cursor = cursor } })
+    }
+    let filter = if order.event.is_empty() { "" } else { "&event=${order.event}" }
+    if order.issue > 0 { filter.push("&issue=${order.issue}") }
+    if !order.project.is_empty() { filter.push("&project=${choose_project(read_projects(ask_again(mut line, server, "/v1/projects")?)?, order.project)?.id}") }
+    std.sys.Stdio.eprintln("Listening to ${server.url}")
+    while true {
+        let since = std.sys.Clock.now()
+        let page = read_page(server, ask_again(mut line, server, "/v1/events?after=$cursor&wait=$HOLD$filter")?)?
+        cursor = std.sync.Mutex.with(progress, { mut p => print_events(mut p, page)? })
+        // Something in between may answer without waiting.
+        if page.events.is_empty() && std.sys.Clock.now() - since < SECOND { std.sys.Clock.sleep(std.time.seconds(1)) }
+    }
+}
+
+/// The new cursor. The last event that was asked for ends the program right here, before anything else can.
+fn print_events(mut progress: Progress, page: Page) -> i64 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    for event in page.events {
+        if event.id <= progress.cursor { continue }
+        print(event.line)?
+        progress.cursor = event.id
+        if progress.left == 1 { std.sys.Process.exit(0) }
+        progress.left = std.num.max(progress.left, 1) - 1
+    }
+    // An older cursor without events is of a server that was set back to a backup.
+    progress.cursor = if page.events.is_empty() { page.cursor } else { std.num.max(progress.cursor, page.cursor) }
+    progress.cursor
+}
+
+struct Event {
+    id: i64
+    line: str
+}
+
+struct Page {
+    events: Vec<Event>
+    cursor: i64
+}
+
+fn read_page(server: Server, answer: http.ClientResponse) -> Page fails { Stop } {
+    let events: Vec<Event> = []
+    try {
+        let page = std.json.Cursor.new(answer.body)
+        let list = page.field("events")?
+        while list.next_elem()? is .Some(item) { events.push(Event { id: item.field("id")?.as_i64()?, line: one_line(std.text.from_utf8_lossy(item.raw()?)) }) }
+        Page { events, cursor: page.field("cursor")?.as_i64()? }
+    } catch { std.json.Bad { .. } => fail unreadable(server) }
+}
+
+/// What was said about the connection, and how long to wait before the next try.
+struct Line {
+    said: str = ""
+    pause: u64 = 1
+    reached: bool = false
+}
+
+/// Asks until there is an answer, or a reason why there never will be.
+fn ask_again(mut line: Line, server: Server, path: str) -> http.ClientResponse
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    fails { Stop }
+{
+    while true {
+        let stop = unreadable(server)
+        match try send(server, http.ClientRequest.get("${server.url}$path"), HOLD + 15) {
+            .Ok(answer) => if is_json(answer.body) {
+                if !line.said.is_empty() { std.sys.Stdio.eprintln("${server.url} answers again") }
+                line = Line { reached: true }
+                return answer
+            },
+            .Err(e) => { stop = e },
+        }
+        let hopeless = match stop.again { .Never => true, .OnceReached => !line.reached, .Always => false }
+        if hopeless { fail stop }
+        if stop.why != line.said {
+            std.sys.Stdio.eprintln("Still trying. ${stop.why}")
+            line.said = stop.why.clone()
+        }
+        std.sys.Clock.sleep(std.time.seconds((if stop.pause > 0 { stop.pause } else { line.pause }).to_i64()))
+        line.pause = std.num.min(2 * line.pause, LONGEST_PAUSE)
+    }
+    fail unreadable(server)
+}
