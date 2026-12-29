@@ -192,10 +192,10 @@ enum Next {
     Wait(Listener)
 }
 
-fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.Places, wires: Wires, setup: Setup, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
+fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.Places, mut last: Option<LastProject>, wires: Wires, setup: Setup, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
 {
     match route {
-        ENVELOPE | STORE | REPORT => take_errors(mut places, wires, route, req)?,
+        ENVELOPE | STORE | REPORT => take_errors(mut places, mut last, wires, route, req)?,
         PREFLIGHT => .Reply(http.Response.no_content()),
         ORGANIZATION | RELEASE | UPLOAD_OPTIONS | CHUNK | ASSEMBLE => upload_maps(route, req)?,
         PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8")),
@@ -622,8 +622,23 @@ fn missing() -> http.Response { refused(404, "There is no such thing") }
 @derive(std.Json)
 struct Taken { id: str }
 
-fn take_errors(mut places: hematoma.core.Places, wires: Wires, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
-    let .Some(entrance) = hematoma.core.entrance_of(project_key(req))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
+// Each worker remembers just its last successful lookup. The writer changes
+// the generation after a deletion or a change of hiding rules, before it replies.
+struct LastProject {
+    generation: u64
+    key: str
+    entrance: hematoma.core.Entrance
+}
+
+fn entrance_for(mut last: Option<LastProject>, key: str, generation: u64) -> Option<hematoma.core.Entrance> needs { sql.Db } fails { sql.Error } {
+    if last is .Some(found) && found.generation == generation && found.key == key { return .Some(found.entrance.clone()) }
+    let .Some(entrance) = hematoma.core.entrance_of(key)? else { return .None }
+    last = .Some(LastProject { generation, key: key.clone(), entrance: entrance.clone() })
+    .Some(entrance)
+}
+
+fn take_errors(mut places: hematoma.core.Places, mut last: Option<LastProject>, wires: Wires, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let .Some(entrance) = entrance_for(mut last, project_key(req), wires.entrances.load(.Acquire))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
     let project = entrance.project
     if route != REPORT && req.param(0) != .Some("$project") { return .Reply(refused(401, "The key belongs to another project")) }
     let arrivals: Vec<hematoma.core.Arrival> = []

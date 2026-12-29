@@ -180,6 +180,7 @@ fn commit_one(mut writer: hematoma.core.Writer, wires: Wires, act: Act) -> Optio
 /// What a group of changes comes to, besides their answers.
 struct Outcome {
     batch: hematoma.core.Batch
+    entrances_changed: bool = false
     news: bool = false
     uploaded: bool = false
     github: bool = false
@@ -214,6 +215,7 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
         answers
     }?
     ok = true
+    if outcome.entrances_changed { let _ = wires.entrances.fetch_add(1, .Release) }
     writer.publish(wires.dictionaries)
     wires.pulse.stuck.store(0, .Release)
     wires.pulse.commit_us.store((std.sys.Clock.now() - began) / 1_000, .Relaxed)
@@ -273,6 +275,7 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
         },
         .Hide { project, names, usual } => {
             if !hematoma.core.set_hidden(tx, project, names, usual)? { return missing() }
+            outcome.entrances_changed = true
             by.log(tx, .Project(project), "project", "changed what is hidden in new errors", "", now)?
             http.Response.no_content()
         },
@@ -357,6 +360,7 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
         },
         .DeleteProject(id) => {
             let .Some(name) = writer.delete_project(tx, id)? else { return missing() }
+            outcome.entrances_changed = true
             by.log(tx, .Project(id), "project", "deleted the project $name", "", now)?
             http.Response.no_content()
         },

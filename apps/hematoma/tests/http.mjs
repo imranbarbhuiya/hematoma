@@ -218,6 +218,23 @@ test('secrets are hidden before anything is stored', async () => {
   await server.stop()
 })
 
+test('every worker uses the latest hiding rules and forgets a deleted project', async () => {
+  const server = await start(binary, join(newFolder(), 'settings.db'))
+  const project = await addProject(server, 'shop')
+  const post = () => send(server, project, envelope(event({ extra: { colour: 'red' } })))
+  const burst = () => Promise.all(Array.from({ length: 16 }, post))
+  for (const response of await burst()) assert.equal(response.status, 200)
+  assert.equal((await server.api('/v1/projects/1/hide', { method: 'POST', body: JSON.stringify({ names: ['colour'] }) })).status, 204)
+  for (const response of await burst()) assert.equal(response.status, 200)
+  for (let id = 1; id <= 32; id++) {
+    const { error } = await (await server.api(`/v1/errors/${id}`)).json()
+    assert.equal(error.extra.colour, id <= 16 ? 'red' : '[hidden]')
+  }
+  await gone(server, '/v1/projects/1')
+  for (const response of await burst()) assert.equal(response.status, 401)
+  await server.stop()
+})
+
 test('concurrent envelopes keep their answers and order across a crash and restart', async () => {
   const data = join(newFolder(), 'ordered.db')
   // To exercise an upgrade, write the first, incomplete pack with an older release.
