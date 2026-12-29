@@ -19,6 +19,7 @@ const VERSION = read('../apps/hematoma/main.blood').match(/VERSION: str = "([^"]
 const PROMPT = `Read ${SITE}/agents.md and set up Hematoma, a self-hosted error tracker, in this project.`
 
 const out = (path, content) => {
+  if (/\bSITE\b/.test(content)) throw new Error(`${path} says SITE where the address of the website belongs`)
   const target = join(here, 'dist', path)
   mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, content)
@@ -92,7 +93,7 @@ function render(page) {
       },
     },
   })
-  const html = marked.parse(page.markdown.replace(/```text prompt[\s\S]*?```/, (block) => block.replace(/SITE\/agents\.md/, () => `${SITE}/agents.md`)).replaceAll('SITE/', `${SITE}/`))
+  const html = marked.parse(page.markdown.replace(/```text prompt[\s\S]*?```/, (block) => block.replace(/SITE\/agents\.md/, () => `${SITE}/agents.md`)).replaceAll('SITE', SITE))
   let group = 0
   return html
     .replace(/(?:<!--tab [^>]+-->[\s\S]*?<!--end-->\s*)+/g, (block) => {
