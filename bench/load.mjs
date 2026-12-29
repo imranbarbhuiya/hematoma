@@ -1,6 +1,7 @@
 // node bench/load.mjs BINARY ERRORS.jsonl [SENDERS]
 // Use "sink" as BINARY to measure the same senders against an HTTP server
 // that reads every byte and immediately acknowledges it, without storage.
+// COMMITS=1 also reads the transaction counter after timing, before the kill.
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -46,9 +47,17 @@ if (binary === 'sink') {
 } else {
   const server = await start(binary, data)
   const project = await addProject(server, 'bench')
+  async function commits() {
+    const text = await (await server.api('/metrics')).text()
+    const match = text.match(/^hematoma_commits_total (\d+)/m)
+    assert.ok(match, 'missing commit counter')
+    return Number(match[1])
+  }
+  const initial = process.env.COMMITS === '1' ? await commits() : undefined
   const before = usage(server.child.pid)
   const result = await run(new URL(server.url).port, project)
   const after = usage(server.child.pid)
+  if (initial !== undefined) result.commits = (await commits()) - initial
   await server.stop('SIGKILL')
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(data)
@@ -56,5 +65,6 @@ if (binary === 'sink') {
   db.close()
   result.serverUs = Math.round(1e6 * (after.seconds - before.seconds) / result.errors)
   result.rssMiB = Math.round(after.rss / 1024)
+  result.rssGrowthBytesPerError = Math.round(1024 * (after.rss - before.rss) / result.errors)
   console.log(JSON.stringify(result))
 }
