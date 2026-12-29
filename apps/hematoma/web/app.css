@@ -33,18 +33,32 @@ button, .button {
   background: var(--press); font-weight: 600; text-decoration: none; cursor: pointer; white-space: nowrap;
 }
 button.main { background: var(--act); color: var(--on-act); }
-button.link { background: none; padding: 0; font-weight: 500; text-decoration: underline; text-underline-offset: .2em; }
+button.link { background: none; padding: 0; text-align: left; font-weight: 500; text-decoration: underline; text-underline-offset: .2em; }
 button.quiet { background: none; padding-inline: 0; color: var(--bad); }
 button.quiet:hover { text-decoration: underline; text-underline-offset: .2em; }
 button.danger { background: var(--bad); color: var(--sheet); }
 button:disabled { opacity: .5; cursor: default; }
 input, select { background: var(--sheet); border: 1px solid var(--line); border-radius: .6rem; padding: .45rem .75rem; min-width: 0; }
 
+.unseen { position: fixed; top: 0; opacity: 0; }
+
+/* Two halves of one button, with a menu under them. */
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.split { position: relative; display: flex; gap: 1px; }
+.half:not([hidden]) + .half { border-radius: 0 99px 99px 0; padding-inline: .75rem .85rem; }
+.half:first-child { border-radius: 99px 0 0 99px; padding-right: .75rem; }
+.more::after { content: ""; display: inline-block; width: .4em; height: .4em; margin: 0 .1em .2em; border: solid; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.more:not(:empty)::after { margin-left: .6em; }
+.menu { position: absolute; top: calc(100% + .35rem); left: 0; z-index: 1; display: grid; min-width: 11rem; padding: .35rem; background: var(--sheet); border: 1px solid var(--line); border-radius: 1rem; box-shadow: 0 .5rem 1.5rem color-mix(in oklab, var(--ink) 18%, transparent); }
+.menu button { background: none; border-radius: .7rem; padding: .6rem .75rem; font-weight: 500; text-align: left; }
+.menu button:hover, .menu button:focus { background: var(--press); }
+
 /* The two panes: what hurts, and one of them up close. */
 .app { display: grid; grid-template: auto minmax(0, 1fr) / minmax(20rem, 27rem) minmax(0, 1fr); height: 100dvh; }
 .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: .75rem; padding: .6rem 1.25rem; }
 .brand { font-size: 1.2rem; font-weight: 700; letter-spacing: -.02em; text-decoration: none; margin-right: auto; }
 .bar input { width: min(22rem, 40vw); }
+.bar select { max-width: 14rem; }
 .list, .detail { overflow-y: auto; overscroll-behavior: contain; }
 .list { padding: .25rem .5rem 2rem .75rem; }
 .detail { background: var(--sheet); border-radius: 1.5rem 0 0 0; padding: 2rem clamp(1rem, 4vw, 3.5rem) 5rem; }
@@ -77,12 +91,14 @@ input, select { background: var(--sheet); border: 1px solid var(--line); border-
 
 .head { display: flex; flex-wrap: wrap; gap: .75rem 2rem; align-items: start; justify-content: space-between; }
 .head > div { flex: 1 1 24rem; min-width: 0; }
+.head > .actions { flex: none; }
+.head + .small:not(:empty) { margin-top: .75rem; }
 h1 { font-size: 1.75rem; line-height: 1.2; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; text-wrap: balance; }
 h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .said { font-size: 1.125rem; margin-top: .35rem; overflow-wrap: anywhere; }
 .facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin-top: 1.25rem; }
 .facts dt { color: var(--soft); font-size: .875rem; }
-.facts dd { font-weight: 600; }
+.facts dd { font-weight: 600; overflow-wrap: anywhere; }
 
 .days { margin-top: 1.5rem; }
 .bars { display: flex; align-items: end; gap: 2px; height: 3.5rem; }
@@ -134,10 +150,19 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 
 .center { min-height: 100dvh; display: grid; place-content: center; padding: 1.5rem; }
 .center form { display: grid; gap: 1rem; width: min(22rem, 100vw - 3rem); }
+.prompt { display: grid; gap: .75rem; margin-top: 1.25rem; }
+.prompt p:not(:empty) + p { margin-top: .35rem; }
+.start .prompt .raw { font-size: .9375rem; }
+.start > .small { margin-top: .75rem; }
+.news:not(:empty) { margin-top: 1.25rem; padding: .75rem 1rem; border-radius: 1rem; background: var(--paper); overflow-wrap: anywhere; }
+.news ul { margin: .25rem -.75rem 0; }
+.command { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem .75rem; align-items: center; margin-top: 1rem; }
+.command > p { grid-column: 1 / -1; }
 .row { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1rem; }
 .row input { flex: 1 1 14rem; }
-.setup { display: grid; gap: .5rem; margin-top: 1.25rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--line); }
-.setup h2 { margin: 0; }
+.setup { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; margin-top: 1.25rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--line); }
+.setup h2 { margin: 0; overflow-wrap: anywhere; }
+.setup .row { margin: .5rem 0; }
 .maps { display: grid; gap: .5rem; justify-items: start; padding: .75rem 0; }
 .maps > .raw { width: 100%; }
 .uploads { display: grid; gap: .5rem; }
@@ -146,10 +171,12 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 
 @media (max-width: 52rem) {
   .app { grid-template-columns: minmax(0, 1fr); }
-  .bar { flex-wrap: wrap; padding: .6rem 1rem; }
+  .bar { flex-wrap: wrap; gap: .25rem .6rem; padding: .6rem 1rem; }
   .bar input { order: 1; width: 100%; }
+  .bar select { order: 1; flex: 1 1 100%; max-width: none; }
+  .bar .button { background: none; padding-inline: .35rem; }
   .detail { border-radius: 1.25rem 1.25rem 0 0; padding: 1.25rem 1rem 4rem; }
-  .app[data-pane=list] .detail, .app[data-pane=detail] .list, .app[data-pane=detail] .bar input { display: none; }
+  .app[data-pane=list] .detail, .app[data-pane=detail] .list, .app[data-pane=detail] .bar :is(input, select) { display: none; }
   .close { display: inline-block; margin-bottom: 1rem; }
   h1 { font-size: 1.4rem; }
   .pairs { grid-template-columns: minmax(0, 1fr); gap: 0; }
