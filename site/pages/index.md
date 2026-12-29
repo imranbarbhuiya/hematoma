@@ -53,6 +53,9 @@ Run these commands in the repository. For the rows of 3,000, take the first 3,00
 
 ```sh
 bench/errors/make.sh 30000
-node bench/run.mjs ./hematoma bench/errors/node.jsonl
-node bench/run.mjs ./hematoma bench/errors/python.jsonl
+for round in 1 2 3; do
+  for sdk in node python; do
+    node bench/run.mjs ./hematoma bench/errors/$sdk.jsonl
+  done
+done
 ```
