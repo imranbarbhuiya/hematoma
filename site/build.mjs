@@ -28,7 +28,7 @@ const plain = (html) => html.replace(/<[^>]+>/g, '').replace(/&(?:#x([0-9a-f]+)|
 const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 
 const theme = createCssVariablesTheme({ name: 'leaflet', variablePrefix: '--code-', fontStyle: false })
-const highlighter = await createHighlighter({ themes: [theme], langs: ['sh', 'js', 'python', 'json', 'toml', 'nginx', 'ini'] })
+const highlighter = await createHighlighter({ themes: [theme], langs: ['sh', 'js', 'python', 'json', 'toml', 'nginx', 'ini', 'yaml'] })
 const highlight = (text, lang) => (highlighter.getLoadedLanguages().includes(lang) ? highlighter.codeToHtml(text, { lang, theme: 'leaflet' }).replace(/<pre[^>]*>/, '<pre tabindex="0">') : `<pre tabindex="0"><code>${escape(text)}</code></pre>`)
 /** With `$ ` before the commands, the rest is what they print. */
 const session = (text) => `<pre tabindex="0"><code>${text.split('\n').map((line) => (line.startsWith('$ ') ? `<b>${escape(line)}</b>` : escape(line))).join('\n')}</code></pre>`
@@ -37,7 +37,7 @@ const code = (text, lang) => `<div class="code${lang === 'sh' || !text.includes(
 // Pages: what is in pages/, and what is made of other files.
 
 const changelog = read('../CHANGELOG.md').replace('# Changelog\n', '# Changelog\n\nWhat each version of Hematoma brought.\n').replaceAll('](docs/install.md)', '](/agents/install)')
-const sources = { '/': 'pages/index.md', '/docs/install': 'pages/docs/install.md', '/docs/sdks': 'pages/docs/sdks.md', '/docs/source-maps': 'pages/docs/source-maps.md', '/docs/alerts': 'pages/docs/alerts.md', '/docs/backups': 'pages/docs/backups.md', '/docs/security': 'pages/docs/security.md', '/agents': 'pages/agents/index.md', '/agents/install': '../docs/install.md', '/agents/mcp': 'pages/agents/mcp.md', '/agents/events': 'pages/agents/events.md', '/agents/cli': 'pages/agents/cli.md' }
+const sources = { '/': 'pages/index.md', '/docs/install': 'pages/docs/install.md', '/docs/people': 'pages/docs/people.md', '/docs/issues': 'pages/docs/issues.md', '/docs/hidden-data': 'pages/docs/hidden-data.md', '/docs/monitoring': 'pages/docs/monitoring.md', '/docs/sdks': 'pages/docs/sdks.md', '/docs/source-maps': 'pages/docs/source-maps.md', '/docs/alerts': 'pages/docs/alerts.md', '/docs/backups': 'pages/docs/backups.md', '/docs/security': 'pages/docs/security.md', '/agents': 'pages/agents/index.md', '/agents/install': '../docs/install.md', '/agents/mcp': 'pages/agents/mcp.md', '/agents/events': 'pages/agents/events.md', '/agents/cli': 'pages/agents/cli.md' }
 const pages = [...Object.entries(sources).map(([url, path]) => ({ url, markdown: read(path) })), { url: '/api', markdown: api.page() }, { url: '/changelog', markdown: changelog }]
 for (const page of pages) {
   const [, title, description] = page.markdown.match(/^# (.+)\n+(.+)\n/)
@@ -83,6 +83,8 @@ function render(page) {
       },
       link({ href, tokens }) {
         const words = this.parser.parseInline(tokens)
+        // A release such as shop@2.9.0 looks like an email address.
+        if (href.startsWith('mailto:')) return words
         if (!href.startsWith('/')) return `<a href="${escape(href)}">${words}</a>`
         page.links.push(href)
         const [url, anchor] = href.split('#')
@@ -98,7 +100,7 @@ function render(page) {
       return tabs(all, `${slug(page.url) || 'home'}-${++group}`)
     })
     .replace(/(?:<!--care-->[\s\S]*?<!--\/care-->\s*)+/g, (block) => `<div class="care">${block.replace(/<!--\/?care-->/g, '')}</div>`)
-    .replace(/(<p>\s*)?<code>(GET|POST|DELETE) (\/v1[^<]*)<\/code><\/p>/g, (_, __, method, path) => `<p class="route ${method.toLowerCase()}"><b>${method}</b> <code>${path}</code></p>`)
+    .replace(/(<p>\s*)?<code>(GET|POST|DELETE) (\/[^<]*)<\/code><\/p>/g, (_, __, method, path) => `<p class="route ${method.toLowerCase()}"><b>${method}</b> <code>${path}</code></p>`)
 }
 
 /** Blocks that follow each other and have a title become tabs. */
@@ -138,9 +140,9 @@ const line = (page) => `- [${page.title}](${SITE}${page.file}): ${page.descripti
 const byUrl = (urls) => urls.map((url) => line(pageOf(url))).join('\n')
 const about = `# Hematoma
 
-> A self-hosted error tracker: one program, and one SQLite file with every error in it. It takes what the Sentry SDKs send, groups it into issues, and tells you and your coding agent when one is new or came back.
+> A self-hosted error tracker: one program, and one SQLite file with every error in it. It takes what the Sentry SDKs send, groups it into issues, and tells you and your coding agent when one is new, came back, or has far more errors than usual.
 
-It is early: the version is ${VERSION}. The source is at https://github.com/imranbarbhuiya/hematoma, under the MIT licence.`
+The version is ${VERSION}. The source is at https://github.com/imranbarbhuiya/hematoma, under the MIT licence.`
 out('llms.txt', `${about}
 
 If a person asked you to set up Hematoma, read ${SITE}/agents.md. If they have a server already, read /agents.md on that server instead, which has every step with its address in it.

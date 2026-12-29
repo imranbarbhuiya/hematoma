@@ -19,12 +19,16 @@ You can also [do it by hand](/docs/install). It is one program to start, and one
 ## What it does
 
 - It takes errors from the Sentry SDKs, or as plain JSON from anything else, and keeps every one of them.
-- It groups them into issues that survive moved code, and opens a resolved issue again when it comes back.
+- It groups them into issues that survive moved code. [Resolve](/docs/issues#resolve) knows your releases, so old copies of your app don't open an issue again.
 - It shows the code you wrote, also for minified JavaScript, with [source maps](/docs/source-maps).
 - It finds the errors of a person by their id or email address.
-- It tells you in Slack, Discord or anything that takes JSON when an issue is new or came back. [Alerts](/docs/alerts)
+- It tells you in Slack, Discord or anything that takes JSON when an issue is new, came back, or has far more errors than usual. [Alerts](/docs/alerts)
 - It wakes your agent for the same reasons, with a command, MCP events or plain HTTP. [Events](/agents/events)
-- Agents read, add and resolve. They can't delete issues or projects.
+- Agents read, comment, resolve and assign, each for the person who connected it. They can't delete issues or projects.
+- Everybody has an account, and sees all projects or some. Each issue has a history of who did what. [People](/docs/people)
+- You can ignore, merge, assign and filter issues, and take them to GitHub. [Work on issues](/docs/issues)
+- Passwords, tokens and card numbers are hidden before an error is stored. [Hidden data](/docs/hidden-data)
+- It copies itself once a day, to a folder or to S3, and warns you when something is wrong with it. [Backups](/docs/backups), [Watch the server](/docs/monitoring)
 
 ## What it runs on
 
@@ -32,7 +36,7 @@ Linux (amd64, arm64), macOS (arm64) and Docker. It is one program of 8 to 9 MB w
 
 ## What it doesn't have
 
-It is early. There are no user accounts, only one password for everybody. There is no tracing and no session replay, and it takes no crashes of native mobile apps.
+No tracing and no session replay, and it takes no crashes of native mobile apps. It sends no mail, so you hand out invitations yourself. The file is not encrypted: protect it like the data of your customers.
 
 ## Space in the file
 

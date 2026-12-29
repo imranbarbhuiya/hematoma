@@ -1,39 +1,68 @@
 # Backups and deleting
 
-Copy one file while the server runs, go back to a copy, and delete old errors.
+Let the server copy itself once a day, go back to a copy, and delete old errors.
 
-## Make a copy
+## Once a day
 
-The errors are in one SQLite file. Copy it with `sqlite3`, and the server can go on running:
-
-```sh
-sudo sqlite3 /var/lib/hematoma/hematoma.db "VACUUM INTO '/root/hematoma-$(date +%F).db'"
-```
-
-With Docker:
+Give the server a folder, and it puts a copy there once a day, while errors go on coming in:
 
 ```sh
-docker run --rm -v hematoma:/data -v "$PWD":/backup alpine sh -c \
-  "apk add -q sqlite && sqlite3 /data/hematoma.db \"VACUUM INTO '/backup/hematoma-$(date +%F).db'\""
+hematoma --data hematoma.db --backups /mnt/backups
 ```
 
-> **Do** copy with `VACUUM INTO`, as above. It works while the server runs.
+It checks each copy before it counts, and keeps the last seven, or as many as `--backup-keep` says. [The service for systemd](/docs/install#on-a-server-with-systemd) does this already.
 
-> **Don't** use `cp` while it runs, because it misses the newest errors. Don't use `.backup` either, because it may never finish on a busy server.
+> **Do** put them on another disk, or on S3. Then they also help when the disk breaks. For the service, mount that disk at `/var/lib/private/hematoma-backups`.
+
+> **Don't** copy the file with `cp` while the server runs. The copy misses the newest errors, or can't be opened.
+
+## With Docker
+
+Give it a second volume:
+
+```sh
+docker run -d --name hematoma --restart unless-stopped -p 127.0.0.1:7718:7718 -v hematoma:/data -v hematoma-backups:/backups \
+  -e HEMATOMA_PASSWORD='change-me' ghcr.io/imranbarbhuiya/hematoma --address 0.0.0.0 --backups /backups
+```
+
+## To S3
+
+Amazon, Cloudflare R2, MinIO and everybody else who speaks S3 work, with a folder or without one. Set these in the environment of the server:
+
+```ini
+HEMATOMA_S3_URL=https://ENDPOINT/BUCKET/FOLDER
+AWS_ACCESS_KEY_ID=…
+AWS_SECRET_ACCESS_KEY=…
+AWS_REGION=eu-central-1
+```
+
+The key has to be allowed to put and delete objects in that folder, and nothing more. Without a region it is `us-east-1`.
+
+## One more now
+
+Press **Back up now** on the page **Server**, or run:
+
+```sh
+hematoma backup
+hematoma status
+```
+
+Both show when the last one was made. When one fails, or none was made for two days, there is [a warning](/docs/monitoring).
 
 ## Go back to a copy
 
-Stop the server first:
+A copy is a database like any other, called for example `hematoma-2027-01-31-030000.db`. Stop the server and write it over the old file. Here the old one is kept in `old`:
 
 ```sh
 sudo systemctl stop hematoma
-sudo sqlite3 /var/lib/hematoma/hematoma.db ".restore /root/hematoma-2027-01-31.db"
+sudo sh -c 'cd /var/lib/hematoma && mkdir old && cp hematoma.db* old/ && rm -f hematoma.db-wal hematoma.db-shm &&
+  cat ../hematoma-backups/hematoma-2027-01-31-030000.db > hematoma.db'
 sudo systemctl start hematoma
 ```
 
 ## Delete an issue or a project
 
-You can do both in the dashboard. It is for good. The errors of one person can't be deleted alone: delete the issue. Agents can't do either.
+An owner can do both in the dashboard. It is for good. The errors of one person can't be deleted alone: delete the issue. Agents can't do either.
 
 ## Delete old errors
 

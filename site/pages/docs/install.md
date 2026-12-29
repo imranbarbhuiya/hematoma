@@ -31,6 +31,8 @@ The image always needs a password. Put your own in place of `change-me`, which i
 docker run -d --name hematoma --restart unless-stopped -p 127.0.0.1:7718:7718 -v hematoma:/data -e HEMATOMA_PASSWORD='change-me' ghcr.io/imranbarbhuiya/hematoma
 ```
 
+[Backups](/docs/backups#with-docker) need a second volume.
+
 ## On a server, with systemd
 
 Put the program in `/usr/local/bin`, and the password in a file that only root can read:
@@ -48,17 +50,17 @@ Description=Hematoma
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/hematoma --data /var/lib/hematoma/hematoma.db
+ExecStart=/usr/local/bin/hematoma --data /var/lib/hematoma/hematoma.db --backups /var/lib/hematoma-backups
 EnvironmentFile=/etc/hematoma.env
 DynamicUser=yes
-StateDirectory=hematoma
+StateDirectory=hematoma hematoma-backups
 Restart=always
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Then start it:
+Then start it. It makes [a backup](/docs/backups) once a day:
 
 ```sh
 sudo systemctl enable --now hematoma
@@ -92,13 +94,13 @@ The `hematoma` command on your computer needs TLS 1.3 at the proxy.
 
 `HEMATOMA_PASSWORD` sets it. It needs at least 12 characters.
 
-Without one, only the same computer can connect. A new password ends every session in the browser.
+Whoever knows it is an owner, and [invites the others](/docs/people), who choose passwords of their own. Agents and scripts get [tokens](/agents#what-an-agent-can-do).
+
+Without one, only the same computer can connect.
 
 > **Do** set one when there is a proxy, also for a server that only listens on 127.0.0.1.
 
 > **Don't** leave it out there. Whoever reaches the proxy may be let in.
-
-There is one password for everybody. Agents and scripts get [tokens of their own](/agents#what-an-agent-can-do).
 
 ## Options
 
@@ -109,14 +111,16 @@ There is one password for everybody. Agents and scripts get [tokens of their own
 | `--port PORT` | `7718` without this |
 | `--keep DAYS` | [Deletes errors that are older](/docs/backups#delete-old-errors). Without it they stay until you delete them |
 | `--limit N` | Keeps at most so many errors of one issue in an hour, and only counts the rest. 10,000 without this, and 0 keeps all |
+| `--backups FOLDER` | Puts [a copy](/docs/backups) there once a day |
+| `--backup-keep N` | How many copies stay. 7 without this |
 | `--compact` | Makes the file smaller after a lot was deleted. Stop the server first |
 | `--version` | Prints the version |
 
-`GET /health` answers `ok` as long as the server can read its file.
+[Backups to S3](/docs/backups#to-s3) are set in the environment. `GET /health` says [whether the server is well](/docs/monitoring).
 
 ## A new version
 
-Make [a copy](/docs/backups) first. A new version may change the file when it starts, and then an older one can't open it any more. Then put the new program in place of the old one and start it again.
+Make [a copy](/docs/backups#one-more-now) first. A new version may change the file when it starts, and then an older one can't open it any more. Then put the new program in place of the old one and start it again. [The changelog](/changelog) says what else to know.
 
 ## Build it yourself
 
