@@ -12,6 +12,20 @@ const USAGE: str = """
     --limit    Keeps at most N errors of one issue in an hour, and only counts the rest. It is
                ${hematoma.core.LIMIT} without this. 0 keeps all.
     --compact  Makes the file smaller after a lot was deleted. The server has to be stopped.
+
+    With a command, it asks a server that runs already:
+
+    ${hematoma.app.cli.COMMANDS}
+
+    connect     Trades a code of the dashboard, or HEMATOMA_PASSWORD, for a token, and saves it for the
+                other commands. HEMATOMA_URL and HEMATOMA_TOKEN win over what is saved.
+    listen      Waits for an issue that is new or came back, prints it as one line of JSON and ends.
+                --count ends after N, and --follow never does. --after goes on after the event with this
+                id. When the time of --timeout is up, like 30s, 30m or 2h, it ends with exit code 8.
+    find        Finds the errors of a person, by their exact id or email address, or one error by the id
+                that its SDK gave it.
+    upload-key  Prints what a build needs to upload source maps.
+    alert       Sends new issues to a webhook of Slack, Discord or anything else.
     """
 
 const VERSION: str = "0.3.0"
@@ -81,7 +95,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         std.sys.Process.ignore_sigpipe()
         try {
-            let options = read_options(std.os.args())?
+            let args = std.os.args()
+            if args.get_view(0) is .Some(first) && !first.starts_with("-") { return hematoma.app.cli.run(args) }
+            let options = read_options(args)?
             match options.task {
                 .Help => std.sys.Stdio.write_out(USAGE)?,
                 .Version => std.sys.Stdio.write_out("hematoma $VERSION\n")?,

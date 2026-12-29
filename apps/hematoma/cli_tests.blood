@@ -1,0 +1,81 @@
+namespace hematoma.app.cli
+
+/// The message of what is refused, or "" when it is not.
+fn refused(args: Vec<str>) -> str { match try read_order(args) { .Ok(_) => "", .Err(stop) => stop.why } }
+
+test "options and operands are read, in any order" {
+    let order = read_order(["listen", "--project", "Web shop", "--count=3", "--event", "came_back", "--timeout", "30m", "--after", "0"])?
+    assert order.project == "Web shop" && order.count == 3 && order.event == "issue.came_back"
+    assert order.timeout == 1800 * SECOND && order.after == .Some(0)
+    let plain = read_order(["listen"])?
+    assert plain.count == 1 && plain.timeout == 0 && plain.after == .None
+    assert read_order(["listen", "--follow"])?.count == 0
+    let issues = read_order(["issues", "--json", "--words=a=b", "--resolved"])?
+    assert issues.json && issues.resolved && issues.words == "a=b"
+    assert read_order(["find", "--", "--odd"])?.operands == ["--odd"]
+    assert read_order(["connect", "http://a", "hmc_x", "--name", "kim"])?.operands == ["http://a", "hmc_x"]
+}
+
+test "wrong orders say what is wrong" {
+    assert refused(["dance"]) == "There is no command dance. Try --help"
+    assert refused(["--json"]) == "There is no command --json. Try --help"
+    assert refused(["projects", "--project", "x"]).starts_with("There is no option --project. Use it like this: hematoma projects [--json]")
+    assert refused(["listen", "--timeout"]) == "--timeout needs a value"
+    assert refused(["issues", "--project", "--json"]) == "--project needs a value"
+    assert refused(["issues", "--json=yes"]) == "--json takes no value"
+    assert refused(["listen", "--count", "2", "--follow"]).contains("Choose one")
+    let few_or_many: Vec<Vec<str>> = [["issue"], ["issue", "1", "2"], ["projects", "x"], ["connect"], ["connect", "a", "b", "c"], ["project", ""]]
+    for args in few_or_many { assert refused(args).starts_with("Use it like this: hematoma ${args[0]}") }
+    let odd: Vec<Vec<str>> = [["listen", "--count", "0"], ["listen", "--count", "x"], ["listen", "--event", "old"], ["listen", "--issue", "-1"], ["listen", "--after", "-1"], ["listen", "--after", "99999999999999999999"]]
+    for args in odd { assert !refused(args).is_empty() }
+}
+
+test "every command in the help can be run" {
+    for line in COMMANDS.lines() {
+        let words = line.split(" ")
+        let (least, most) = operands_of(line)
+        assert words[0] == "hematoma" && (usage_of(words[1]) ?? "") == line && least <= most && most <= 2
+    }
+}
+
+test "times" {
+    assert read_time("30s")? == 30 * SECOND && read_time("1m")? == 60 * SECOND && read_time("2h")? == 7200 * SECOND
+    for text in ["", "s", "0s", "30", "-1s", "1.5h", "30 m", "1d", "é", "4294967295h", "99999999999999999999s"] { assert (try read_time(text)).is_err() }
+}
+
+test "a project is found by its name, then by other letters, then by its id" {
+    let projects: Vec<Project> = [Project { id: 1, name: "shop" }, Project { id: 2, name: "Shop" }, Project { id: 3, name: "Büro" }, Project { id: 4, name: "3" }]
+    assert choose_project(projects, "shop")?.id == 1 && choose_project(projects, "Shop")?.id == 2
+    assert choose_project(projects, "BÜRO")?.id == 3
+    assert choose_project(projects, "3")?.id == 4 && choose_project(projects, "2")?.id == 2
+    for name in ["SHOP", "5", "sho", ""] {
+        let .Err(stop) = try choose_project(projects, name) else { fail Stop { why: "$name was found" } }
+        assert stop.why.ends_with("There is: shop, Shop, Büro, 3")
+    }
+}
+
+test "text of strangers can't steer a terminal" {
+    assert clean("a\u{1b}[31mb\u{7}\u{9b}2J\r\n\tc\u{202e}d\u{0}é") == "a[31mb2J\n\tcdé"
+    assert cell("a\nb\tc", 9) == "a b c" && cell("éééé", 3) == "ééé…"
+    // Still the same JSON, on one line.
+    assert one_line("{\"a\":\r\n \"\u{9b}é\"}") == "{\"a\":   \"\\u009bé\"}"
+}
+
+test "only whole JSON counts as an answer" {
+    assert is_json(std.bytes.of_str("{\"a\":[1]}\n"))
+    for text in ["", "<html>", "{\"a\":", "{} x"] { assert !is_json(std.bytes.of_str(text)) }
+}
+
+test "a shell runs nothing in the lines for uploads" {
+    assert shell_word("https://a.b:1/c-d_e") == "https://a.b:1/c-d_e"
+    assert shell_word("http://a/$(x)'`y`") == "'http://a/$(x)'\\''`y`'"
+}
+
+test "addresses" {
+    for text in ["https://a.example", "https://a.example/", " https://a.example/#/issues/3", "https://a.example/?x=1"] { assert read_address(text)? == "https://a.example" }
+    assert read_address("http://localhost:7718")? == "http://localhost:7718" && read_address("https://a.example/errors/")? == "https://a.example/errors"
+    for text in ["", "a.example", "ftp://a", "https://", "https://a b", "https://a\u{1b}b"] { assert (try read_address(text)).is_err() }
+    assert origin_of("https://a.example:8/errors") == "https://a.example:8" && origin_of("https://a.example") == "https://a.example"
+    for url in ["http://127.0.0.1:1", "http://10.1.2.3", "http://172.31.0.1", "http://192.168.0.1", "http://100.64.0.1", "http://localhost:1", "http://hematoma", "http://mac.local", "http://[::1]:1"] { assert is_near(url) }
+    for url in ["http://a.example", "http://8.8.8.8", "http://172.32.0.1", "http://100.128.0.1", "http://[2606:4700::1]"] { assert !is_near(url) }
+}
