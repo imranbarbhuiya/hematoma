@@ -321,6 +321,9 @@ pub struct Places {
     second: i64
     /// In this second, by project.
     lookups: Map<i64, u64>
+    /// Reads can use the worker's warm places but must neither fill nor evict them.
+    display: Vec<(Spot, Option<Written>)> = []
+    display_size: u64 = 0
 }
 
 struct Shelf {
@@ -330,6 +333,7 @@ struct Shelf {
 
 /// The bytes of all, about.
 const MAX_PLACES: u64 = 2_097_152
+const DISPLAY_BYTES: u64 = 262_144
 /// What one takes besides its text, about.
 const PLACE: u64 = 300
 
@@ -352,9 +356,24 @@ fn Places.make_room(mut p: Places) {
 fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, now: i64, purpose: MapUse = .Group) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     let key = "$map $line $column"
     if p.shelves.get_view(project) is .Some(shelf) && shelf.known.get_cloned(key) is .Some(known) { return known }
-    if purpose is .Group && !p.may_look_up(project, now) { return .None }
+    let spot = Spot { map, at: position(line, column) }
+    if purpose is .Display {
+        for (place, known) in p.display { if place == spot { return known.clone() } }
+    } else if !p.may_look_up(project, now) { return .None }
     let written = look_up(map, line, column)?
     let size = PLACE + (if written is .Some(w) { w.file.len() + w.context.len() + (w.function ?? "").len() } else { 0 })
+    if purpose is .Display {
+        // A map id is never reused, even after deleting a project.
+        if p.display_size + size > DISPLAY_BYTES || p.display.len() >= MOST_LOOKUPS {
+            p.display.clear()
+            p.display_size = 0
+        }
+        if size <= DISPLAY_BYTES {
+            p.display.push((spot, written.clone()))
+            p.display_size += size
+        }
+        return written
+    }
     let shelf = p.shelves.remove(project) ?? Shelf { known: Map.new(), size: 0 }
     shelf.known.insert(key, written.clone())
     shelf.size += size
