@@ -31,6 +31,8 @@ test "a frame becomes the code that was written, and the rest stays" {
         std.test.assert_eq_str("the error", std.text.from_utf8(better.body)?[..expected.len()], expected)
         assert better.maps.len() == 1
         assert read_report(better.body)?.place == "pay in src/pay.ts"
+        let escaped = std.text.from_utf8(sent)?.replace("debug_meta", "d\\u0065bug_meta")
+        assert make_readable(mut places, 1, escaped, 5_000)?.is_some()
     }
 }
 

@@ -11,6 +11,8 @@ fn jwt() -> str { "${std.enc.base64_str(std.bytes.of_str("{\"alg\":\"HS256\"}"),
 fn token(form: str) -> str { "$form${"a1B2c3D4e5".repeat(5)}" }
 
 test "fields with the name of a secret lose their value, and nothing else changes" {
+    assert plain_name("Ä_B.c- D") == "Äbcd"
+    assert hidden(r#"{"p\u0061ssword":"a\"b","ok":"a\"b"}"#)? == r#"{"p\u0061ssword":"[hidden]","ok":"a\"b"}"#
     let body = r#"{ "a" : 1,"password":"hunter2", "DB_PASSWORD" : "x\"y","userPassword":12345,"author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"abc","token":512,"credentials":{"a":"b","n":1},"secret":null,"apiKey":""}"#
     assert hidden(body)? == r#"{ "a" : 1,"password":"[hidden]", "DB_PASSWORD" : "[hidden]","userPassword":"[hidden]","author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"[hidden]","token":512,"credentials":{"a":"[hidden]","n":1},"secret":null,"apiKey":""}"#
     let clean = r#"{"message":"Unexpected token: foo in password field","max_tokens":4096,"PWD":"/srv/app","token_count":"12","type":"Bearer"}"#
