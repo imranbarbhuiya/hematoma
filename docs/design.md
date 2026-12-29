@@ -69,7 +69,7 @@ An error that is only counted still gets a 200, or the SDK would send it again. 
 
 ## Storage
 
-Every commit flushes the SQLite log. At 4,096 pages SQLite tries to copy the latest version of each changed page into the main file. When many groups change the same counts and indexes, that saves writing the same pages over and over.
+Every commit flushes the SQLite log. At 8,192 pages SQLite tries to copy the latest version of each changed page into the main file. When many groups change the same counts and indexes, that saves writing the same pages over and over.
 
 Errors of one kind are nearly the same text.
 
