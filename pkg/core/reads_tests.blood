@@ -42,3 +42,58 @@ test "finds one person's errors, and steps between the errors of an issue" {
         if error_info(1)? is .Some(i) { assert i.older.is_none() }
     }
 }
+
+test "the newest issues can all be resolved and a page can end in the middle of one millisecond" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 0..153 { let _ = save(mut w, sample(n, "Kind_$n"), if n < 52 { 10 } else { 20 })? }
+        let _ = sql"UPDATE issues SET resolved = 21 WHERE last_seen = 20".exec()?
+        let first = list_issues(.{ scope: 0 })?
+        assert first.more && first.issues.len() == 50 && first.issues[0].id == 52 && first.issues[49].id == 3
+        let last = list_issues(.{ scope: 0, before: 10, before_id: 3 })?
+        assert !last.more && last.issues.len() == 2 && last.issues[0].id == 2 && last.issues[1].id == 1
+        let fixed = list_issues(.{ scope: 0, state: .Resolved })?
+        assert fixed.more && fixed.issues[0].id == 153
+    }
+}
+
+test "a person can have whole pages of hidden errors above the ones the member sees" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let kim = invite("Kim", false, .Some([1]), "a")?
+        for n in 0..161 {
+            let kind = if n < 106 { "TypeError" } else { "RangeError" }
+            let body = sample(n, kind).replace("\"user\":", "\"user\":\"visitor\",\"detail\":")
+            let _ = save(mut w, body, 10, if n >= 54 && n < 106 { 2 } else { 1 })?
+        }
+        // The issue is gone, but its chapters and their entries in people are still there.
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 3)? })?
+        let first = find_errors("visitor", 0, kim)?
+        assert first.more && first.errors.len() == 50
+        for i in 0..50 { assert first.errors[i].id == 54 - i.to_i64() && first.errors[i].issue == 1 }
+        let last = find_errors("visitor", 5, kim)?
+        assert !last.more && last.errors.len() == 4 && last.errors[0].id == 4 && last.errors[3].id == 1
+        assert find_errors("visitor", 0, 0)?.errors[0].id == 106
+    }
+}
+
+test "neighbors across gaps in merged issues and after a split" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 1..261u64 {
+            let kind = if n == 1 || n == 129 || n == 259 { "TypeError" } else if n == 258 || n == 260 { "RangeError" } else { "Other" }
+            let _ = save(mut w, sample(n, kind))?
+        }
+        assert merge([3, 1])? == 1 && newest_error(1)? == .Some(260)
+        let .Some(middle) = error_info(129)? else { fail sql.Error.Internal }
+        assert middle.older == .Some(1) && middle.newer == .Some(258)
+        let .Some(again) = error_info(258)? else { fail sql.Error.Internal }
+        assert again.issue == 1 && again.older == .Some(129) && again.newer == .Some(259)
+        assert sql.tx_write({ mut tx: sql.Tx => split_issue(tx, 3)? })?
+        let .Some(split) = error_info(129)? else { fail sql.Error.Internal }
+        assert split.newer == .Some(259) && newest_error(1)? == .Some(259)
+    }
+}

@@ -132,11 +132,11 @@ pub struct Seen {
 }
 
 fn seen_releases(issue: i64) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT l.name, MIN(s.first_seen) AS first_seen, MAX(s.last_seen) AS last_seen, SUM(s.count) AS count FROM seen s JOIN labels l ON l.id = s.release WHERE s.issue IN (SELECT id FROM issues WHERE home = $issue) GROUP BY l.id ORDER BY l.first_seen DESC, l.id DESC LIMIT 50".query_as<Seen>()?
+    sql"SELECT l.name, MIN(s.first_seen) AS first_seen, MAX(s.last_seen) AS last_seen, SUM(s.count) AS count FROM (SELECT id FROM issues WHERE home = $issue) i CROSS JOIN seen s ON s.issue = i.id CROSS JOIN labels l ON l.id = s.release GROUP BY l.id ORDER BY l.first_seen DESC, l.id DESC LIMIT 50".query_as<Seen>()?
 }
 
 fn seen_environments(issue: i64) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT l.name, MIN(s.first_seen) AS first_seen, MAX(s.last_seen) AS last_seen, SUM(s.count) AS count FROM seen s JOIN labels l ON l.id = s.environment WHERE s.issue IN (SELECT id FROM issues WHERE home = $issue) GROUP BY l.id ORDER BY SUM(s.count) DESC, l.id LIMIT 50".query_as<Seen>()?
+    sql"SELECT l.name, MIN(s.first_seen) AS first_seen, MAX(s.last_seen) AS last_seen, SUM(s.count) AS count FROM (SELECT id FROM issues WHERE home = $issue) i CROSS JOIN seen s ON s.issue = i.id CROSS JOIN labels l ON l.id = s.environment GROUP BY l.id ORDER BY SUM(s.count) DESC, l.id LIMIT 50".query_as<Seen>()?
 }
 
 // Which of two releases came first
@@ -256,6 +256,6 @@ fn came_next(tx: sql.Tx, project: i64, release: Label, fixed: Label, decided: i6
 /// The newest release of the app that an issue is from. A repository can have several apps in one project. Where deploys
 /// tell their releases, an app that none of them told can be made up.
 fn newest_for(tx: sql.Tx, home: i64, project: i64, now: i64) -> Option<Label> needs { sql.Db } fails { sql.Error } {
-    let last = tx.scalar_opt<i64>(sql"SELECT s.release FROM seen s JOIN labels l ON l.id = s.release WHERE s.issue IN (SELECT id FROM issues WHERE home = $home) ORDER BY l.package IN (SELECT package FROM labels WHERE project = $project AND kind = $RELEASE AND told = $BY_DEPLOY) DESC, s.last_seen DESC, s.release DESC LIMIT 1")?
+    let last = tx.scalar_opt<i64>(sql"SELECT s.release FROM (SELECT id FROM issues WHERE home = $home) i CROSS JOIN seen s ON s.issue = i.id CROSS JOIN labels l ON l.id = s.release ORDER BY l.package IN (SELECT package FROM labels WHERE project = $project AND kind = $RELEASE AND told = $BY_DEPLOY) DESC, s.last_seen DESC, s.release DESC LIMIT 1")?
     newest_release(tx, project, if read_label(tx, last ?? 0)? is .Some(label) { .Some(package_of(label.name)) } else { .None }, now)?
 }

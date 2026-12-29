@@ -31,6 +31,8 @@ Errors are one issue when these match:
 
 **Merged.** Of the issues that are merged, the one that had the first error speaks for all. The errors stay where they were stored, and only the lists and numbers add them up. So merging and splitting are quick, and nothing is lost by a mistake.
 
+The list chooses a page before adding up its counts. Its order is by time and then by issue id, newest first, even when a whole page arrived in one millisecond. To step between errors, each part of a merge gives its nearest error on either side and the nearest of those wins.
+
 **Far more than usual** is an hour with at least 100 errors and ten times as many as an hour of the last week had on average.
 
 ## Releases and environments
