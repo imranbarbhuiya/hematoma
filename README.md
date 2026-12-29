@@ -7,9 +7,19 @@ An error tracker that keeps every error. It is one program of 7 to 8 MB with one
   <img src="docs/dashboard-light.png" alt="The dashboard: a list of issues with a coloured bruise each, and one TypeError opened at the line of TypeScript that threw it">
 </picture>
 
-**Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you about new ones. It has one password for everybody. [docs/design.md](docs/design.md) has the plan.
+**Early.** It takes errors in, groups them into issues, shows them in a dashboard, and tells you and your coding agent about new ones. People share one password, and each agent has a token of its own. [docs/design.md](docs/design.md) has the plan.
 
-## Try it
+## Let your agent set it up
+
+Paste this into your coding agent, in the folder of your app:
+
+```
+Install Hematoma, an error tracker, and set it up in this project. Read https://raw.githubusercontent.com/imranbarbhuiya/hematoma/main/docs/install.md and follow it to the end.
+```
+
+It starts the server, adds the SDK to your app, and sends a first error to show that it works. If Hematoma runs already, open the dashboard: it has a prompt with a code for your agent, so nobody copies keys.
+
+## Or do it yourself
 
 Get the program for your computer from the [latest release](https://github.com/imranbarbhuiya/hematoma/releases/latest). It needs nothing else.
 
@@ -127,6 +137,43 @@ npx @sentry/cli sourcemaps upload dist
 
 Upload before you deploy: an error that comes before its map can be read later, but stays in an issue of its own. Maps are matched by the debug id that `inject` or the plugin adds, not by release. One map can be up to 64 MB, and reading it takes about four times that in memory.
 
+## Agents
+
+The dashboard makes a code that works once and for an hour. An agent trades it for a token, which can read errors, add projects and resolve issues, but can't delete anything. Under **Agents** you see each one and can remove it. Every server has a guide for agents at `/agents.md`.
+
+**Open in.** An issue opens in T3 Code, ChatGPT, Claude, Claude Code, Antigravity or Cursor, with a prompt that says what broke and where. Give the project its repository, and those that can open the right folder do.
+
+**MCP.** The server is at `/mcp`. For Claude Code:
+
+```sh
+claude mcp add --transport http hematoma https://errors.example.com/mcp --header "Authorization: Bearer TOKEN"
+```
+
+An agent can list, read, find, resolve and reopen issues with it, add projects and alerts, and get the key for source maps. It also has MCP events, `issue.new` and `issue.came_back`: an agent that supports them subscribes, and wakes up when one comes. In Claude Code they are an experiment, which `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` turns on.
+
+**The command line** is the same program as the server:
+
+```sh
+hematoma connect https://errors.example.com CODE
+hematoma issues --project shop
+hematoma issue 12
+hematoma resolve 12
+```
+
+`hematoma --help` has all commands. It needs TLS 1.3 at the server.
+
+**Wait for errors.** `hematoma listen` ends when an issue is new or comes back, and prints it as one line of JSON. So a script, or an agent that can run a command in the background, wakes up from it. With `--follow` it goes on:
+
+```sh
+hematoma listen --project shop --follow | jq --unbuffered .issue | while read -r issue; do
+  claude -p "Read issue $issue with 'hematoma issue $issue', find its cause in this repository, and propose a fix." </dev/null
+done
+```
+
+Without the program, `GET /v1/events?wait=30&after=CURSOR` does the same over plain HTTP.
+
+Strangers can write parts of an error. Hematoma marks them as data for agents, but no mark is safe from every trick, so think about what an agent may do before you let it work alone.
+
 ## Alerts
 
 Under **Alerts**, paste a webhook address of Slack or Discord. You get a message when an issue is new, or comes back after you resolved it. When many happen at once, they are gathered into one message. If the receiver is down, the message waits and is sent later.
@@ -147,6 +194,7 @@ The file doesn't get smaller by itself, but new errors use the space again, and 
 - **Your code, not the minified one.** With source maps, every frame shows the file, the function and the lines around it.
 - **Issues that stay together.** Another line number, another customer or another depth of recursion does not make a new issue.
 - **Search by person.** Type the id or email address of the customer who wrote to you, and get their errors.
+- **Agents that help.** They set it up, read the errors, and wake up when a new one comes.
 - **Alerts** in Slack, Discord or anything that takes JSON.
 - **"It came back."** A resolved issue opens again with its next error.
 - **A colour for how fresh it is.** Each issue has a bruise: red within the hour, then violet, blue, green, and yellow after a month. The bigger, the more errors.

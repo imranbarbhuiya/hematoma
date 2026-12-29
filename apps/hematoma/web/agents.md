@@ -4,6 +4,8 @@ Hematoma is an error tracker at ADDRESS. It keeps the errors of the user's apps 
 
 ## 1. Connect
 
+If `hematoma projects` works already and `~/.config/hematoma/server.json` names ADDRESS, go to step 2.
+
 {{password}}
 You need a token. The prompt has a code for it, which begins with `hmc_`, works once, and ends after an hour. If it doesn't work any more, ask the user for a new one: they find it at ADDRESS under Agents.
 
@@ -60,6 +62,8 @@ Hematoma takes what the Sentry SDKs send, so use the one for this language and f
   curl ADDRESS/v1/errors -H 'Authorization: Bearer KEY' \
     -d '{"type":"Oops","message":"It broke","stack":"...","release":"1.4.2","environment":"production"}'
   ```
+
+If people log in to the app, give the SDK their id with its `setUser`, so that the user can find the errors of one customer. Leave out names and email addresses unless the user wants them there.
 
 Set `release` to the version or the commit, and `environment` to where it runs. Leave tracing, profiling, session replay and logs off, because Hematoma keeps errors only.
 

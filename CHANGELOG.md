@@ -1,7 +1,15 @@
 # Changelog
 
-## 0.2.1
+## 0.3.0
 
+- **An agent can do the whole setup.** A new server shows a prompt to paste into your coding agent. It has a code that works once, and the agent does the rest: the project, the SDK, a first error, source maps and alerts. Every server has the guide at `/agents.md`, and [docs/install.md](docs/install.md) lets an agent install the server too.
+- **An MCP server** at `/mcp`, with tools to read and resolve issues and to add projects and alerts. It has MCP events, so an agent can wake up when an issue is new or comes back.
+- **A command line.** `hematoma listen` waits for the next issue that is new or came back, so any script or agent can react to it. `hematoma issues`, `issue`, `resolve` and others do what the dashboard does.
+- **Open in.** An issue opens in T3 Code, ChatGPT, Claude, Claude Code, Antigravity or Cursor, with a prompt. **Copy as text** gives you the whole error.
+- **Agents have tokens of their own,** which can't delete anything, and which you can remove one by one.
+- Adding a project whose name exists gives you that project, not a second one.
+- An issue that was new, was resolved and came back within the same half minute is told as new, not as "It came back".
+- It upgrades the file of 0.1 and 0.2 when it starts. They can't open it after that, so make a copy first if you may want to go back.
 - Source maps upload from `sentry-cli` 2 and the plugins that use it, such as version 4 of the Vite plugin. With 0.2.0 these builds passed, but uploaded nothing.
 - The README says how to run it as a service, and how to make a backup while it runs.
 
