@@ -13,10 +13,13 @@
 
 `pkg/core` reads, groups, stores and deletes errors. `apps/hematoma` is the server. After a change in `apps/hematoma/web`, run `node apps/hematoma/embed.mjs`.
 
+`site` is the website. `npm ci --prefix site`, then `node site/build.mjs URL` makes `site/dist`, and `node site/serve.mjs` shows it. `npm run deploy --prefix site` builds it for https://hematoma.parbez.me, checks it and puts it there. The home page has its text twice: `home.mjs` for people and `pages/index.md` for agents. After a change of the API, a command, a tool or the text of errors, `site/check.mjs` says what the website has wrong.
+
 ```sh
 blood check && blood lint && blood test pkg/ apps/
 blood build apps/hematoma --release -o hematoma
 node --test-force-exit apps/hematoma/tests/http.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/agents.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/cli.mjs ./hematoma
+node --test-force-exit site/check.mjs ./hematoma
 ```

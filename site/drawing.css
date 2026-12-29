@@ -1,0 +1,13 @@
+/* The drawings of draw.mjs. Two inks and paper, so they follow the colours of the part of the page they are in. */
+svg { display: block; width: 100%; height: auto; overflow: visible; stroke-linejoin: round; stroke-linecap: round; }
+/* Without `svg` before it: a copy by <use> has none around it. */
+:is(path, rect, circle, ellipse):is(.p, .s, .y, .k2) { stroke: var(--ink); stroke-width: 3.5; }
+.p, .k2 { fill: var(--paper); } .s { fill: var(--shade); } .y { fill: var(--accent); } .k { fill: var(--ink); } .floor { fill: color-mix(in oklab, var(--ink) 9%, transparent); }
+.l { fill: none; stroke: var(--ink); stroke-width: 3; } .thick { stroke-width: 6; } .dash { stroke-dasharray: 7 8; }
+.a { fill: none; stroke: var(--ink); stroke-width: 4; stroke-dasharray: 1 11; } .x { stroke: var(--fresh); stroke-width: 13; fill: none; }
+.cable { fill: none; stroke: var(--ink); stroke-width: 7; } .k3 { fill: none; stroke: var(--ink); stroke-width: 8; } .cover { stroke: var(--paper); stroke-width: 5; }
+.limb { fill: none; stroke: var(--ink); } .skin { fill: none; stroke: var(--paper); } .limbed { fill: var(--paper); stroke: var(--ink); stroke-width: 3.5; }
+.agent > .skin { stroke: var(--ink); } .agent > .limbed { fill: var(--ink); } .face { fill: var(--paper); } .glyph { fill: none; stroke: var(--ink); stroke-width: 6; }
+.glass { fill: color-mix(in oklab, var(--paper) 35%, transparent); stroke: var(--ink); stroke-width: 7; } .hot { fill: color-mix(in oklab, var(--fresh) 32%, transparent); } .good { fill: color-mix(in oklab, var(--good) 38%, transparent); } .holed :is(.p, .l, .y) { stroke-dasharray: 7 8; }
+.t, .n { font-family: "Sofia Extra Condensed", sans-serif; font-weight: 800; fill: var(--ink); } .m, .n { text-anchor: middle; } .n { fill: var(--page); } .bad { fill: var(--fresh); }
+.raised { transform: translateY(-46px); }

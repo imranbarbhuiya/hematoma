@@ -31,6 +31,7 @@ jobs:
       - run: node --test-force-exit apps/hematoma/tests/http.mjs ./hematoma
       - run: node --test-force-exit apps/hematoma/tests/agents.mjs ./hematoma
       - run: node --test-force-exit apps/hematoma/tests/cli.mjs ./hematoma
+      - run: node --test-force-exit site/check.mjs ./hematoma
       - name: Errors of the real SDKs
         run: |
           bench/errors/make.sh 300
