@@ -188,6 +188,18 @@ test('a real server answers as the page and the demo say', { skip: !program && '
   assert.deepEqual(answer('GET', 'me').body.name, (await ask('me', { headers: alex })).name)
   assert.deepEqual(answer('GET', 'log').body.entries.filter((step) => step.issue).map((step) => step.did), (await ask('getLog')).entries.filter((step) => step.issue).map((step) => step.did))
 
+  // One that errors told, and one that a deploy told and an issue is fixed in.
+  const known = (all) => all.releases.map((release) => release.name).filter((name) => name !== fresh.release).sort()
+  for (const version of ['shop@2.7.9', 'shop@2.8.0']) {
+    for (const status of [204, 404]) {
+      await ask('removeRelease', { id: 1, query: '?version=' + encodeURIComponent(version), status })
+      assert.equal(answer('DELETE', 'projects/1/releases?version=' + encodeURIComponent(version)).status, status)
+    }
+    assert.deepEqual(known(answer('GET', 'labels?project=1').body), known(await ask('listLabels', { query: '?project=1' })))
+  }
+  const { fixed, fixed_in } = (await ask('getIssue', { id: 6 })).issue
+  assert.deepEqual([answer('GET', 'issues/6').body.issue.fixed, answer('GET', 'issues/6').body.issue.fixed_in], [fixed, fixed_in])
+
   assert.deepEqual((await ask('listIssues', { query: '?project=mailer' })).issues.map((issue) => issue.project), [2])
   await ask('listIssues', { query: '?state=no', status: 400 })
   const { events, cursor } = await ask('getEvents', { query: '?after=' + before.cursor })

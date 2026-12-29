@@ -292,7 +292,7 @@ export function openapi(version) {
     paths[path][method] = {
       operationId: operation.name, summary: operation.title, description: operation.about.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'), tags: [operation.tag],
       security: { anyone: [], agent: [{ agent: [] }, { owner: [] }], all: [{ agent: [] }, { owner: [] }], person: [{ session: [] }, { owner: [] }], owner: [{ session: [] }, { owner: [] }], project: [{ project: [] }] }[who],
-      ...((path.includes('{id}') || asked.length) && { parameters: [...(path.includes('{id}') ? [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }] : []), ...asked.map((one) => ({ name: one.name, in: 'query', required: one.name === 'for', description: one.description, schema: one.schema }))] }),
+      ...((path.includes('{id}') || asked.length) && { parameters: [...(path.includes('{id}') ? [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }] : []), ...asked.map((one) => ({ name: one.name, in: 'query', required: ['for', 'version'].includes(one.name), description: one.description, schema: one.schema }))] }),
       ...(body && { requestBody: { required: true, content: { 'application/json': { schema: body, example: operation.send } } } }),
       responses: Object.fromEntries([
         ...Object.entries(answers).map(([status, answer]) => [status, { description: answer.about, ...((answer.schema || answer.plain) && { content: answer.plain ? { 'text/plain': { schema: { type: 'string' } } } : { 'application/json': { schema: answer.schema, ...(answer.example && { example: answer.example }) } } }) }]),

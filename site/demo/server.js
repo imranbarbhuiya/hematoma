@@ -20,6 +20,8 @@ const agents = shop.agents.map((agent) => ({ ...agent, created: now - agent.crea
 const history = []
 /** Releases that somebody told: { project, name, at }. */
 const told = shop.releases.map(({ ago, ...release }) => ({ ...release, at: now - ago * HOUR }))
+/** Releases that somebody removed, as “project name”. Errors don't bring them back, only a deploy does. */
+const withdrawn = new Set()
 const issues = []
 const errors = []
 let events = 0
@@ -82,7 +84,7 @@ function compare(a, b) {
 function labels(project, kind) {
   const found = new Map()
   const see = (name, at) => { const label = found.get(name) ?? { name, first_seen: at, last_seen: at }; found.set(name, { name, first_seen: Math.min(label.first_seen, at), last_seen: Math.max(label.last_seen, at) }) }
-  for (const { entry, at, release } of errors) if (!entry.gone && (!project || entry.issue.project === project)) see(kind === 'release' ? release : entry.error.environment, at)
+  for (const { entry, at, release } of errors) if (!entry.gone && (!project || entry.issue.project === project) && !(kind === 'release' && withdrawn.has(`${entry.issue.project} ${release}`))) see(kind === 'release' ? release : entry.error.environment, at)
   if (kind === 'release') for (const release of told) if (!project || release.project === project) see(release.name, release.at)
   return [...found.values()].sort((a, b) => b.first_seen - a.first_seen)
 }
@@ -291,10 +293,14 @@ const ROUTES = {
   'POST projects/ID/upload-key': (id) => { projectOf(id).upload = random(32); return { status: 201, body: { key: projectOf(id).upload } } },
   'GET projects/ID/uploads': () => ok([]),
   'DELETE projects/ID/releases': (id, _, query) => {
-    const at = told.findIndex((release) => release.project === id && release.name === query.get('version'))
-    if (at < 0) return missing()
-    forMe({ kind: 'release', did: `removed the release ${told[at].name}`, project: id })
-    told.splice(at, 1)
+    const version = query.get('version')
+    if (!labels(id, 'release').some((release) => release.name === version)) return missing()
+    withdrawn.add(`${id} ${version}`)
+    const at = told.findIndex((release) => release.project === id && release.name === version)
+    if (at >= 0) told.splice(at, 1)
+    // Any error opens again what was fixed in it.
+    for (const { issue } of issues) if (issue.project === id && issue.fixed_in === version) Object.assign(issue, { fixed: 0, fixed_in: null })
+    forMe({ kind: 'release', did: `removed the release ${version}`, project: id })
     return done()
   },
   'GET labels': (_, __, query) => ok({ releases: labels(Number(query.get('project')), 'release'), environments: labels(Number(query.get('project')), 'environment') }),
@@ -469,7 +475,7 @@ if (typeof document !== 'undefined') {
   const { name, who } = agents[0]
   window.demo = {
     throwError() { const issue = receive(); redraw(); return issue },
-    release(version) { running = version; told.push({ project: 1, name: version, at: Date.now() }) },
+    release(version) { running = version; withdrawn.delete(`1 ${version}`); told.push({ project: 1, name: version, at: Date.now() }) },
     /** By the agent beside the dashboard. Says what opens it again. */
     resolve(id) { act(id, 'resolve', {}, { who, agent: name }); number(); redraw(); return opensWith(homeOf(id).issue) },
     list: (project) => listText(answer('GET', `issues?project=${projects.find((one) => one.name === project).id}`).body.issues),
