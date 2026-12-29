@@ -75,6 +75,8 @@ fn count_of(tx: sql.Tx, home: i64) -> i64 needs { sql.Db } fails { sql.Error } {
 
 /// Fewer than this in an hour are never too many.
 const SPIKE: i64 = 100
+/// Whole hours before there is enough history to compare.
+const SPIKE_AGE: i64 = 24
 /// How often the numbers are looked at, in errors.
 const SPIKE_LOOK: i64 = 50
 const SPIKE_TIMES: i64 = 10
@@ -86,7 +88,7 @@ fn is_spiking(tx: sql.Tx, found: Found, count: i64, hour: i64, now: i64) -> bool
     let home = found.home
     let age = hour - found.first_seen / HOUR
     // A new issue was told about, and it is not known yet what is usual.
-    if age < 24 { return false }
+    if age < SPIKE_AGE { return false }
     if found.spiked is .Some(last) && now - last < 24 * HOUR { return false }
     let from = hour - WEEK
     let before = tx.scalar<i64>(sql"SELECT COALESCE(SUM(count), 0) FROM hours WHERE issue IN (SELECT id FROM issues WHERE home = $home) AND hour >= $from AND hour < $hour")?

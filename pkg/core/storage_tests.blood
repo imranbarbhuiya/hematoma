@@ -344,3 +344,51 @@ test "databases of 0.1, 0.2 and 0.3 are brought up to date" {
         is_brought_up_to_date(5)?
     }
 }
+
+fn together(mut w: Writer, tx: sql.Tx, mut batch: Batch, body: str) -> Saved needs { sql.Db } fails { sql.Error, Damaged, std.json.Bad } {
+    let a = Arrival { project: 1, report: read_report(body)?, body: std.bytes.of_str(body) }
+    w.save_in(tx, a, mut batch)?
+}
+
+test "a batch respects id, issue, labels, the hourly limit and the last title in order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new(0, 3)
+        let batch = Batch { now: HOUR }
+        sql.tx_write { mut tx: sql.Tx =>
+            assert together(mut w, tx, mut batch, from(1, "v1"))? == .New
+            assert together(mut w, tx, mut batch, from(2, "v1"))? == .Again
+            assert together(mut w, tx, mut batch, from(1, "v2"))? == .Known
+            assert together(mut w, tx, mut batch, sample(6, "Other"))? == .New
+            assert together(mut w, tx, mut batch, from(3, "v2"))? == .Again
+            assert together(mut w, tx, mut batch, from(4, "v2"))? == .Counted
+            assert together(mut w, tx, mut batch, from(5, "v2", "stage"))? == .Counted
+            batch.finish(tx)?
+            assert ignore_issue(tx, 1, 0, 2, HOUR)?
+            assert together(mut w, tx, mut batch, from(7, "v2"))? == .Counted
+            assert together(mut w, tx, mut batch, from(8, "v2"))? == .Woke
+            batch.finish(tx)?
+        }?
+        let issue = read(1)?.issue
+        assert issue.count == 7 && issue.skipped == 4 && issue.message == "value 8"
+        assert read(2)?.issue.count == 1 && count("errors")? == 4
+        assert sql"SELECT count FROM hours WHERE issue = 1".scalar<i64>()? == 7
+        assert sql"SELECT SUM(count) FROM seen WHERE issue = 1".scalar<i64>()? == 7
+        assert sql"SELECT count FROM seen WHERE issue = 1 AND release = 1".scalar<i64>()? == 2
+        assert count("seen")? == 4
+    }
+}
+
+test "a batch still reports a spike on the hundredth error" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(500), 0)?
+        let batch = Batch { now: 24 * HOUR }
+        sql.tx_write { mut tx: sql.Tx =>
+            for n in 1..100u64 { assert together(mut w, tx, mut batch, sample(n))? == .Again }
+            assert together(mut w, tx, mut batch, sample(100))? == .Spiking
+            batch.finish(tx)?
+        }?
+    }
+}

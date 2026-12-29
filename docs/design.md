@@ -15,6 +15,8 @@ A worker unpacks the request, finds the project by its key, and reads what the l
 
 One task writes. After each request it takes the next one in line into the same transaction, until the line is empty or it has 256 requests. It never waits to fill a batch. It flushes the transaction to disk and only then answers. So an error that got a 200 survives a crash. A small request can unpack to a big one, so an envelope can hold at most 10 errors, and at most 64 MiB of errors wait for the disk. Then the server answers 503.
 
+Within one transaction the writer can add the counts of repeated errors together. This is only for open issues still too young for a spike, with the same release and environment. It still checks every id and limit in order. It writes the totals and latest title before any other kind of change and before commit.
+
 An SDK that sends an error twice to a project, with the same id, gets a 200 both times and it is stored once. If a group can't be saved, each of its requests is tried alone.
 
 ## Issues

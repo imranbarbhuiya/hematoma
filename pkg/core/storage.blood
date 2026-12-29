@@ -379,7 +379,45 @@ fn find_issue(tx: sql.Tx, project: i64, fingerprint: Vec<u8>) -> Option<Found> n
     .Some(Found { id: own.id, ..found })
 }
 
+// For a run of saves at the same instant. Only young, open issues qualify.
+struct Tally {
+    project: i64
+    issue: i64
+    release: i64
+    environment: i64
+    count: i64
+    more: i64 = 0
+    latest: Report
+}
+
+pub struct Batch {
+    now: i64
+    tallies: Vec<Tally> = []
+}
+
+/// Before anything else can read or change these issues in this transaction.
+pub fn Batch.finish(mut batch: Batch, tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let hour = batch.now / HOUR
+    for tally in batch.tallies {
+        let more = tally.more
+        if more == 0 { continue }
+        let issue = tally.issue
+        let r = tally.latest
+        // The first occurrence already wrote the time, the hour and the two labels.
+        let _ = tx.exec(sql"UPDATE issues SET count = count + $more, title = ${r.title}, message = ${r.message}, place = ${r.place}, level = ${r.level} WHERE id = $issue")?
+        let _ = tx.exec(sql"UPDATE hours SET count = count + $more WHERE issue = $issue AND hour = $hour")?
+        let _ = tx.exec(sql"UPDATE seen SET count = count + $more WHERE issue = $issue AND release = ${tally.release} AND environment = ${tally.environment}")?
+    }
+    batch.tallies.clear()
+}
+
 pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
+    let batch = Batch { now }
+    w.save_in(tx, arrival, mut batch)?
+}
+
+pub fn Writer.save_in(mut w: Writer, tx: sql.Tx, arrival: Arrival, mut batch: Batch) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
+    let now = batch.now
     let report = arrival.report
     let uuid = report.uuid
     let project = arrival.project
@@ -387,6 +425,19 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     if tx.scalar_opt<i64>(sql"SELECT id FROM errors e WHERE uuid = $uuid AND EXISTS (SELECT 1 FROM issues i WHERE i.id = e.issue AND i.project = $project) LIMIT 1")?.is_some() { return .Known }
     let hour = now / HOUR
     let stored = w.stored_in(project, hour)
+    for i in 0..batch.tallies.len() {
+        let last = batch.tallies[i]
+        if last.project != project || last.latest.fingerprint != report.fingerprint { continue }
+        if last.latest.release != report.release || last.latest.environment != report.environment {
+            batch.finish(tx)?
+            break
+        }
+        let issue = last.issue
+        let count = last.count + last.more + 1
+        batch.tallies[i].more += 1
+        batch.tallies[i].latest = report.clone()
+        return w.keep_error(tx, arrival, now, issue, count, .Again, mut stored)?
+    }
     let fingerprint = report.fingerprint.clone()
     let found = find_issue(tx, project, fingerprint)?
     let mixed = found.is_none() && stored.issues >= MOST_ISSUES
@@ -429,6 +480,18 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
         notify(tx, project, home, why)?
         if saved != .New { itself().log(tx, .Issue(home), kind_of(why), told_by(why, report.release), "", now)? }
     }
+    // An open issue cannot wake or reopen. It cannot spike in its first day,
+    // even when another issue was merged into it.
+    if !mixed && batch.tallies.len() < 32 && (saved == .New || (found is .Some(old) && old.is_open() && old.home == issue && hour - old.first_seen / HOUR < SPIKE_AGE)) {
+        batch.tallies.push(Tally { project, issue, release, environment, count, latest: report.clone() })
+    }
+    w.keep_error(tx, arrival, now, issue, count, saved, mut stored)?
+}
+
+fn Writer.keep_error(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64, issue: i64, count: i64, saved: Saved, mut stored: Stored) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
+    let project = arrival.project
+    let report = arrival.report
+    let uuid = report.uuid
     if (w.limit > 0 && count > w.limit) || stored.bytes >= MOST_BYTES {
         let _ = tx.exec(sql"UPDATE issues SET skipped = skipped + 1 WHERE id = $issue")?
         w.stored.insert(project, stored)
@@ -455,7 +518,7 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
         pack(tx, chapter, open.first)?
         open.loose = 0
     }
-    w.put(issue, project, fingerprint, move open)
+    w.put(issue, project, report.fingerprint, move open)
     w.stored.insert(project, stored)
     saved
 }

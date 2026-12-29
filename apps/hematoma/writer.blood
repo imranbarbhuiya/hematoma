@@ -179,6 +179,7 @@ fn commit_one(mut writer: hematoma.core.Writer, wires: Wires, act: Act) -> Optio
 
 /// What a group of changes comes to, besides their answers.
 struct Outcome {
+    batch: hematoma.core.Batch
     news: bool = false
     uploaded: bool = false
     github: bool = false
@@ -193,7 +194,7 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
     let now = now_ms()
     let began = std.sys.Clock.now()
     let ok = false
-    let outcome = Outcome {}
+    let outcome = Outcome { batch: hematoma.core.Batch { now } }
     writer.begin()
     defer {
         if !ok {
@@ -209,6 +210,7 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
             let .Some(next) = move more() else { break }
             acts.push(move next)
         }
+        outcome.batch.finish(tx)?
         answers
     }?
     ok = true
@@ -235,12 +237,13 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
 
 /// Does one change, and writes down who did it.
 fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: Outcome, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !(act.change is .Save { .. }) { outcome.batch.finish(tx)? }
     let by = act.by
     if !hematoma.core.is_current(tx, by)? { return refused(403, "This account or agent was removed or changed just now") }
     match act.change {
         .Save { arrivals, id } => {
             for arrival in arrivals {
-                let saved = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
+                let saved = writer.save_in(tx, arrival, mut outcome.batch) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
                 if saved.is_news() {
                     outcome.news = true
                     // It may have to be opened on GitHub again.
