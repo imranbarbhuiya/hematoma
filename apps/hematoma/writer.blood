@@ -180,6 +180,7 @@ fn commit_one(mut writer: hematoma.core.Writer, wires: Wires, act: Act) -> Optio
 /// What a group of changes comes to, besides their answers.
 struct Outcome {
     batch: hematoma.core.Batch
+    packing: bool = false
     entrances_changed: bool = false
     news: bool = false
     uploaded: bool = false
@@ -191,14 +192,36 @@ struct Outcome {
     limited: Vec<i64> = []
 }
 
+fn pack_loop(wires: Wires) {
+    while true {
+        let block = wires.blocks.recv() catch { std.sync.ChannelClosed {} => return }
+        let result: Option<hematoma.core.PackedErrors> = match move try block.compress() {
+            .Ok(done) => .Some(move done),
+            .Err(_) => .None,
+        }
+        let _ = wires.packed.send(move result)
+    }
+}
+
+// At most one pack in flight. Finish it before a deletion or a commit.
+fn Outcome.store_pack(mut outcome: Outcome, wires: Wires, tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if !outcome.packing { return }
+    outcome.packing = false
+    let packed = wires.packed.recv() ?? fail sql.Error.Internal
+    let .Some(done) = packed else { fail sql.Error.Internal }
+    done.store(tx)?
+}
+
 fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, more: () -> Option<Act>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let began = std.sys.Clock.now()
     let ok = false
-    let outcome = Outcome { batch: hematoma.core.Batch { now } }
+    let outcome = Outcome { batch: hematoma.core.Batch { now, offload: true } }
     writer.begin()
     defer {
         if !ok {
+            // A retry must never receive a result from a rolled-back group.
+            if outcome.packing { let _ = wires.packed.recv() ?? .None }
             writer.undo()
         }
     }
@@ -206,11 +229,12 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
         let answers: Vec<http.Response> = []
         // Keep the requests in order until the transaction succeeds, for a retry.
         loop {
-            answers.push(perform(mut writer, tx, acts[answers.len()], mut outcome, now)?)
+            answers.push(perform(mut writer, wires, tx, acts[answers.len()], mut outcome, now)?)
             if acts.len() == GROUP { break }
             let .Some(next) = move more() else { break }
             acts.push(move next)
         }
+        outcome.store_pack(wires, tx)?
         outcome.batch.finish(tx)?
         answers
     }?
@@ -238,14 +262,22 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
 }
 
 /// Does one change, and writes down who did it.
-fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: Outcome, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
-    if !(act.change is .Save { .. }) { outcome.batch.finish(tx)? }
+fn perform(mut writer: hematoma.core.Writer, wires: Wires, tx: sql.Tx, act: Act, mut outcome: Outcome, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !(act.change is .Save { .. }) {
+        outcome.store_pack(wires, tx)?
+        outcome.batch.finish(tx)?
+    }
     let by = act.by
     if !hematoma.core.is_current(tx, by)? { return refused(403, "This account or agent was removed or changed just now") }
     match act.change {
         .Save { arrivals, id } => {
             for arrival in arrivals {
                 let saved = writer.save_in(tx, arrival, mut outcome.batch) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
+                if move std.mem.take(mut outcome.batch.block) is .Some(block) {
+                    outcome.store_pack(wires, tx)?
+                    if move wires.blocks.send(move block) is .Err(_) { fail sql.Error.Internal }
+                    outcome.packing = true
+                }
                 if saved.is_news() {
                     outcome.news = true
                     // It may have to be opened on GitHub again.

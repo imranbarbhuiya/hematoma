@@ -160,6 +160,8 @@ struct Open {
     packed: u64
     errors: u64
     loose: u64
+    /// Unknown after a restart. Keep that first pack on the writer.
+    loose_bytes: u64 = MAX_PACK
 }
 
 /// Belongs to the one task that writes.
@@ -248,7 +250,7 @@ fn Writer.put(mut w: Writer, issue: i64, project: i64, fingerprint: Vec<u8>, mov
     if !open.announced {
         w.unlist(issue)
         if open.size <= SMALL {
-            if w.recent.len() >= MOST_RECENT { let _ = try w.recent.remove(0) }
+            if w.recent.len() >= MOST_RECENT && (try w.recent.remove(0)).is_err() { w.recent.clear() }
             w.recent.push(Recent { issue, project, fingerprint: fingerprint.clone() })
         }
         open.announced = true
@@ -393,10 +395,14 @@ struct Tally {
 pub struct Batch {
     now: i64
     tallies: Vec<Tally> = []
+    /// When set, the caller takes each block after save_in and stores it before commit.
+    offload: bool = false
+    block: Option<UnpackedErrors> = .None
 }
 
 /// Before anything else can read or change these issues in this transaction.
 pub fn Batch.finish(mut batch: Batch, tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    if batch.block.is_some() { fail sql.Error.Internal }
     let hour = batch.now / HOUR
     for tally in batch.tallies {
         let more = tally.more
@@ -436,7 +442,7 @@ pub fn Writer.save_in(mut w: Writer, tx: sql.Tx, arrival: Arrival, mut batch: Ba
         let count = last.count + last.more + 1
         batch.tallies[i].more += 1
         batch.tallies[i].latest = report.clone()
-        return w.keep_error(tx, arrival, now, issue, count, .Again, mut stored)?
+        return w.keep_error(tx, arrival, mut batch, issue, count, .Again, mut stored)?
     }
     let fingerprint = report.fingerprint.clone()
     let found = find_issue(tx, project, fingerprint)?
@@ -485,10 +491,11 @@ pub fn Writer.save_in(mut w: Writer, tx: sql.Tx, arrival: Arrival, mut batch: Ba
     if !mixed && batch.tallies.len() < 32 && (saved == .New || (found is .Some(old) && old.is_open() && old.home == issue && hour - old.first_seen / HOUR < SPIKE_AGE)) {
         batch.tallies.push(Tally { project, issue, release, environment, count, latest: report.clone() })
     }
-    w.keep_error(tx, arrival, now, issue, count, saved, mut stored)?
+    w.keep_error(tx, arrival, mut batch, issue, count, saved, mut stored)?
 }
 
-fn Writer.keep_error(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64, issue: i64, count: i64, saved: Saved, mut stored: Stored) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
+fn Writer.keep_error(mut w: Writer, tx: sql.Tx, arrival: Arrival, mut batch: Batch, issue: i64, count: i64, saved: Saved, mut stored: Stored) -> Saved needs { sql.Db } fails { sql.Error, Damaged } {
+    let now = batch.now
     let project = arrival.project
     let report = arrival.report
     let uuid = report.uuid
@@ -513,9 +520,14 @@ fn Writer.keep_error(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64, issu
     for name in report.people { stored.bytes += name.len() * 2 + ROWS }
     if open.errors == 0 { stored.bytes += open.packed }
     open.errors += 1
+    if open.loose == 0 { open.loose_bytes = 0 }
+    open.loose_bytes += arrival.body.len()
     open.loose += 1
     if open.loose >= PACK {
-        pack(tx, chapter, open.first)?
+        let block = collect_block(tx, chapter, open.first)?
+        if batch.offload && batch.block.is_none() && open.loose_bytes <= PACK * SMALL && open.size <= SMALL {
+            batch.block = .Some(move block)
+        } else { block.compress()?.store(tx)? }
         open.loose = 0
     }
     w.put(issue, project, report.fingerprint, move open)
@@ -530,7 +542,7 @@ fn Writer.chapter_for(mut w: Writer, tx: sql.Tx, issue: i64, error: i64, body: [
     if last is .Some(open) {
         if open.errors < CHAPTER && now - open.started < w.longest_chapter() { return open }
         // Nothing more will join them.
-        if open.loose > 1 { pack(tx, open.chapter, open.first)? }
+        if open.loose > 1 { collect_block(tx, open.chapter, open.first)?.compress()?.store(tx)? }
     }
     let first = std.compress.zstd.compress(body)
     let chapter = tx.scalar<i64>(sql"INSERT INTO chapters(issue, started, first_error, first) VALUES($issue, $now, $error, $first) RETURNING id")?
@@ -560,23 +572,43 @@ fn dictionary(first: [u8]) -> std.compress.zstd.Dict fails { Damaged } {
     std.compress.zstd.Dict.raw_content(std.compress.zstd.decompress(first, MAX_ERROR) ?? fail Damaged {})
 }
 
-/// Writes a chapter's loose errors again as one compressed block. Each one follows its length.
-fn pack(tx: sql.Tx, chapter: i64, first: std.compress.zstd.Dict) needs { sql.Db } fails { sql.Error, Damaged } {
+pub struct UnpackedErrors {
+    rows: Vec<LooseRow>
+    first: std.compress.zstd.Dict
+}
+
+pub struct PackedErrors {
+    errors: Vec<i64>
+    body: Vec<u8>
+}
+
+/// Takes the loose rows out in the same transaction that will store the pack.
+fn collect_block(tx: sql.Tx, chapter: i64, first: std.compress.zstd.Dict) -> UnpackedErrors needs { sql.Db } fails { sql.Error } {
     let rows = tx.query_as<LooseRow>(sql"SELECT error, body FROM loose WHERE chapter = $chapter ORDER BY error")?
+    let _ = tx.exec(sql"DELETE FROM loose WHERE chapter = $chapter")?
+    UnpackedErrors { rows, first: first.clone() }
+}
+
+pub fn UnpackedErrors.compress(block: UnpackedErrors) -> PackedErrors fails { Damaged } {
     let joined = std.bytes.Bytes.new()
-    for row in rows {
-        let error = expand(row.body, first, MAX_ERROR)?
+    let errors: Vec<i64> = []
+    for row in block.rows {
+        let error = expand(row.body, block.first, MAX_ERROR)?
+        errors.push(row.error)
         joined.push_u32_le(error.len().to_u32())
         joined.push_bytes(error)
     }
-    let body = std.compress.zstd.compress_with_dict_options(joined, first, .{ window_log: 22 })
+    PackedErrors { errors, body: std.compress.zstd.compress_with_dict_options(joined, block.first, .{ window_log: 22 }) }
+}
+
+pub fn PackedErrors.store(block: PackedErrors, tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let body = block.body
     let id = tx.scalar<i64>(sql"INSERT INTO packs(body) VALUES($body) RETURNING id")?
     let slot: i64 = 0
-    for row in rows {
-        let _ = tx.exec(sql"UPDATE errors SET pack = $id, slot = $slot WHERE id = ${row.error}")?
+    for error in block.errors {
+        let _ = tx.exec(sql"UPDATE errors SET pack = $id, slot = $slot WHERE id = $error")?
         slot += 1
     }
-    let _ = tx.exec(sql"DELETE FROM loose WHERE chapter = $chapter")?
 }
 
 @derive(sql.Row, Copy)

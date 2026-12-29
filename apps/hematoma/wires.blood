@@ -4,6 +4,8 @@ namespace hematoma.app
 
 struct Wires {
     writes: std.sync.Channel<Write>
+    blocks: std.sync.Channel<hematoma.core.UnpackedErrors>
+    packed: std.sync.Channel<Option<hematoma.core.PackedErrors>>
     /// Bytes of errors and uploads that wait for the disk.
     held: std.sync.Atomic<u64>
     entrances: std.sync.Atomic<u64>
@@ -26,6 +28,8 @@ struct Wires {
 fn Wires.new(now: i64) -> Wires {
     Wires {
         writes: std.sync.Channel.new<Write>(WAITING),
+        blocks: std.sync.Channel.new<hematoma.core.UnpackedErrors>(1),
+        packed: std.sync.Channel.new<Option<hematoma.core.PackedErrors>>(1),
         held: std.sync.Atomic.new<u64>(0),
         entrances: std.sync.Atomic.new<u64>(0),
         dictionaries: std.sync.Mutex.new(hematoma.core.Dictionaries.new()),
@@ -41,8 +45,10 @@ fn Wires.new(now: i64) -> Wires {
 }
 
 fn Wires.release(move w: Wires) {
-    let Wires { writes, alerts, uploads, herald, github, backups, watch, limited, dictionaries, .. } = move w
+    let Wires { writes, blocks, packed, alerts, uploads, herald, github, backups, watch, limited, dictionaries, .. } = move w
     writes.close_drain { move write => turn_back(move write) }
+    blocks.release()
+    packed.release()
     alerts.release()
     uploads.release()
     herald.close_drain { move ring => leave(move ring) }
