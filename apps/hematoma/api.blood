@@ -123,7 +123,7 @@ pub layer Routes(herald: view std.sync.Channel<Ring>): http.Exchange {
             ("Access-Control-Max-Age", "86400"),
         ] { let _ = head.headers.set(name, value) ?? () }
     }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == MCP { tell_herald(herald, .Closed(meta.conn_id)) } }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == MCP || meta.route_id == EVENTS { tell_herald(herald, .Closed(meta.conn_id)) } }
 }
 
 /// What a request comes to: an answer, something to write first, or an event to wait for.
@@ -154,10 +154,10 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
         ONLY_POST => .Reply(refused(405, "MCP needs POST").with_header("Allow", "POST")),
         CONNECT => connect(access, req),
         _ => match visitor(access, door, req, now_ms())? {
-            .Owner => if route == MCP { mcp(req, own_address(req), 0)? } else { manage(access, route, req, own_address(req), true)? },
+            .Owner => if route == MCP { mcp(req, own_address(req), 0)? } else { manage(access, route, req, own_address(req), 0)? },
             .Agent { id, home } => {
                 let base = if home.is_empty() { own_address(req) } else { home.clone() }
-                if route == MCP { mcp(req, base, id)? } else { manage(access, route, req, base, false)? }
+                if route == MCP { mcp(req, base, id)? } else { manage(access, route, req, base, id)? }
             },
             .Refused => .Reply(if route == MCP && !from_own_page(access, req) { refused(403, "Another site sent this") } else { refused(401, "Log in first") }),
             .Later => .Reply(too_often()),
@@ -168,8 +168,10 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
 /// What agents may not do, because one can be talked into it by the text of an error.
 fn is_for_owner(route: u32) -> bool { route == DELETE_ISSUE || route == DELETE_PROJECT || route == DELETE_ALERT || route == AGENTS || route == ADD_AGENT || route == DELETE_AGENT }
 
-fn manage(access: Access, route: u32, req: http.Request, base: str, owner: bool) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
+/// `agent` is 0 for whoever has the password.
+fn manage(access: Access, route: u32, req: http.Request, base: str, agent: i64) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
 {
+    let owner = agent == 0
     if !owner && is_for_owner(route) { return .Reply(refused(403, "Agents can't do this. Ask whoever has the password")) }
     let id = std.num.parse_i64(req.param(0) ?? "0") ?? 0
     .Reply(match route {
@@ -181,7 +183,7 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, owner: bool)
         },
         SET_REPO => {
             let .Some(repo) = repo_name(field(req, "repo")) else { return .Reply(refused(400, WRONG_REPO)) }
-            return .Change(.SetRepo { project: id, repo })
+            return .Change(.SetRepo { project: id, repo, keep: !owner })
         },
         ISSUES => {
             let filter = hematoma.core.IssueFilter {
@@ -213,7 +215,7 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, owner: bool)
             let why = refuse_address(url)
             if !why.is_empty() { return .Reply(refused(400, why)) }
             // The browser says where the dashboard is, which the server can only guess behind a proxy.
-            return .Change(.AddAlert { project: std.json.Cursor.new(req.body_bytes()).i64_or("project", 0) ?? 0, url, home: req.header("origin") ?? base.clone() })
+            return .Change(.AddAlert { project: std.json.Cursor.new(req.body_bytes()).i64_or("project", 0) ?? 0, url, home: req.header("origin") ?? base.clone(), by_agent: !owner })
         },
         TEST_ALERT => return .Change(.TestAlert(id)),
         DELETE_ALERT => return .Change(.DeleteAlert(id)),
@@ -237,11 +239,14 @@ fn manage(access: Access, route: u32, req: http.Request, base: str, owner: bool)
         },
         ERROR_TEXT | ISSUE_TEXT => {
             let .Some(text) = (if route == ERROR_TEXT { text_of_error(id)? } else { text_of_issue(id)? }) else { return .Reply(missing()) }
-            http.Response.text(200, text)
+            // The dashboard shows it to a person, who knows what an error is.
+            http.Response.text(200, if query(req, "marks") == "no" { text } else { as_data(text) })
         },
-        EVENTS => return listen(req, base)?,
+        EVENTS => return listen(req, base, agent)?,
         AGENTS => http.Response.json(200, hematoma.core.list_agents()?),
         ADD_AGENT => {
+            // Or somebody on this computer could make one now, for the time when there is a password.
+            if access.password.is_empty() { return .Reply(refused(409, "Without a password agents need no token")) }
             let random = std.sys.Random.bytes(16) ?? return .Reply(busy())
             return .Change(.AddCode { code: "$CODE${std.enc.hex_str(random)}", home: req.header("origin") ?? "" })
         },
@@ -288,6 +293,7 @@ const WRONG_REPO: str = "A repository is written owner/name, or as its address o
 fn new_project(given: str, repo: str, base: str) -> Option<Change> needs { std.sys.Random } fails { Unfit } {
     let name = given.trim().clone()
     if name.is_empty() || name.len() > 100 { fail Unfit { why: "A project needs a name of at most 100 characters" } }
+    if hematoma.core.visible(name) != name || name.contains("\t") { fail Unfit { why: "The name of a project is one line of plain text" } }
     let .Some(known) = repo_name(repo) else { fail Unfit { why: WRONG_REPO.clone() } }
     let random = std.sys.Random.bytes(16) ?? return .None
     .Some(.AddProject { name, key: std.enc.hex_str(random), repo: known, base: base.clone() })

@@ -6,8 +6,8 @@ const INFO: ErrorInfo = ErrorInfo { id: 9, issue: 3, project: 1, at: 86_400_000,
 fn shown(error: str) -> str { error_text(SHOWN, "shop", .Some(INFO), std.bytes.of_str(error)) }
 
 test "the text begins where it happened, and leaves the person out" {
-    let text = shown(r#"{"release":"shop@1","environment":"live","user":{"email":"kim@example.com"},"tags":{"region":"eu"},
-        "request":{"method":"GET","url":"https://shop.example/cart","headers":{"Cookie":"secret"}},
+    let text = shown(r#"{"release":"shop@1","environment":"live","user":{"email":"kim@example.com"},"tags":{"region":"eu","user.email":"kim@example.com"},
+        "request":{"method":"GET","url":"https://shop.example/cart?token=secret#kim","headers":{"Cookie":"secret"}},
         "breadcrumbs":[{"timestamp":"12:00","category":"click","message":"Pay"}],
         "exception":{"values":[{"type":"RangeError","value":"too far"},{"type":"TypeError","value":"x is null","stacktrace":{"frames":[
             {"function":"main","filename":"index.ts","lineno":2,"in_app":true,"context_line":"  main()"},
@@ -51,4 +51,14 @@ test "text of odd and of huge errors" {
     assert text.contains("  and 4961 more\n") && text.contains("  at g (, library)\n")
     let long = shown(r#"{"stack":"LONG"}"#.replace("LONG", r"at é (a.js)\n".repeat(5_000)))
     assert long.len() < LONGEST_ERROR_TEXT + 100 && long.ends_with("This is cut off, because the error is long.\n")
+}
+
+test "what a terminal obeys, or what hides, is left out" {
+    assert visible("a\tb c") == "a\tb c"
+    for code in [7u32, 13, 27, 127, 155, 0x200f, 0x202e, 0x2066, 0x2028] {
+        let odd = "a"
+        std.text.push_char(mut odd, std.text.Char(code))
+        assert visible("${odd}b") == "ab"
+    }
+    assert !shown(r#"{"release":"a\u001b[31m"}"#).contains("\x1b")
 }

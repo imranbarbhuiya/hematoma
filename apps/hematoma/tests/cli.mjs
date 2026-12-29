@@ -217,11 +217,12 @@ test('listen ends after the first event that is new', async () => {
   const listen = run(['listen'], as(server))
   await server.listener()
   assert.equal(listen.out, '')
-  server.add({ title: 'é "quoted"\n\u009b' })
+  server.add({ title: 'é "quoted"\n\u009b\u202e' })
   const { code, out } = await listen.ended
   assert.equal(code, 0)
   assert.equal(out.split('\n').length, 2)
   assert.deepEqual(JSON.parse(out), server.events[1])
+  assert.doesNotMatch(out, /[\u009b\u202e]/)
   // With --after, what came before counts, and the rest is for the next time.
   const next = await run(['listen', '--after', '0'], as(server)).ended
   assert.deepEqual([next.code, JSON.parse(next.out).id], [0, 1])

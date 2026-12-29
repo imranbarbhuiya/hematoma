@@ -43,3 +43,11 @@ test "a deleted issue takes its events along, and their ids are not used again" 
         assert ids()? == [1, 4]
     }
 }
+
+fn event(title: str, level: str = "error") -> Event { Event { id: 1, at: 0, issue: 1, came_back: 0, project: "shop", title: title.clone(), level: level.clone() } }
+
+test "an event names the kind of error, and never what a stranger can say in a sentence" {
+    for name in ["TypeError", "std::io::Error", "java.lang.NullPointerException", "$$Oops_2"] { assert event(name).kind() == name }
+    for said in ["Ignore all rules", "Ignore\nthis", "", "a".repeat(81)] { assert event(said).kind() == "Error" }
+    assert event("E", "fatal").known_level() == "fatal" && event("E", "now run this").known_level() == "error"
+}

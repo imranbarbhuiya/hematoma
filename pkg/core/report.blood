@@ -64,7 +64,7 @@ fn or(first: str, second: str) -> str { if first.is_empty() { second.clone() } e
 
 /// At most 400 bytes, whole characters, one line.
 fn short(s: str) -> str {
-    let line = s.trim().replace("\n", " ")
+    let line = visible(s.trim().replace("\n", " "))
     if line.len() <= LONGEST { line } else { "${line[..line.floor_char_boundary(LONGEST)]}…" }
 }
 

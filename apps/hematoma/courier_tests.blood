@@ -5,7 +5,7 @@ fn news(title: str, message: str = "", came_back: i64 = 0) -> hematoma.core.News
 }
 
 fn message_to(url: str, move about: Vec<hematoma.core.News>, issues: i64 = 1) -> hematoma.core.Message {
-    hematoma.core.Message { alert: 1, url: url.clone(), home: "https://errors.example", trial: false, news: about, issues, last: 1 }
+    hematoma.core.Message { alert: 1, url: url.clone(), home: "https://errors.example", trial: false, by_agent: false, news: about, issues, last: 1 }
 }
 
 test "a chat message can't be steered by an error" {

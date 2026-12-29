@@ -1,7 +1,8 @@
 namespace hematoma.core
 
 // An issue and one of its errors as text, for people to pass on and for agents to read. Who had the error, the
-// headers and the variables stay out: what is pasted into a chat goes further than anybody meant it to.
+// headers, the variables and what comes after the path of an address stay out: what is pasted into a chat goes further
+// than anybody meant it to.
 
 const LONGEST_ERROR_TEXT: u64 = 24_000
 const LONGEST_TEXT_LINE: u64 = 1_000
@@ -29,7 +30,9 @@ pub fn error_text(issue: Issue, project: str, info: Option<ErrorInfo>, error: [u
         if !value.is_empty() { out.line("$name: $value") }
     }
     if part(root, "request") is .Some(request) {
-        let asked = "${text(request, "method")} ${text(request, "url")}".trim().clone()
+        let url = text(request, "url")
+        for mark in ["?", "#"] { url = url[..url.find(mark) ?? url.len()].clone() }
+        let asked = "${text(request, "method")} $url".trim().clone()
         if !asked.is_empty() { out.line("Request: $asked") }
     }
     if list(root, "exception") is .Some(all) { causes_text(all, mut out) }
@@ -49,8 +52,9 @@ struct Text {
     cut: bool
 }
 
-fn Text.line(mut t: Text, line: str) {
+fn Text.line(mut t: Text, given: str) {
     if t.cut { return }
+    let line = visible(given)
     if t.all.len() + std.num.min(line.len(), LONGEST_TEXT_LINE) > LONGEST_ERROR_TEXT {
         t.cut = true
         return
@@ -58,6 +62,15 @@ fn Text.line(mut t: Text, line: str) {
     if line.len() > LONGEST_TEXT_LINE { t.all.push("${line[..line.floor_char_boundary(LONGEST_TEXT_LINE)]}…") } else { t.all.push(line) }
     t.all.push("\n")
 }
+
+/// Without what a terminal obeys, and what turns text around or hides in it.
+pub fn visible(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if !is_hidden(c) { std.text.push_char(mut out, c) } }
+    out
+}
+
+pub fn is_hidden(c: u32) -> bool { (c < 32 && c != '\t') || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f || c == 0x2028 || c == 0x2029 }
 
 fn with_mark(mark: str, s: str) -> str { if s.is_empty() { "" } else { "$mark$s" } }
 
@@ -187,6 +200,8 @@ fn crumbs_text(found: std.json.Cursor, mut out: Text) {
     for line in lines { out.line(line) }
 }
 
+fn is_about_person(tag: str) -> bool { tag == "user" || tag.starts_with("user.") }
+
 /// An object, or a list of pairs.
 fn tags_text(found: std.json.Cursor, mut out: Text) {
     let lines: Vec<str> = []
@@ -195,10 +210,14 @@ fn tags_text(found: std.json.Cursor, mut out: Text) {
         while lines.len() < MOST_TAGS && next(mut all) is .Some(pair) {
             let name = pair.index(0) ?? continue
             let value = pair.index(1) ?? continue
-            lines.push("${name.as_str() ?? continue}=${value.as_str() ?? continue}")
+            let key = name.as_str() ?? continue
+            if !is_about_person(key) { lines.push("$key=${value.as_str() ?? continue}") }
         }
     } else {
-        while lines.len() < MOST_TAGS && (all.next_field() ?? .None) is .Some(field) { lines.push("${std.text.from_utf8_lossy(field.key_raw)}=${field.value.as_str() ?? continue}") }
+        while lines.len() < MOST_TAGS && (all.next_field() ?? .None) is .Some(field) {
+            let key = std.text.from_utf8_lossy(field.key_raw)
+            if !is_about_person(key) { lines.push("$key=${field.value.as_str() ?? continue}") }
+        }
     }
     if lines.is_empty() { return }
     out.line("")

@@ -66,6 +66,7 @@ const SINCE_3: str = """
 /// What 0.3 added.
 const SINCE_4: str = """
     ALTER TABLE projects ADD COLUMN repo TEXT NOT NULL DEFAULT '';
+    ALTER TABLE alerts ADD COLUMN by_agent INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, issue INTEGER NOT NULL, came_back INTEGER NOT NULL);
     CREATE INDEX events_issue ON events(issue);
     CREATE TABLE codes(hash BLOB PRIMARY KEY, ends INTEGER NOT NULL, home TEXT NOT NULL) WITHOUT ROWID;

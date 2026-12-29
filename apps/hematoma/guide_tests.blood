@@ -5,7 +5,7 @@ test "the guide fits the server" {
         let text = guide("https://errors.example", locked)
         assert !text.contains("{{") && !text.contains("ADDRESS") && !text.contains("AUTH ") && !text.contains("MCP_AUTH")
         assert text.contains("https://errors.example/mcp") && text.contains("hmc_") == locked && text.contains("has no password") != locked
-        assert text.contains("Bearer $$HEMATOMA_TOKEN") == locked
+        assert text.contains("-H @\"$$HOME/.config/hematoma/header\"") == locked
     }
 }
 

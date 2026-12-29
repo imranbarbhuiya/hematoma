@@ -4,6 +4,8 @@ namespace hematoma.app
 
 /// Who can wait or listen at once.
 const MOST_LISTENERS: u64 = 100
+/// And of one agent, so that it leaves room for the others.
+const MOST_OF_AGENT: u64 = 20
 const LONGEST_WAIT_MS: i64 = 30_000
 const HEARTBEAT_MS: i64 = 25_000
 /// While somebody waits, so that the server can stop.
@@ -16,14 +18,16 @@ struct Listener {
     after: i64
     /// Where the dashboard is, for the links.
     base: str
+    /// 0 for whoever has the password.
+    agent: i64
     way: Way
 }
 
 enum Way {
     /// One answer, after at most this many milliseconds.
     Once { wait: i64 }
-    /// A stream of MCP, begun by the request with this id. `agent` is 0 for whoever has the password.
-    Stream { call: str, agent: i64, heartbeat: i64, truncated: bool }
+    /// A stream of MCP, begun by the request with this id.
+    Stream { call: str, heartbeat: i64, truncated: bool }
 }
 
 /// What the herald hears.
@@ -98,15 +102,15 @@ fn hear(move ring: Ring, mut waiting: Vec<Waiting>, mut streams: Vec<Stream>) ->
     match move ring {
         .News => true,
         .Join { listener, job } => {
-            if waiting.len() + streams.len() >= MOST_LISTENERS {
+            if waiting.len() + streams.len() >= MOST_LISTENERS || (listener.agent != 0 && held_by(listener.agent, waiting, streams) >= MOST_OF_AGENT) {
                 turn_listener_away(listener, move job)
                 return false
             }
             match listener.way {
                 .Once { wait } => waiting.push_linear(Waiting { until: steady_ms() + wait, listener, job }),
-                .Stream { call, agent, heartbeat, truncated } => {
+                .Stream { call, heartbeat, truncated } => {
                     let conn = job.ticket.conn()
-                    streams.push(Stream { conn, filter: listener.filter, after: listener.after, base: listener.base.clone(), call: call.clone(), agent, heartbeat, truncated, open: false, behind: false, next: steady_ms() + heartbeat })
+                    streams.push(Stream { conn, filter: listener.filter, after: listener.after, base: listener.base.clone(), call: call.clone(), agent: listener.agent, heartbeat, truncated, open: false, behind: false, next: steady_ms() + heartbeat })
                     job.open()
                 },
             }
@@ -126,9 +130,24 @@ fn hear(move ring: Ring, mut waiting: Vec<Waiting>, mut streams: Vec<Stream>) ->
         },
         .Closed(conn) => {
             streams.retain { stream => stream.conn != conn }
+            waiting = waiting_without(move waiting, conn)
             false
         },
     }
+}
+
+fn held_by(agent: i64, waiting: Vec<Waiting>, streams: Vec<Stream>) -> u64 {
+    let n: u64 = 0
+    for one in waiting { if one.listener.agent == agent { n += 1 } }
+    for one in streams { if one.agent == agent { n += 1 } }
+    n
+}
+
+/// Nobody reads the answer of whoever went away.
+fn waiting_without(move waiting: Vec<Waiting>, conn: http.ConnId) -> Vec<Waiting> {
+    let left = Vec.new_linear<Waiting>()
+    for one in move waiting { if one.job.ticket.conn() == conn { answer_events(move one, []) } else { left.push_linear(move one) } }
+    left
 }
 
 fn turn_listener_away(listener: Listener, move job: Job) {
@@ -145,7 +164,10 @@ fn tell_waiting(move waiting: Vec<Waiting>, news: bool, server: http.ServerHandl
     for one in move waiting {
         let over = stopping || now >= one.until
         let found = if news || over { events_for(one.listener.filter, one.listener.after) } else { [] }
-        if over || !found.is_empty() { answer_events(move one, found) } else { left.push_linear(move one) }
+        if !found.is_empty() && !may_go_on(one.listener.agent) {
+            let Waiting { job, .. } = move one
+            job.answer(refused(401, "This agent was removed"))
+        } else if over || !found.is_empty() { answer_events(move one, found) } else { left.push_linear(move one) }
     }
     left
 }
@@ -165,22 +187,20 @@ fn tell_streams(streams: Vec<Stream>, news: bool) -> Vec<Stream> needs { sql.Db,
             if now < stream.next { left.push(stream) }
             continue
         }
+        let found = if news || stream.behind { events_for(stream.filter, stream.after) } else { [] }
+        if (!found.is_empty() || now >= stream.next) && !may_go_on(stream.agent) {
+            let _ = push(stream, ended_note(stream.call))
+            continue
+        }
         let fine = true
-        if news || stream.behind {
-            let found = events_for(stream.filter, stream.after)
-            stream.behind = found.len() >= hematoma.core.EVENTS.to_u64()
-            for event in found {
-                fine = push(stream, event_note(stream.call, event, stream.base))
-                if !fine { break }
-                stream.after = event.id
-                stream.next = now + stream.heartbeat
-            }
+        stream.behind = found.len() >= hematoma.core.EVENTS.to_u64()
+        for event in found {
+            fine = push(stream, event_note(stream.call, event, stream.base))
+            if !fine { break }
+            stream.after = event.id
+            stream.next = now + stream.heartbeat
         }
         if fine && now >= stream.next {
-            if !may_go_on(stream.agent) {
-                let _ = push(stream, ended_note(stream.call))
-                continue
-            }
             fine = push(stream, alive_note(stream.call, stream.after))
             stream.next = now + stream.heartbeat
         }
@@ -216,8 +236,8 @@ struct EventJson {
     at: i64
     issue: i64
     project: str
+    /// The kind of error, such as TypeError.
     title: str
-    place: str
     level: str
     link: str
 }
@@ -239,9 +259,8 @@ fn event_json(event: hematoma.core.Event, base: str) -> EventJson {
         at: event.at,
         issue: event.issue,
         project: event.project.clone(),
-        title: event.title.clone(),
-        place: event.place.clone(),
-        level: event.level.clone(),
+        title: event.kind(),
+        level: event.known_level(),
         link: "$base/#/issues/${event.issue}",
     }
 }
@@ -266,7 +285,7 @@ fn event_kind(name: str) -> Option<hematoma.core.EventKind> {
 }
 
 /// Answers at once, or once there is something, or when the time is up.
-fn listen(req: http.Request, base: str) -> Next needs { sql.Db } fails { sql.Error } {
+fn listen(req: http.Request, base: str, agent: i64) -> Next needs { sql.Db } fails { sql.Error } {
     let .Some(kind) = event_kind(query(req, "event")) else { return .Reply(refused(400, "The events are $NEW and $CAME_BACK")) }
     let filter = hematoma.core.EventFilter { project: number(req, "project"), issue: number(req, "issue"), kind }
     let asked = query(req, "after")
@@ -274,6 +293,6 @@ fn listen(req: http.Request, base: str) -> Next needs { sql.Db } fails { sql.Err
     // Whoever is ahead of this server listened to the file before somebody went back to a copy.
     let after = if asked.is_empty() { last } else { std.num.min(std.num.parse_i64(asked) ?? return .Reply(refused(400, "after is the number of an event")), last) }
     let wait = std.num.clamp(number(req, "wait"), 0, LONGEST_WAIT_MS / 1_000) * 1_000
-    if wait > 0 { return .Wait(Listener { filter, after, base: base.clone(), way: .Once { wait } }) }
+    if wait > 0 { return .Wait(Listener { filter, after, base: base.clone(), agent, way: .Once { wait } }) }
     .Reply(events_response(hematoma.core.events_after(filter, after)?, after, base))
 }

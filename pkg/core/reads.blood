@@ -165,8 +165,10 @@ pub fn add_project(tx: sql.Tx, name: str, key: str, repo: str, now: i64) -> (Pro
 }
 
 /// Whether there is such a project.
-pub fn set_repo(tx: sql.Tx, project: i64, repo: str) -> bool needs { sql.Db } fails { sql.Error } {
-    tx.exec(sql"UPDATE projects SET repo = $repo WHERE id = $project")? == 1
+/// With `keep` only if it has none. Whether it has this one now.
+pub fn set_repo(tx: sql.Tx, project: i64, repo: str, keep: bool = false) -> bool needs { sql.Db } fails { sql.Error } {
+    let kept: i64 = if keep { 1 } else { 0 }
+    tx.exec(sql"UPDATE projects SET repo = $repo WHERE id = $project AND ($kept = 0 OR repo = '' OR repo = $repo)")? == 1
 }
 
 /// The key that counts from now on, if there is such a project: the new one, or with `keep` the one it has.

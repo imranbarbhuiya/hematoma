@@ -13,8 +13,19 @@ pub struct Event {
     came_back: i64
     project: str
     title: str
-    place: str
     level: str
+}
+
+/// The kind of error, if it is a name like TypeError. Strangers write errors, and an event wakes an agent, so nothing
+/// that can be read as a sentence goes along.
+pub fn Event.kind(event: Event) -> str {
+    if event.title.is_empty() || event.title.len() > 80 { return "Error" }
+    for c in event.title.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '$') { return "Error" } }
+    event.title.clone()
+}
+
+pub fn Event.known_level(event: Event) -> str {
+    match event.level { "fatal" | "warning" | "info" | "debug" => event.level.clone(), _ => "error" }
 }
 
 /// Zero means any.
@@ -43,7 +54,7 @@ pub fn events_after(filter: EventFilter, after: i64, most: i64 = EVENTS) -> Vec<
     let issue = filter.issue
     let kind: i64 = match filter.kind { .Any => -1, .New => 0, .CameBack => 1 }
     let limit = std.num.clamp(most, 1, EVENTS)
-    sql"SELECT e.id, e.at, e.issue, e.came_back, p.name AS project, i.title, i.place, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR e.issue = $issue) AND ($kind = -1 OR e.came_back = $kind) ORDER BY e.id LIMIT $limit"
+    sql"SELECT e.id, e.at, e.issue, e.came_back, p.name AS project, i.title, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR e.issue = $issue) AND ($kind = -1 OR e.came_back = $kind) ORDER BY e.id LIMIT $limit"
         .query_as<Event>()?
 }
 

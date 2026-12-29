@@ -60,19 +60,22 @@ fn deliver(message: hematoma.core.Message) -> Option<str>
         .with_json_body(body_for(message))
         .with_timeout(.{ connect_ms: TIMEOUT_MS, headers_ms: TIMEOUT_MS, total_ms: TIMEOUT_MS, idle_ms: TIMEOUT_MS })
         .with_max_response_bytes(65_536)
-    let sent = provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } { try http.Client.execute(request) }
+    let sent = provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: !message.by_agent }) } { try http.Client.execute(request) }
     match sent {
         .Ok(response) => if response.is_ok() { .None } else { .Some("it answered ${response.status}") },
         .Err(e) => .Some(why_failed(e)),
     }
 }
 
+const NOT_ALLOWED: str = "that address is not allowed. An agent can't add a private one, but you can"
+
 /// The error itself can quote the address, which may be a secret.
 fn why_failed(e: http.ClientError) -> str {
     match e {
         .Request { kind, .. } => match kind {
             .Dns { .. } => "there is no such host",
-            .Connect { detail } => if detail.starts_with("private address") { "that address is not allowed" } else { "it can't be reached" },
+            .PrivateAddress { .. } => NOT_ALLOWED,
+            .Connect { detail } => if detail.starts_with("private address") { NOT_ALLOWED } else { "it can't be reached" },
             .Timeout { .. } => "it took too long to answer",
             .Tls { kind: fault, detail } => match fault {
                 .Expired | .UnknownCa | .HostnameMismatch | .BadCert => "its certificate can't be trusted",
@@ -95,7 +98,8 @@ fn refuse_address(url: str) -> str {
     ""
 }
 
-/// Cloud servers keep their keys at such addresses. Other private ones are fine: whoever has the password chose them.
+/// Cloud servers keep their keys at such addresses. Other private ones are fine if whoever has the
+/// password chose them, but an agent could be talked into it.
 fn is_link_local(address: str) -> bool {
     match http.parse_ip(address) {
         .Some(.V4 { addr }) => addr >> 16 == 0xa9fe,

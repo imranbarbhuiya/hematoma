@@ -32,7 +32,7 @@ const TOOLS: str = r##"[
 ]"##
 
 const EVENT_INPUT: str = r##"{"type":"object","properties":{"project":{"type":["string","integer"],"description":"Name or id of the project. Without it, all projects"},"issue":{"type":"integer","description":"Only this issue"}}}"##
-const EVENT_PAYLOAD: str = r##"{"type":"object","properties":{"issue":{"type":"integer","description":"For get_issue"},"project":{"type":"string"},"title":{"type":"string"},"place":{"type":"string"},"level":{"type":"string"},"link":{"type":"string"}}}"##
+const EVENT_PAYLOAD: str = r##"{"type":"object","properties":{"issue":{"type":"integer","description":"For get_issue"},"project":{"type":"string"},"title":{"type":"string","description":"The kind of error, such as TypeError"},"level":{"type":"string"},"link":{"type":"string"}}}"##
 
 fn events_list() -> str { "[${event_type(NEW, "New issue", "An app sent an error of a kind that was not seen before")},${event_type(CAME_BACK, "Issue came back", "A resolved issue has a new error, so its fix did not hold")}]" }
 
@@ -195,7 +195,7 @@ fn tool(call: Call) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.s
             let url = (given.str_or("url", "") ?? "").trim().clone()
             let why = refuse_address(url)
             if !why.is_empty() { return wrong(id, why) }
-            .Tool { call: id.clone(), change: .AddAlert { project, url, home: call.base.clone() } }
+            .Tool { call: id.clone(), change: .AddAlert { project, url, home: call.base.clone(), by_agent: call.agent != 0 } }
         },
         _ => .Reply(rpc_error(200, id, BAD_PARAMS, "Hematoma has no tool of this name")),
     }
@@ -265,14 +265,14 @@ fn stream(call: Call) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error 
         .Err(response) => return .Reply(response),
     }
     let heartbeat = std.num.clamp(call.params.i64_or("heartbeatMs", HEARTBEAT_MS) ?? HEARTBEAT_MS, 5_000, HEARTBEAT_MS)
-    .Wait(Listener { filter, after, base: call.base.clone(), way: .Stream { call: call.id.clone(), agent: call.agent, heartbeat, truncated } })
+    .Wait(Listener { filter, after, base: call.base.clone(), agent: call.agent, way: .Stream { call: call.id.clone(), heartbeat, truncated } })
 }
 
 /// The members of an event, without the braces.
 fn occurrence(event: hematoma.core.Event, base: str) -> str {
     let e = event_json(event, base)
     let at = std.time.format_rfc3339(std.time.Timestamp { ns: event.at * 1_000_000 })
-    "\"eventId\":\"evt_${e.id}\",\"name\":\"${e.event}\",\"timestamp\":\"$at\",\"data\":${std.json.encode(EventData { issue: e.issue, project: e.project, title: e.title, place: e.place, level: e.level, link: e.link })}"
+    "\"eventId\":\"evt_${e.id}\",\"name\":\"${e.event}\",\"timestamp\":\"$at\",\"data\":${std.json.encode(EventData { issue: e.issue, project: e.project, title: e.title, level: e.level, link: e.link })}"
 }
 
 @derive(std.Json)
@@ -280,7 +280,6 @@ struct EventData {
     issue: i64
     project: str
     title: str
-    place: str
     level: str
     link: str
 }

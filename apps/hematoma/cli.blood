@@ -123,6 +123,14 @@ fn read_order(args: Vec<str>) -> Order fails { Stop } {
     order
 }
 
+/// `git remote` can show an address with a token in it, which is nobody else's business.
+fn without_login(address: str) -> str {
+    let from = (address.find("://") ?? return address.clone()) + 3
+    let end = address.find_from("/", from) ?? address.len()
+    let at = std.text.rfind(address[from..end], "@") ?? return address.clone()
+    "${address[..from]}${address[from + at + 1..]}"
+}
+
 fn usage_of(command: str) -> Option<str> {
     for line in COMMANDS.lines() { if (line.split(" ").get_cloned(1) ?? "") == command { return .Some(line.trim()) } }
     .None
@@ -188,7 +196,7 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
             print_table(rows, "There are no projects yet. Add one: hematoma project NAME")?
         },
         "project" => {
-            let answer = post(server, "/v1/projects", std.json.encode(NewProject { name: what, repo: order.repo.clone() }))?
+            let answer = post(server, "/v1/projects", std.json.encode(NewProject { name: what, repo: without_login(order.repo) }))?
             let project = read_project(std.json.Cursor.new(answer.body)) ?? fail unreadable(server)
             if !std.text.lower(order.repo).contains(std.text.lower(project.repo)) && !order.repo.is_empty() { std.sys.Stdio.eprintln("The project had the repository ${cell(project.repo, 200)} already, and keeps it") }
             if order.json { return print_json(answer)? }
@@ -358,8 +366,7 @@ fn print_table(rows: Vec<Vec<str>>, nothing: str) needs { std.sys.Stdio } fails 
 fn clean(text: str) -> str {
     let out = ""
     for c in text.chars() {
-        if (c < 32 && c != '\n' && c != '\t') || (c >= 127 && c <= 159) { continue }
-        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f { continue }
+        if hematoma.core.is_hidden(c) && c != '\n' { continue }
         std.text.push_char(mut out, c)
     }
     out
@@ -384,7 +391,7 @@ fn cell(text: str, most: u64) -> str {
 fn one_line(json: str) -> str {
     let out = ""
     for c in json.chars() {
-        if c == '\n' || c == '\r' { out.push(" ") } else if c >= 127 && c <= 159 { out.push("\\u00${std.text.fmt_hex_u64(c.to_u64(), 2)}") } else { std.text.push_char(mut out, c) }
+        if c == '\n' || c == '\r' { out.push(" ") } else if hematoma.core.is_hidden(c) { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") } else { std.text.push_char(mut out, c) }
     }
     out
 }
@@ -514,7 +521,8 @@ fn trade(order: Order, url: str, password: str) -> str needs { std.sys.Host } fa
             return ""
         }
         let owner = Server { url: url.clone(), token: password.clone() }
-        let made = post(owner, "/v1/agents", "") catch { stop => fail if stop.status == 401 { Stop { why: "$url did not accept the password in HEMATOMA_PASSWORD" } } else { stop } }
+        // A server without a password needs no token.
+        let made = post(owner, "/v1/agents", "") catch { Stop { status: 409, .. } => return "", stop => fail if stop.status == 401 { Stop { why: "$url did not accept the password in HEMATOMA_PASSWORD" } } else { stop } }
         code = std.json.Cursor.new(made.body).str_or("code", "") ?? ""
         if code.is_empty() { fail unreadable(owner) }
     }

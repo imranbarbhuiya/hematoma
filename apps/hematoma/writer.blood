@@ -6,11 +6,11 @@ enum Change {
     /// `id` is what the sender gets back.
     Save { arrivals: Vec<hematoma.core.Arrival>, id: str }
     AddProject { name: str, key: str, repo: str, base: str }
-    SetRepo { project: i64, repo: str }
+    SetRepo { project: i64, repo: str, keep: bool }
     Resolve { issue: i64, resolved: bool }
     DeleteIssue(i64)
     DeleteProject(i64)
-    AddAlert { project: i64, url: str, home: str }
+    AddAlert { project: i64, url: str, home: str, by_agent: bool }
     TestAlert(i64)
     DeleteAlert(i64)
     AddUploadKey { project: i64, key: str, keep: bool, base: str }
@@ -144,7 +144,7 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                     let (project, new) = hematoma.core.add_project(tx, name, key, repo, now)?
                     http.Response.json(if new { 201 } else { 200 }, project_json(project, base))
                 },
-                .SetRepo { project, repo } => done(hematoma.core.set_repo(tx, project, repo)?),
+                .SetRepo { project, repo, keep } => if hematoma.core.set_repo(tx, project, repo, keep)? { http.Response.no_content() } else if keep { refused(409, "There is no such project, or it has a repository, which only the user can change") } else { missing() },
                 .AddCode { code, home } => http.Response.json(201, NewCode { code: code.clone(), ends: hematoma.core.add_code(tx, code, home, now)? }),
                 .Connect { code, name, token, address } => match hematoma.core.connect_agent(tx, code, name, token, now)? {
                     .Yes => http.Response.json(201, NewToken { token: token.clone(), address: address.clone() }),
@@ -155,9 +155,9 @@ fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uplo
                 .Resolve { issue, resolved } => done(hematoma.core.set_resolved(tx, issue, resolved, now)?),
                 .DeleteIssue(id) => done(writer.delete_issue(tx, id)?),
                 .DeleteProject(id) => done(writer.delete_project(tx, id)?),
-                .AddAlert { project, url, home } => {
+                .AddAlert { project, url, home, by_agent } => {
                     news = true
-                    done(hematoma.core.add_alert(tx, project, url, home, now)?)
+                    done(hematoma.core.add_alert(tx, project, url, home, now, by_agent)?)
                 },
                 .TestAlert(id) => {
                     news = true

@@ -19,6 +19,7 @@ pub struct Alert {
     waiting: bool
     sent: Option<i64>
     error: Option<str>
+    by_agent: bool
 }
 
 @derive(sql.Row)
@@ -29,12 +30,13 @@ struct AlertRow {
     waiting: i64
     sent: Option<i64>
     error: Option<str>
+    by_agent: i64
 }
 
 pub fn list_alerts() -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
     let alerts: Vec<Alert> = []
-    for row in sql"SELECT id, project, url, (test = 1 OR EXISTS (SELECT 1 FROM notices n WHERE n.alert = a.id)) AS waiting, sent, error FROM alerts a ORDER BY id".query_as<AlertRow>()? {
-        alerts.push(Alert { id: row.id, project: row.project, to: hint(row.url), waiting: row.waiting == 1, sent: row.sent, error: row.error.clone() })
+    for row in sql"SELECT id, project, url, (test = 1 OR EXISTS (SELECT 1 FROM notices n WHERE n.alert = a.id)) AS waiting, sent, error, by_agent FROM alerts a ORDER BY id".query_as<AlertRow>()? {
+        alerts.push(Alert { id: row.id, project: row.project, to: hint(row.url), waiting: row.waiting == 1, sent: row.sent, error: row.error.clone(), by_agent: row.by_agent == 1 })
     }
     alerts
 }
@@ -51,9 +53,10 @@ fn hint(url: str) -> str {
 }
 
 /// `home` is where the dashboard is, for the links. Whether there is such a project.
-pub fn add_alert(tx: sql.Tx, project: i64, url: str, home: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn add_alert(tx: sql.Tx, project: i64, url: str, home: str, now: i64, by_agent: bool = false) -> bool needs { sql.Db } fails { sql.Error } {
     if project != 0 && tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return false }
-    let _ = tx.exec(sql"INSERT INTO alerts(project, url, home, created, test, next, tries) VALUES($project, $url, $home, $now, 1, 0, 0)")?
+    let agent: i64 = if by_agent { 1 } else { 0 }
+    let _ = tx.exec(sql"INSERT INTO alerts(project, url, home, created, test, next, tries, by_agent) VALUES($project, $url, $home, $now, 1, 0, 0, $agent)")?
     true
 }
 
@@ -90,6 +93,8 @@ pub struct Message {
     url: str
     home: str
     trial: bool
+    /// An agent chose the address, and not whoever has the password.
+    by_agent: bool
     /// The latest first.
     news: Vec<News>
     /// How many issues there are, with those that are not in `news`.
@@ -104,6 +109,7 @@ struct DueRow {
     url: str
     home: str
     trial: i64
+    by_agent: i64
 }
 
 @derive(sql.Row, Copy)
@@ -115,11 +121,11 @@ struct Waiting {
 pub fn next_message(now: i64) -> Option<Message> needs { sql.Db } fails { sql.Error } {
     // One transaction, or the count and the list could differ.
     sql.tx_with(.ReadOnly) { mut tx: sql.Tx =>
-        let .Some(due) = tx.query_opt<DueRow>(sql"SELECT id, url, home, test AS trial FROM alerts a WHERE next <= $now AND (test = 1 OR EXISTS (SELECT 1 FROM notices n WHERE n.alert = a.id)) ORDER BY next, id LIMIT 1")? else { return .None }
+        let .Some(due) = tx.query_opt<DueRow>(sql"SELECT id, url, home, test AS trial, by_agent FROM alerts a WHERE next <= $now AND (test = 1 OR EXISTS (SELECT 1 FROM notices n WHERE n.alert = a.id)) ORDER BY next, id LIMIT 1")? else { return .None }
         let alert = due.id
         let waiting = tx.query_one<Waiting>(sql"SELECT COUNT(*) AS count, COALESCE(MAX(id), 0) AS last FROM notices WHERE alert = $alert")?
         let news = tx.query_as<News>(sql"SELECT n.issue, n.came_back, p.name AS project, i.title, i.message, i.place, i.count FROM notices n JOIN issues i ON i.id = n.issue JOIN projects p ON p.id = i.project WHERE n.alert = $alert ORDER BY n.id DESC LIMIT $NAMED")?
-        .Some(Message { alert, url: due.url.clone(), home: due.home.clone(), trial: due.trial == 1, news, issues: waiting.count, last: waiting.last })
+        .Some(Message { alert, url: due.url.clone(), home: due.home.clone(), trial: due.trial == 1, by_agent: due.by_agent == 1, news, issues: waiting.count, last: waiting.last })
     }?
 }
 
