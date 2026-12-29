@@ -221,7 +221,7 @@ test "made-up places can't take all the time, nor anything from other projects" 
     }
 }
 
-test "a read shares remembered places but has its own allowance and uses the current map" {
+test "a read cannot warm the grouping cache past its allowance and uses the current map" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         begin()?
         let _ = upload(DEBUG_ID)?
@@ -230,7 +230,7 @@ test "a read shares remembered places but has its own allowance and uses the cur
         places.lookups.insert(1, MOST_LOOKUPS)
         assert make_readable(mut places, 1, failure(), 1_000)?.is_none()
         assert make_readable(mut places, 1, failure(), 1_000, .Display)?.is_some()
-        assert make_readable(mut places, 1, failure(), 1_000)?.is_some()
+        assert make_readable(mut places, 1, failure(), 1_000)?.is_none()
         assert make_readable(mut places, 2, failure(), 1_000, .Display)?.is_none()
         let _ = upload(DEBUG_ID, MAP.replace("// one", "// two"))?
         assert make_readable(mut places, 1, failure(), 1_000)?.is_none()
