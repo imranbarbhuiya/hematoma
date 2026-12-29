@@ -56,6 +56,18 @@ enum Secret {
     All
 }
 
+/// What a cookie is called that lets somebody in.
+fn is_session(name: str) -> bool {
+    for part in ["sess", "sid", "auth", "token", "jwt", "secret"] { if name.contains(part) { return true } }
+    false
+}
+
+fn Hide.secret_in(h: Hide, kind: Kind, name: str) -> Secret {
+    if kind == .Modules { return .No }
+    let found = h.secret(name)
+    if found == .No && h.usual && kind == .Cookies && is_session(plain_name(name)) { .Text } else { found }
+}
+
 fn Hide.secret(h: Hide, given: str) -> Secret {
     if given.len() > LONGEST_FIELD { return .No }
     let name = plain_name(given)
@@ -80,8 +92,18 @@ struct Level {
     listed: bool
     /// How many values it had.
     values: u64
-    /// It is the `user`, whose id and address people search by.
-    user: bool
+    kind: Kind
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    Any
+    /// People search by the id and the address in it.
+    User
+    /// Names of packages and their versions. One is called cookie.
+    Modules
+    /// What the browser sent, by name. Most are settings, and only those of a session are secrets.
+    Cookies
 }
 
 struct Scrubbed {
@@ -101,10 +123,10 @@ fn Scrubbed.replace(mut s: Scrubbed, body: [u8], from: u64, to: u64, with: str) 
 pub fn scrub(body: [u8], hide: Hide) -> Option<Vec<u8>> fails { NotJson } {
     let done = Scrubbed { out: std.bytes.Bytes.new(), copied: 0 }
     let levels: Vec<Level> = []
-    let level = Level { object: false, secret: .No, pair: .No, listed: false, values: 0, user: false }
+    let level = Level { object: false, secret: .No, pair: .No, listed: false, values: 0, kind: .Any }
     // Of the value that comes next.
     let secret = Secret.No
-    let user = false
+    let kind = Kind.Any
     let kept = false
     let key = false
     let at: u64 = 0
@@ -114,14 +136,14 @@ pub fn scrub(body: [u8], hide: Hide) -> Option<Vec<u8>> fails { NotJson } {
             let end = text_end(body, at)?
             if key {
                 let name = text_in(body, at, end)
-                secret = if level.secret == .No { hide.secret(name) } else { level.secret }
-                user = levels.len() == 1 && name == "user"
-                kept = level.user && (name == "id" || name == "email" || name == "username")
+                secret = if level.secret == .No { hide.secret_in(level.kind, name) } else { level.secret }
+                kind = if levels.len() == 1 && name == "user" { .User } else if levels.len() == 1 && name == "modules" { .Modules } else if name == "cookies" { .Cookies } else { .Any }
+                kept = level.kind == .User && (name == "id" || name == "email" || name == "username")
                 key = false
             } else {
                 let mine = if level.object { secret } else if level.pair != .No && level.values == 1 { level.pair } else { level.secret }
                 if mine != .No {
-                    if end > at + 1 { done.replace(body, at, end + 1, "\"$HIDDEN\"") }
+                    if end > at + 1 && !is_filtered(body[at + 1..end]) { done.replace(body, at, end + 1, "\"$HIDDEN\"") }
                 } else if hide.usual && !kept && may_hold_secret(body[at + 1..end]) {
                     let text = text_in(body, at, end)
                     if hide_in(text, hide) is .Some(clean) { done.replace(body, at, end + 1, std.json.encode(clean)) }
@@ -136,11 +158,12 @@ pub fn scrub(body: [u8], hide: Hide) -> Option<Vec<u8>> fails { NotJson } {
             '{' | '[' => {
                 if levels.len() >= DEEPEST { fail NotJson {} }
                 let inside = if level.object { secret } else if level.pair != .No && level.values == 1 { level.pair } else { level.secret }
+                if c == '{' && kind == .Cookies && level.secret == .No { inside = .No }
                 level.values += 1
                 levels.push(level)
-                level = Level { object: c == '{', secret: inside, pair: .No, listed: !level.object, values: 0, user }
+                level = Level { object: c == '{', secret: inside, pair: .No, listed: !level.object, values: 0, kind }
                 key = c == '{'
-                user = false
+                kind = .Any
                 kept = false
             },
             '}' | ']' => {
@@ -170,6 +193,9 @@ pub fn scrub(body: [u8], hide: Hide) -> Option<Vec<u8>> fails { NotJson } {
     done.out.push_bytes(body[done.copied..])
     .Some(std.bytes.Bytes.into_vec(move done.out))
 }
+
+/// What the SDKs write where they left something out, or what is here from before.
+fn is_filtered(raw: [u8]) -> bool { is_at(raw, 0, "[filtered]") || is_at(raw, 0, "[hidden]") }
 
 /// Where the closing quote of the text is that begins at `at`.
 fn text_end(body: [u8], at: u64) -> u64 fails { NotJson } {

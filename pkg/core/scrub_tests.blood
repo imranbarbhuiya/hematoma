@@ -11,11 +11,16 @@ fn jwt() -> str { "${std.enc.base64_str(std.bytes.of_str("{\"alg\":\"HS256\"}"),
 fn token(form: str) -> str { "$form${"a1B2c3D4e5".repeat(5)}" }
 
 test "fields with the name of a secret lose their value, and nothing else changes" {
-    let body = r#"{ "a" : 1,"password":"hunter2", "DB_PASSWORD" : "x\"y","userPassword":12345,"author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"abc","token":512,"cookies":{"a":"b","n":1},"secret":null,"apiKey":""}"#
-    assert hidden(body)? == r#"{ "a" : 1,"password":"[hidden]", "DB_PASSWORD" : "[hidden]","userPassword":"[hidden]","author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"[hidden]","token":512,"cookies":{"a":"[hidden]","n":1},"secret":null,"apiKey":""}"#
+    let body = r#"{ "a" : 1,"password":"hunter2", "DB_PASSWORD" : "x\"y","userPassword":12345,"author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"abc","token":512,"credentials":{"a":"b","n":1},"secret":null,"apiKey":""}"#
+    assert hidden(body)? == r#"{ "a" : 1,"password":"[hidden]", "DB_PASSWORD" : "[hidden]","userPassword":"[hidden]","author":"kim","password_hint":"cat","n":[1, 2.5e3 ,-4],"é":"ü\u00fc","access-token":"[hidden]","token":512,"credentials":{"a":"[hidden]","n":1},"secret":null,"apiKey":""}"#
     let clean = r#"{"message":"Unexpected token: foo in password field","max_tokens":4096,"PWD":"/srv/app","token_count":"12","type":"Bearer"}"#
     assert scrub(std.bytes.of_str(clean), Hide {})?.is_none()
     assert hidden(r#"{"cvv":123,"x":{"card_number":"1"}}"#)? == r#"{"cvv":"[hidden]","x":{"card_number":"[hidden]"}}"#
+}
+
+test "of cookies those of a session, and of packages none" {
+    let body = r#"{"request":{"cookies":{"theme":"dark","connect.sid":"s1","PHPSESSID":"s2","auth_v2":"s3","sid":"[Filtered]"},"headers":{"cookie":"theme=dark; sid=1"}},"modules":{"cookie":"0.7.2","token":"1.0"}}"#
+    assert hidden(body)? == body.replace("s1", "[hidden]").replace("s2", "[hidden]").replace("s3", "[hidden]").replace("theme=dark; sid=1", "[hidden]")
 }
 
 test "headers that are sent as pairs" {
