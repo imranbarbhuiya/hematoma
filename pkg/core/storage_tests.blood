@@ -185,7 +185,7 @@ test "an issue that comes too often is only counted, until the next hour" {
         // Another issue has a limit of its own.
         assert save(mut w, sample(100, "RangeError"))? == .New
         assert count("errors")? == 11
-        let issue = list_issues(IssueFilter { words: "TypeError" })?.issues[0].clone()
+        let issue = list_issues(IssueFilter { scope: 0, words: "TypeError" })?.issues[0].clone()
         assert issue.count == 13 && issue.skipped == 3
         assert issue.message == "value 12"
         assert save(mut w, sample(13), HOUR)? == .Again
@@ -221,7 +221,7 @@ test "too many new kinds of errors become one issue" {
         assert save(mut w, sample(503, "Kind"))? == .Again
         assert save(mut w, sample(504, "One more"), 1_000, 2)? == .New
         assert count("issues")? == 502
-        let mixed = list_issues(IssueFilter { words: MIXED })?.issues[0].clone()
+        let mixed = list_issues(IssueFilter { scope: 0, words: MIXED })?.issues[0].clone()
         assert mixed.count == 2 && mixed.skipped == 0
         assert std.text.from_utf8(read_error(502)? ?? [])? == sample(502, "And another")
         assert save(mut w, sample(505, "One more"), HOUR)? == .New
@@ -236,9 +236,9 @@ fn is_brought_up_to_date(format: i64) needs { std.sys.Clock } fails { sql.Error,
         let _ = sql"INSERT INTO issues(project, fingerprint, title, message, place, level, first_seen, last_seen, count) VALUES(1, x'00', 'T', '', '', 'error', 1, 1, 7)".exec()?
         initialize()?
         initialize()?
-        let shop = list_projects()?[0].clone()
-        assert shop.upload.is_none() && shop.repo.is_empty() && events_after(EventFilter {}, 0)?.is_empty()
-        let issue = list_issues(IssueFilter {})?.issues[0].clone()
+        let shop = list_projects(0)?[0].clone()
+        assert shop.upload.is_none() && shop.repo.is_empty() && events_after(EventFilter { scope: 0 }, 0)?.is_empty()
+        let issue = list_issues(IssueFilter { scope: 0 })?.issues[0].clone()
         assert issue.count == 7 && issue.skipped == 0
         let w = Writer.new()
         assert save(mut w, sample(1))? == .New

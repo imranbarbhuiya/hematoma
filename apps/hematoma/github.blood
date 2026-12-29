@@ -1,0 +1,135 @@
+namespace hematoma.app
+
+// The counterparts of issues on GitHub. One task talks to it, so that a slow answer holds up nothing else.
+
+const GITHUB_API: str = "https://api.github.com"
+const GITHUB_TIMEOUT_MS: u64 = 15_000
+/// After this many tries over about a day it gives up.
+const GITHUB_TRIES: i64 = 12
+
+/// What the task hears.
+enum Errand {
+    /// Something may wait in `chores`.
+    Look
+    Make { issue: i64, title: str, body: str, access: hematoma.core.GithubAccess, by: hematoma.core.Caller, job: Job }
+}
+
+fn abandon(move errand: Errand) { if move errand is .Make { job, .. } { job.answer(busy()) } }
+
+/// Where the API is.
+service Github {
+    fn api() -> str
+}
+
+/// The tests set `other`, by an environment variable that is for nothing else.
+layer RealGithub(other: str): Github { fn api() -> str { if other.is_empty() { GITHUB_API.clone() } else { other.clone() } } }
+
+fn github_loop(wires: Wires) needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, Github } {
+    loop {
+        let wait = do_chores() catch {
+            e => {
+                std.sys.Stdio.eprintln("Could not read what to change on GitHub: $e")
+                60_000
+            },
+        }
+        match move wires.github.recv_timeout(std.num.max(wait, 1).to_u64() * 1_000_000) {
+            .Ok(.Look) | .Err(.Timeout) => (),
+            .Ok(.Make { issue, title, body, access, by, job }) => make_issue(wires, issue, title, body, access, by, move job),
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+@derive(std.Json)
+struct NewIssue {
+    title: str
+    body: str
+}
+
+fn make_issue(wires: Wires, issue: i64, title: str, body: str, access: hematoma.core.GithubAccess, by: hematoma.core.Caller, move job: Job)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Github }
+{
+    let made = ask(.Post, "/repos/${access.repo}/issues", access.token, std.json.encode(NewIssue { title: title.clone(), body: body.clone() }))
+    let link = match made {
+        .Ok(answer) => std.json.Cursor.new(answer).str_or("html_url", "") ?? "",
+        .Err(why) => {
+            job.answer(refused(502, "GitHub did not make the issue: $why"))
+            return
+        },
+    }
+    if hematoma.core.github_issue(link).is_none() {
+        job.answer(refused(502, "GitHub answered something that can't be read"))
+        return
+    }
+    match move wires.writes.try_send(Write { act: Act { by: by.clone(), change: .Link { issue, link: link.clone(), made: true } }, job }) {
+        .Ok(_) => (),
+        .Err(back) => {
+            match move back {
+                .Full(write) | .Closed(write) => {
+                    let Write { job: left, .. } = move write
+                    left.answer(refused(503, "The issue is at $link, but the link could not be saved. Add it here"))
+                },
+            }
+        },
+    }
+}
+
+/// How many milliseconds nothing is due.
+fn do_chores() -> i64 needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Github } fails { sql.Error } {
+    for _ in 0..20 {
+        let .Some(chore) = hematoma.core.next_chore()? else { return LOOK_AGAIN_MS }
+        let now = now_ms()
+        if chore.next > now { return std.num.min(chore.next - now, LOOK_AGAIN_MS) }
+        let .Some(there) = hematoma.core.github_issue(chore.link) else {
+            hematoma.core.chore_done(chore, "the link leads elsewhere", now)?
+            continue
+        }
+        if chore.token.is_empty() {
+            hematoma.core.chore_done(chore, "there is no token any more", now)?
+            continue
+        }
+        let state = if chore.open == 1 { "{\"state\":\"open\"}" } else { "{\"state\":\"closed\",\"state_reason\":\"completed\"}" }
+        match ask(.Patch, "/repos/${there.repo}/issues/${there.number}", chore.token, state) {
+            .Ok(_) => hematoma.core.chore_done(chore, "", now_ms())?,
+            .Err(why) => {
+                if std.tasks.scope_cancelled() { return LOOK_AGAIN_MS }
+                if chore.tries + 1 >= GITHUB_TRIES || !why.starts_with(LATER) { hematoma.core.chore_done(chore, why, now_ms())? } else {
+                    let wait: i64 = 30_000
+                    for _ in 0..chore.tries { wait = std.num.min(wait * 2, 4 * 3_600_000) }
+                    hematoma.core.chore_later(chore, now_ms() + wait)?
+                }
+            },
+        }
+    }
+    1_000
+}
+
+/// What another try may cure begins with this.
+const LATER: str = "it is busy or can't be reached"
+
+/// The body of the answer, or why there is none. The token is in neither.
+fn ask(method: http.Method, path: str, token: str, body: str) -> Result<Vec<u8>, str> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Github } {
+    let request = http.ClientRequest.new(method, "${Github.api()}$path")
+        .with_json_body(body)
+        .with_timeout(.{ connect_ms: GITHUB_TIMEOUT_MS, headers_ms: GITHUB_TIMEOUT_MS, total_ms: GITHUB_TIMEOUT_MS, idle_ms: GITHUB_TIMEOUT_MS })
+        .with_max_response_bytes(1_048_576)
+    for (name, value) in [("Authorization", "Bearer $token"), ("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28"), ("User-Agent", "hematoma")] {
+        request = (move request).with_header(name, value) ?? return .Err("the token has characters that no token has")
+    }
+    let sent = provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } { try http.Client.execute(request) }
+    let response = match sent {
+        .Ok(answer) => answer,
+        .Err(e) => return .Err("$LATER: ${why_failed(e)}"),
+    }
+    if response.is_ok() { return .Ok(response.body) }
+    let said = std.json.Cursor.new(response.body).str_or("message", "") ?? ""
+    .Err(match response.status {
+        401 => "the token is wrong or over",
+        403 => if response.header("retry-after").is_some() || response.header("x-ratelimit-remaining") == .Some("0") { "$LATER: too many requests" } else { "the token may not do this. It needs Issues: read and write for this repository" },
+        404 => "it does not find the repository or the issue, or the token does not reach it",
+        410 => "the repository has no issues, or this one was deleted",
+        422 => "it refused the text. ${harmless(said, 200)}",
+        429 => "$LATER: too many requests",
+        status => if status >= 500 { "$LATER: it answered $status" } else { "it answered $status" },
+    })
+}

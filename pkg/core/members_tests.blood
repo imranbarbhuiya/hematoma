@@ -1,0 +1,151 @@
+namespace hematoma.core
+
+fn invite(name: str, owner: bool, access: Access, code: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.tx_write({ mut tx: sql.Tx => invite_member(tx, name, owner, access, code, 0)? })? { .Yes(id) => id, .No(_) => 0 }
+}
+
+fn joins(code: str, password: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx: sql.Tx => join(tx, code, [1, 2], std.bytes.of_str(password), now)?.is_some() })?
+}
+
+fn by(member: i64, name: str, agent: str = "") -> Caller { Caller { member, name: name.clone(), owner: false, agent: if agent.is_empty() { 0 } else { 9 }, agent_name: agent.clone() } }
+
+fn relink(link: str) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => link_issue(tx, 1, link)? })? }
+
+test "an invitation works once, for a week, and a new one replaces it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let kim = invite("Kim", false, .Some([1]), "a")?
+        assert kim == 1 && invite("kIM", false, .All, "b")? == 0
+        assert account_named("Kim")?.is_none() && account(1)?.is_none() && !has_accounts()?
+        assert !joins("b", "x", 1)? && !joins("a", "x", INVITE_MS)? && !joins("", "x", 1)?
+        assert sql.tx_write({ mut tx: sql.Tx => invite_again(tx, 1, "c", 5)? == .Some("Kim") && invite_again(tx, 7, "d", 5)?.is_none() })?
+        assert invited("a", 6)?.is_none() && (if invited("c", 6)? is .Some(p) { p.name == "Kim" } else { false })
+        assert joins("c", "x", 6)? && !joins("c", "y", 7)?
+        let .Some(known) = account_named(" kim ")? else { fail sql.Error.Internal }
+        assert known.hash == std.bytes.of_str("x") && known.id == 1 && !known.caller().owner && has_accounts()?
+        assert list_members()?[0].joined && !list_members()?[0].all && list_members()?[0].projects == [1]
+    }
+}
+
+test "members see their projects, and nothing of the others" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1_000, 1)?
+        let _ = save(mut w, sample(2), 1_000, 2)?
+        let kim = invite("Kim", false, .Some([2, 99]), "a")?
+        let lee = invite("Lee", true, .Some([]), "b")?
+        for (member, issues) in [(0i64, 2u64), (kim, 1), (lee, 2), (77, 0)] {
+            assert list_issues(.{ scope: member })?.issues.len() == issues
+            assert list_projects(member)?.len() == issues
+            assert events_after(.{ scope: member }, 0)?.len() == issues
+            assert find_errors("1", 0, member)?.errors.len() + find_errors("2", 0, member)?.errors.len() == issues
+        }
+        assert list_issues(.{ scope: kim })?.issues[0].project == 2 && find_errors("1", 0, kim)?.errors.is_empty()
+        assert sees(kim, 2)? && !sees(kim, 1)? && !sees(kim, 0)? && sees(lee, 0)? && sees(lee, 5)? && sees(0, 0)? && !sees(77, 1)?
+        assert project_of_issue(2)? == .Some(2) && project_of_error(1)? == .Some(1) && project_of_error(9)?.is_none()
+        for project in [0i64, 1, 2] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", by(kim, "Kim"), 0)? })? }
+        assert list_alerts(0)?.len() == 3 && list_alerts(kim)?.len() == 1 && list_alerts(kim)?[0].who == "Kim" && list_alerts(kim)?[0].by_agent
+        assert who_sees(1)?.len() == 1 && who_sees(2)?.len() == 2
+    }
+}
+
+test "an issue is assigned to somebody who sees it, until they don't" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1_000, 1)?
+        let kim = invite("Kim", false, .Some([2]), "a")?
+        assert sql.tx_write({ mut tx: sql.Tx => assign_issue(tx, 1, kim)? is .No(_) && assign_issue(tx, 1, 5)? is .No(_) && assign_issue(tx, 9, 0)? is .No(_) })?
+        assert sql.tx_write({ mut tx: sql.Tx => change_member(tx, kim, false, .Some([1]))? })? == .Some("Kim")
+        assert sql.tx_write({ mut tx: sql.Tx => assign_issue(tx, 1, kim)? is .To(_) })?
+        assert list_issues(.{ scope: 0, assignee: kim })?.issues[0].assigned_to == .Some("Kim") && list_issues(.{ scope: 0, assignee: -1 })?.issues.is_empty()
+        assert sql.tx_write({ mut tx: sql.Tx => change_member(tx, kim, false, .All)? })?.is_some() && read(1)?.issue.assignee == .Some(kim)
+        assert sql.tx_write({ mut tx: sql.Tx => change_member(tx, kim, false, .Some([2]))? })?.is_some() && read(1)?.issue.assignee.is_none()
+        assert list_issues(.{ scope: 0, assignee: -1 })?.issues.len() == 1
+    }
+}
+
+test "who is removed takes their agents along, and stays in the history" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let kim = invite("Kim", false, .All, "a")?
+        assert joins("a", "x", 1)?
+        let _ = sql.tx_write({ mut tx: sql.Tx => add_code(tx, "code", "", kim, 0)? })?
+        assert connect("code", "token-0001", 1)? == .Yes
+        let .Some(agent) = agent_of("token-0001")? else { fail sql.Error.Internal }
+        let caller = agent.caller
+        assert caller.member == kim && caller.name == "Kim" && caller.agent_name == "cli" && !caller.owner && !caller.is_trusted()
+        assert list_agents(kim)?.len() == 1 && list_agents(5)?.is_empty() && list_agents(0)?[0].who == "Kim"
+        assert sql.tx_write({ mut tx: sql.Tx => delete_agent(tx, agent.id, by(5, "Lee"))?.is_none() })?
+        assert sql.tx_write({ mut tx: sql.Tx => delete_member(tx, kim)? })? == .Some("Kim")
+        assert agent_of("token-0001")?.is_none() && list_agents(0)?.is_empty() && !sees(kim, 1)? && list_members()?.is_empty()
+        assert list_history(0, 0)?.entries[0].who == "Kim"
+        // Nobody inherits the rights of who had been here.
+        assert invite("Lee", false, .Some([]), "b")? != kim
+    }
+}
+
+test "the timeline names the agent and whose it is" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1)?
+        let done = sql.tx_write({ mut tx: sql.Tx => {
+            let .Some(found) = resolve_issue(tx, 1, .Now, 2)? else { fail sql.Error.Internal }
+            by(4, "Kim", "Claude Code").log(tx, .Issue(1), "resolved", found.did(), "", 2)?
+            found.did()
+        } })?
+        assert done == "resolved this"
+        assert save(mut w, sample(2), 3)? == .CameBack
+        sql.tx_write({ mut tx: sql.Tx => by(4, "Kim").log(tx, .Issue(1), "comment", "", "again?", 4)? })?
+        let steps = read(1)?.timeline
+        assert steps.len() == 3 && steps[0].actor() == "Claude Code for Kim" && steps[1].actor() == "Hematoma" && steps[1].kind == "came_back" && steps[2].text == "again?"
+        // What it did by itself is not in the log, and neither is what people wrote.
+        assert list_history(0, 0)?.entries.len() == 2 && list_history(0, 0)?.entries[0].text.is_empty() && list_history(2, 0)?.entries.is_empty()
+        assert sql.tx_write({ mut tx: sql.Tx => !delete_comment(tx, by(5, "Lee"), steps[2].id)? && !delete_comment(tx, Caller.master(), steps[0].id)? && delete_comment(tx, Caller.master(), steps[2].id)? })?
+        assert read(1)?.timeline[2].text.is_empty()
+        sql.tx_write({ mut tx: sql.Tx => { Caller.master().log(tx, .Issue(1), "deleted", "deleted issue 1", "", 5)?; assert w.delete_issue(tx, 1)? } })?
+        assert list_history(0, 0)?.entries.len() == 1
+    }
+}
+
+test "a linked issue is closed and opened on GitHub too" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, sample(1), 1)?
+        relink("https://github.com/me/shop/issues/7")?
+        let _ = resolve(.Now, 2)?
+        assert next_chore()?.is_none()
+        assert sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 1, "Me/shop")? && set_github(tx, 1, .Some("t"), true)? && !set_github(tx, 9, .None, true)? })?
+        assert (if github_access(1)? is .Some(a) { a.token == "t" && a.repo == "Me/shop" } else { false }) && github_access(2)?.is_none()
+        let _ = resolve(.Now, 3)?
+        let .Some(close) = next_chore()? else { fail sql.Error.Internal }
+        assert close.open == 0 && close.token == "t" && close.link.ends_with("/7")
+        chore_later(close, 50)?
+        // It came back before GitHub answered, so the answer to the first wish counts no more.
+        assert save(mut w, sample(2), 4)? == .CameBack
+        chore_done(close, "", 5)?
+        let .Some(open) = next_chore()? else { fail sql.Error.Internal }
+        assert open.open == 1 && open.tries == 0
+        chore_done(open, "", 6)?
+        assert next_chore()?.is_none() && read(1)?.timeline[1].did.contains("opened it on GitHub")
+        for other in ["https://github.com/me/other/issues/7", "https://github.com/me/shop/pull/7", "https://example.com/7", ""] {
+            relink(other)?
+            let _ = resolve(.Now, 7)?
+            assert next_chore()?.is_none()
+        }
+    }
+}
+
+test "only the address of an issue on GitHub is one" {
+    assert (if github_issue("https://github.com/a/b/issues/12") is .Some(i) { i.repo == "a/b" && i.number == 12 } else { false })
+    for other in ["", "https://github.com/a/b/issues/", "https://github.com/a/b/issues/x", "https://github.com/a/b/issues/1/2", "https://github.com.evil.example/a/b/issues/1", "http://github.com/a/b/issues/1", "https://github.com/a/b/issues/-1"] { assert github_issue(other).is_none() }
+}
+
+test "names that would confuse are refused" {
+    assert refuse_name("Kim").is_empty() && refuse_name("Zoë van Dijk").is_empty()
+    for bad in ["", "Me", "nobody", "12", "a\nb", "a\tb", "x".repeat(61)] { assert !refuse_name(bad).is_empty() }
+}

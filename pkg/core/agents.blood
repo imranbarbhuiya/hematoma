@@ -17,23 +17,44 @@ pub struct Agent {
     end: str
     created: i64
     used: Option<i64>
+    /// Whose it is, and what they see it sees. 0 is whoever has the password of the server.
+    member: i64
+    who: str
 }
 
-pub fn list_agents() -> Vec<Agent> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name, end, created, used FROM agents ORDER BY id DESC".query_as<Agent>()?
+/// Those of a member, or all with 0.
+pub fn list_agents(member: i64) -> Vec<Agent> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT a.id, a.name, a.end, a.created, a.used, a.member, COALESCE(m.name, '') AS who FROM agents a LEFT JOIN members m ON m.id = a.member WHERE $member = 0 OR a.member = $member ORDER BY a.id DESC".query_as<Agent>()?
 }
 
 @derive(sql.Row)
+struct AgentRow {
+    id: i64
+    home: str
+    used: Option<i64>
+    name: str
+    member: i64
+}
+
 pub struct Known {
     id: i64
     /// Where the dashboard is, as the browser that made the code said. "" if no browser did.
     home: str
     used: Option<i64>
+    caller: Caller
 }
 
 pub fn agent_of(token: str) -> Option<Known> needs { sql.Db } fails { sql.Error } {
     let hash = token_hash(token)
-    sql"SELECT id, home, used FROM agents WHERE hash = $hash".query_opt<Known>()?
+    let .Some(row) = sql"SELECT id, home, used, name, member FROM agents WHERE hash = $hash".query_opt<AgentRow>()? else { return .None }
+    let caller = Caller.master()
+    if row.member != 0 {
+        // It is nobody's any more if its member is gone.
+        caller = (account(row.member)? ?? return .None).caller()
+    }
+    caller.agent = row.id
+    caller.agent_name = row.name.clone()
+    .Some(Known { id: row.id, home: row.home, used: row.used, caller })
 }
 
 pub fn agent_exists(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM agents WHERE id = $id".scalar_opt<i64>()?.is_some() }
@@ -48,11 +69,11 @@ pub fn agent_used(id: i64, now: i64) needs { sql.Db } fails { sql.Error } {
 fn token_hash(token: str) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(token)) }
 
 /// When it ends.
-pub fn add_code(tx: sql.Tx, code: str, home: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_code(tx: sql.Tx, code: str, home: str, member: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let hash = token_hash(code)
     let ends = now + CODE_MS
     let _ = tx.exec(sql"DELETE FROM codes WHERE ends <= $now")?
-    let _ = tx.exec(sql"INSERT INTO codes(hash, ends, home) VALUES($hash, $ends, $home)")?
+    let _ = tx.exec(sql"INSERT INTO codes(hash, ends, home, member) VALUES($hash, $ends, $home, $member)")?
     ends
 }
 
@@ -66,14 +87,27 @@ pub enum Connected {
 
 pub fn connect_agent(tx: sql.Tx, code: str, name: str, token: str, now: i64) -> Connected needs { sql.Db } fails { sql.Error } {
     let hash = token_hash(code)
-    let .Some(home) = tx.scalar_opt<str>(sql"SELECT home FROM codes WHERE hash = $hash AND ends > $now")? else { return .WrongCode }
+    let .Some(row) = tx.query_opt<CodeRow>(sql"SELECT home, member FROM codes WHERE hash = $hash AND ends > $now")? else { return .WrongCode }
+    let home = row.home
+    let member = row.member
     if tx.scalar<i64>(sql"SELECT COUNT(*) FROM agents")? >= MOST_AGENTS { return .TooMany }
     let _ = tx.exec(sql"DELETE FROM codes WHERE hash = $hash")?
     let key = token_hash(token)
     let end = token[token.floor_char_boundary(token.len() - std.num.min(token.len(), 4))..]
-    let _ = tx.exec(sql"INSERT INTO agents(name, hash, end, home, created) VALUES($name, $key, $end, $home, $now)")?
+    let _ = tx.exec(sql"INSERT INTO agents(name, hash, end, home, created, member) VALUES($name, $key, $end, $home, $now, $member)")?
+    let who = if member == 0 { Caller.master() } else { Caller { member, name: name_of_member(tx, member)? ?? "", ..Caller.master() } }
+    who.log(tx, .Server, "agent", "connected the agent $name", "", now)?
     .Yes
 }
 
-/// Whether there is such an agent.
-pub fn delete_agent(tx: sql.Tx, id: i64) -> bool needs { sql.Db } fails { sql.Error } { tx.exec(sql"DELETE FROM agents WHERE id = $id")? == 1 }
+@derive(sql.Row)
+struct CodeRow {
+    home: str
+    member: i64
+}
+
+/// Its name, if there is such an agent and it is theirs. An owner can remove any.
+pub fn delete_agent(tx: sql.Tx, id: i64, by: Caller) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let any: i64 = if by.owner { 1 } else { 0 }
+    tx.scalar_opt<str>(sql"DELETE FROM agents WHERE id = $id AND ($any = 1 OR member = ${by.member}) RETURNING name")?
+}

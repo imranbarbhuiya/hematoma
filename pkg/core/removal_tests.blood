@@ -20,14 +20,14 @@ test "a deleted issue leaves nothing behind, and the others stay" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?
         let w = Writer.new()
-        assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, 0, "http://a/b", "", 0)? })?
+        assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, 0, "http://a/b", "", Caller.master(), 0)? })?
         for n in 0..CHAPTER + 40 { let _ = save(mut w, sample(n))? }
         for n in 0..40 { let _ = save(mut w, sample(5_000 + n, "RangeError"))? }
         assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 1)? })?
         assert !sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 1)? })?
         // Out of sight before anything is swept.
-        assert list_issues(.{})?.issues.len() == 1
-        assert error_info(1)?.is_none() && read_issue(1, 0)?.is_none() && find_errors("5", 0)?.errors.is_empty()
+        assert list_issues(.{ scope: 0 })?.issues.len() == 1
+        assert error_info(1)?.is_none() && read_issue(1, 0)?.is_none() && find_errors("5", 0, 0)?.errors.is_empty()
         // An error like it begins a new issue, also while the old one is still being deleted.
         assert save(mut w, sample(9_000))? == .New
         let _ = sweep(mut w)?
@@ -38,7 +38,7 @@ test "a deleted issue leaves nothing behind, and the others stay" {
         assert_empty(ALL)?
         // Ids are not used twice, or an old link would open another issue.
         assert save(mut w, sample(1))? == .New
-        assert list_issues(.{})?.issues[0].id == 4
+        assert list_issues(.{ scope: 0 })?.issues[0].id == 4
     }
 }
 
@@ -58,15 +58,15 @@ test "a project goes with its issues and alerts, and the errors on their way to 
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?
         let w = Writer.new()
-        for project in [1i64, 2] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", 0)? })? }
+        for project in [1i64, 2] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", Caller.master(), 0)? })? }
         for n in 0..50 { let _ = save(mut w, sample(n))? }
         let _ = save(mut w, sample(100), 1_000, 2)?
-        assert sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 1)? })?
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 1)?.is_some() })?
         assert save(mut w, sample(60))? == .Unwanted
         let _ = sweep(mut w)?
         assert count("errors")? == 1 && count("issues")? == 1 && count("people")? == 1 && count("notices")? == 1
-        assert list_projects()?.len() == 1 && list_alerts()?.len() == 1
-        assert !sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 1)? })?
+        assert list_projects(0)?.len() == 1 && list_alerts(0)?.len() == 1
+        assert !sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 1)?.is_some() })?
     }
 }
 
@@ -122,8 +122,8 @@ test "what is still being deleted doesn't hide a person's other errors" {
         let w = Writer.new()
         for n in 0..5 { let _ = save(mut w, sample(n, "Kept").replace("\"id\":$n", "\"id\":7"))? }
         for n in 100..200 { let _ = save(mut w, sample(n, "Gone").replace("\"id\":$n", "\"id\":7"))? }
-        assert find_errors("7", 0)?.more
+        assert find_errors("7", 0, 0)?.more
         assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 2)? })?
-        assert find_errors("7", 0)?.errors.len() == 5
+        assert find_errors("7", 0, 0)?.errors.len() == 5
     }
 }

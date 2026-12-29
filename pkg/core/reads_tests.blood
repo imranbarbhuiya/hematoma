@@ -5,20 +5,20 @@ test "lists, filters and pages issues" {
         start()?
         let w = Writer.new()
         for n in 0..60 { let _ = save(mut w, sample(n, "Kind_$n"), 3_600_000 * (n.to_i64() + 1))? }
-        let first = list_issues(.{})?
+        let first = list_issues(.{ scope: 0 })?
         assert first.issues.len() == 50 && first.more
         assert first.issues[0].title == "Kind_59"
         if read_issue(first.issues[0].id, 0)? is .Some(watched) { assert watched.hours.len() == 1 && watched.newest == .Some(60) } else { assert false }
         if read_issue(first.issues[0].id, 3_600_000 * 61)? is .Some(watched) { assert watched.hours.is_empty() }
         let last = first.issues[49].clone()
-        let second = list_issues(.{ before: last.last_seen, before_id: last.id })?
+        let second = list_issues(.{ scope: 0, before: last.last_seen, before_id: last.id })?
         assert second.issues.len() == 10 && !second.more
         assert second.issues[0].title == "Kind_9"
-        assert list_issues(.{ words: "kind_5" })?.issues.len() == 11
-        assert list_issues(.{ words: "100%" })?.issues.is_empty()
-        assert list_issues(.{ project: 2 })?.issues.is_empty()
+        assert list_issues(.{ scope: 0, words: "kind_5" })?.issues.len() == 11
+        assert list_issues(.{ scope: 0, words: "100%" })?.issues.is_empty()
+        assert list_issues(.{ scope: 0, project: 2 })?.issues.is_empty()
         assert sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, last.id, .Now, 5)?.is_some() })?
-        assert list_issues(.{ state: .Resolved })?.issues.len() == 1
+        assert list_issues(.{ scope: 0, state: .Resolved })?.issues.len() == 1
         assert !sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 999, .Now, 5)?.is_some() })?
     }
 }
@@ -28,12 +28,12 @@ test "finds one person's errors, and steps between the errors of an issue" {
         start()?
         let w = Writer.new()
         for n in 0..40 { let _ = save(mut w, sample(n))? }
-        let hits = find_errors(" 17 ", 0)?
+        let hits = find_errors(" 17 ", 0, 0)?
         assert hits.errors.len() == 1 && !hits.more
         assert hits.errors[0].id == 18
-        assert find_errors("1", 0)?.errors.len() == 1
-        assert find_errors("nobody", 0)?.errors.is_empty()
-        let by_uuid = find_errors("${100_000_000_005u64}".repeat(3)[..32], 0)?
+        assert find_errors("1", 0, 0)?.errors.len() == 1
+        assert find_errors("nobody", 0, 0)?.errors.is_empty()
+        let by_uuid = find_errors("${100_000_000_005u64}".repeat(3)[..32], 0, 0)?
         assert by_uuid.errors.len() == 1 && by_uuid.errors[0].id == 6
         assert newest_error(1)? == .Some(40)
         let info = error_info(18)?

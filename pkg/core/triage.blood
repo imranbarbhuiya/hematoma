@@ -22,7 +22,7 @@ const FROM_IT: i64 = 1
 const AFTER_IT: i64 = 2
 
 /// An issue that others were merged into speaks for all of them.
-@derive(sql.Row, Copy)
+@derive(sql.Row)
 struct Found {
     id: i64
     /// Itself, or the issue it was merged into.
@@ -45,6 +45,7 @@ fn stir(tx: sql.Tx, found: Found, release: i64, now: i64) -> Saved needs { sql.D
     if found.resolved is .Some(resolved) {
         if !opens_again(tx, found, resolved, release, now)? { return .Again }
         let _ = tx.exec(sql"UPDATE issues SET resolved = NULL, fixed = 0, fixed_in = NULL, came_back = $now WHERE id = $home")?
+        ask_github(tx, home, true, now)?
         return .CameBack
     }
     if found.ignored.is_none() { return .Again }
@@ -120,7 +121,7 @@ fn home_of(tx: sql.Tx, issue: i64) -> Option<Home> needs { sql.Db } fails { sql.
 }
 
 /// Says what opens it again, or None if there is no such issue.
-pub fn resolve_issue(tx: sql.Tx, issue: i64, fix: Fix, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+pub fn resolve_issue(tx: sql.Tx, issue: i64, fix: Fix, now: i64) -> Option<Resolved> needs { sql.Db } fails { sql.Error } {
     let .Some(home) = home_of(tx, issue)? else { return .None }
     let id = home.id
     let project = home.project
@@ -155,7 +156,24 @@ pub fn resolve_issue(tx: sql.Tx, issue: i64, fix: Fix, now: i64) -> Option<str> 
     let fixed_in: Option<i64> = if label is .Some(l) { .Some(l.id) } else { .None }
     let _ = tx.exec(sql"UPDATE issues SET resolved = $now, came_back = NULL, fixed = $fixed, fixed_in = $fixed_in, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $id")?
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $id AND came_back = $SPIKING")?
-    .Some(opens_with(fixed, if label is .Some(l) { l.name.clone() } else { "" }))
+    ask_github(tx, id, false, now)?
+    .Some(Resolved { fixed, release: if label is .Some(l) { l.name.clone() } else { "" } })
+}
+
+pub struct Resolved {
+    fixed: i64
+    release: str
+}
+
+pub fn Resolved.note(r: Resolved) -> str { opens_with(r.fixed, r.release) }
+
+/// For the history.
+pub fn Resolved.did(r: Resolved) -> str {
+    match r.fixed {
+        FROM_IT => "resolved this in ${r.release}",
+        AFTER_IT => "resolved this in the release after ${r.release}",
+        _ => "resolved this",
+    }
 }
 
 pub fn opens_with(fixed: i64, release: str) -> str {
@@ -167,9 +185,10 @@ pub fn opens_with(fixed: i64, release: str) -> str {
 }
 
 /// Whether there is such an issue.
-pub fn reopen_issue(tx: sql.Tx, issue: i64) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn reopen_issue(tx: sql.Tx, issue: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let .Some(home) = home_of(tx, issue)? else { return false }
     let id = home.id
+    if tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $id AND resolved IS NOT NULL")?.is_some() { ask_github(tx, id, true, now)? }
     tx.exec(sql"UPDATE issues SET resolved = NULL, came_back = NULL, fixed = 0, fixed_in = NULL, ignored = NULL, ignored_until = NULL, ignored_count = NULL WHERE id = $id")? == 1
 }
 
@@ -219,6 +238,8 @@ pub fn merge_issues(tx: sql.Tx, issues: [i64]) -> Merged needs { sql.Db } fails 
         latest = std.num.max(latest, tx.scalar<i64>(sql"SELECT last_seen FROM issues WHERE id = $home")?)
         if tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $home AND resolved IS NULL AND ignored IS NULL")?.is_some() { open = true }
         if home == first { continue }
+        let _ = tx.exec(sql"UPDATE issues SET link = CASE WHEN link = '' THEN (SELECT o.link FROM issues o WHERE o.id = $home) ELSE link END, assignee = COALESCE(assignee, (SELECT o.assignee FROM issues o WHERE o.id = $home)) WHERE id = $first")?
+        let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $home")?
         let _ = tx.exec(sql"UPDATE issues SET home = $first WHERE home = $home")?
         // Who was to hear of it hears of the other, once.
         let _ = tx.exec(sql"UPDATE OR IGNORE notices SET issue = $first WHERE issue = $home")?

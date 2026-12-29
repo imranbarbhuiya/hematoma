@@ -31,12 +31,12 @@ test "issues are found by where their errors came from" {
         let _ = save(mut w, from(3, "1.1.0", "staging"), 3)?
         let _ = save(mut w, from(4, "1.1.0", "staging", "RangeError"), 4)?
         let _ = save(mut w, sample(5, "KeyError"), 5)?
-        assert list_issues(.{ environment: "production" })?.issues.len() == 1 && list_issues(.{ environment: "staging" })?.issues.len() == 2
-        assert list_issues(.{ release: "1.0.0" })?.issues.len() == 1 && list_issues(.{ release: "1.1.0", environment: "production", project: 1 })?.issues.len() == 1
-        assert list_issues(.{ environment: "nowhere" })?.issues.is_empty() && list_issues(.{})?.issues.len() == 3
-        let labels = list_labels(0)?
+        assert list_issues(.{ scope: 0, environment: "production" })?.issues.len() == 1 && list_issues(.{ scope: 0, environment: "staging" })?.issues.len() == 2
+        assert list_issues(.{ scope: 0, release: "1.0.0" })?.issues.len() == 1 && list_issues(.{ scope: 0, release: "1.1.0", environment: "production", project: 1 })?.issues.len() == 1
+        assert list_issues(.{ scope: 0, environment: "nowhere" })?.issues.is_empty() && list_issues(.{ scope: 0 })?.issues.len() == 3
+        let labels = list_labels(0, 0)?
         assert labels.releases.len() == 2 && labels.releases[0].name == "1.1.0" && labels.environments[0].name == "staging"
-        assert list_labels(2)?.releases.is_empty()
+        assert list_labels(2, 0)?.releases.is_empty()
         let .Some(watched) = read_issue(1, 0)? else { fail sql.Error.Internal }
         assert watched.releases.len() == 2 && watched.releases[0].name == "1.1.0" && watched.releases[0].count == 2 && watched.releases[1].last_seen == 1
         assert watched.environments[0].name == "staging"
@@ -70,6 +70,6 @@ test "a transaction that failed takes its new names out of memory too" {
         assert failed.is_err() && w.labels.len() == 1
         w.undo()
         let _ = save(mut w, from(1, "1.0.0"))?
-        assert list_labels(1)?.releases.len() == 1
+        assert list_labels(1, 0)?.releases.len() == 1
     }
 }

@@ -1,0 +1,245 @@
+namespace hematoma.core
+
+// Who has an account, and which projects they see. Whoever has the password of the server is member 0 and sees all.
+// Passwords come here as hashes only.
+
+/// How long an invitation works.
+pub const INVITE_MS: i64 = 7 * 24 * HOUR
+const MOST_MEMBERS: i64 = 1_000
+const LONGEST_CALLED: u64 = 60
+
+/// Who asks for something, by themselves or through an agent.
+pub struct Caller {
+    /// 0 for whoever has the password of the server, or is at the computer of a server without one.
+    member: i64
+    name: str
+    owner: bool
+    /// 0 without one.
+    agent: i64
+    agent_name: str
+}
+
+/// Whoever has the password of the server.
+pub fn Caller.master() -> Caller { Caller { member: 0, name: "", owner: true, agent: 0, agent_name: "" } }
+
+/// Whether it is an owner in person. An agent can be talked into things by the text of an error.
+pub fn Caller.is_trusted(c: Caller) -> bool { c.owner && c.agent == 0 }
+
+@derive(sql.Row)
+pub struct Account {
+    id: i64
+    name: str
+    owner: i64
+    salt: Vec<u8>
+    hash: Vec<u8>
+    used: Option<i64>
+}
+
+pub fn Account.caller(a: Account) -> Caller { Caller { member: a.id, name: a.name.clone(), owner: a.owner == 1, agent: 0, agent_name: "" } }
+
+pub fn Account.is_stale(a: Account, now: i64) -> bool { now - (a.used ?? 0) >= USED_MS }
+
+/// Only of somebody who has chosen a password.
+pub fn account_named(name: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    let wanted = name.trim()
+    sql"SELECT id, name, owner, salt, hash, used FROM members WHERE lower(name) = lower($wanted) AND hash IS NOT NULL".query_opt<Account>()?
+}
+
+pub fn account(id: i64) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, owner, salt, hash, used FROM members WHERE id = $id AND hash IS NOT NULL".query_opt<Account>()?
+}
+
+pub fn account_used(id: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx => { let _ = tx.exec(sql"UPDATE members SET used = $now WHERE id = $id")? } }?
+}
+
+pub fn has_accounts() -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM members WHERE hash IS NOT NULL LIMIT 1".scalar_opt<i64>()?.is_some() }
+
+/// Whether this member sees this project. With project 0, whether they see all of them.
+pub fn sees(member: i64, project: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    member == 0 || sql"SELECT 1 FROM grants WHERE member = $member AND project IN (0, $project) LIMIT 1".scalar_opt<i64>()?.is_some()
+}
+
+pub fn project_of_issue(id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } { sql"SELECT project FROM issues WHERE id = $id".scalar_opt<i64>()? }
+
+pub fn project_of_error(id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT i.project FROM errors e JOIN issues i ON i.id = e.issue WHERE e.id = $id".scalar_opt<i64>()?
+}
+
+@derive(sql.Row)
+struct MemberRow {
+    id: i64
+    name: str
+    owner: i64
+    joined: i64
+    invite_ends: Option<i64>
+    created: i64
+    used: Option<i64>
+}
+
+@derive(std.Json)
+pub struct Member {
+    id: i64
+    name: str
+    owner: bool
+    /// Has chosen a password.
+    joined: bool
+    /// Until when their invitation works, or the link for a new password.
+    invited_until: Option<i64>
+    created: i64
+    used: Option<i64>
+    /// Sees all projects, also those that come later.
+    all: bool
+    projects: Vec<i64>
+}
+
+@derive(sql.Row, Copy)
+struct GrantRow {
+    member: i64
+    project: i64
+}
+
+pub fn list_members() -> Vec<Member> needs { sql.Db } fails { sql.Error } {
+    let grants = sql"SELECT member, project FROM grants ORDER BY member, project".query_as<GrantRow>()?
+    let all: Vec<Member> = []
+    for row in sql"SELECT id, name, owner, hash IS NOT NULL AS joined, invite_ends, created, used FROM members ORDER BY lower(name)".query_as<MemberRow>()? {
+        let member = Member { id: row.id, name: row.name.clone(), owner: row.owner == 1, joined: row.joined == 1, invited_until: row.invite_ends, created: row.created, used: row.used, all: false, projects: [] }
+        for grant in grants {
+            if grant.member != row.id { continue }
+            if grant.project == 0 { member.all = true } else { member.projects.push(grant.project) }
+        }
+        all.push(member)
+    }
+    all
+}
+
+@derive(sql.Row, std.Json)
+pub struct Person {
+    id: i64
+    name: str
+}
+
+/// Whom an issue of this project can be assigned to. With 0 everybody.
+pub fn who_sees(project: i64) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name FROM members WHERE $project = 0 OR id IN (SELECT member FROM grants WHERE project IN (0, $project)) ORDER BY lower(name)".query_as<Person>()?
+}
+
+/// Why this can't be a name, or "". An agent has to tell a name from "me" and "nobody".
+pub fn refuse_name(name: str) -> str {
+    if name.is_empty() || name.len() > LONGEST_CALLED { return "A name has 1 to $LONGEST_CALLED characters" }
+    if visible(name) != name || name.contains("\t") { return "A name is one line of plain text" }
+    for taken in ["me", "nobody", "hematoma"] { if std.text.eq_ignore_ascii_case(name, taken) { return "Nobody can be called $name here" } }
+    let number: Option<i64> = try std.num.parse_i64(name)
+    if number.is_some() { return "A name is more than a number" }
+    ""
+}
+
+// Changes. These run inside the writer's transaction.
+
+/// Which projects somebody sees.
+pub enum Access {
+    All
+    Some(Vec<i64>)
+}
+
+pub enum Invited {
+    /// The id of the member.
+    Yes(i64)
+    No(str)
+}
+
+/// `code` is what the invitation says. Only its hash is kept.
+pub fn invite_member(tx: sql.Tx, name: str, owner: bool, access: Access, code: str, now: i64) -> Invited needs { sql.Db } fails { sql.Error } {
+    if tx.scalar_opt<i64>(sql"SELECT id FROM members WHERE lower(name) = lower($name)")?.is_some() { return .No("There is somebody with this name already") }
+    if tx.scalar<i64>(sql"SELECT COUNT(*) FROM members")? >= MOST_MEMBERS { return .No("There are $MOST_MEMBERS people already") }
+    let rank: i64 = if owner { 1 } else { 0 }
+    let hash = token_hash(code)
+    let ends = now + INVITE_MS
+    let id = tx.scalar<i64>(sql"INSERT INTO members(name, owner, invite, invite_ends, created) VALUES($name, $rank, $hash, $ends, $now) RETURNING id")?
+    grant(tx, id, if owner { .All } else { access })?
+    .Yes(id)
+}
+
+/// Whoever adds a project sees it.
+pub fn see_own_project(tx: sql.Tx, member: i64, project: i64) needs { sql.Db } fails { sql.Error } {
+    if member == 0 || tx.scalar_opt<i64>(sql"SELECT 1 FROM grants WHERE member = $member AND project = 0")?.is_some() { return }
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO grants(member, project) VALUES($member, $project)")?
+}
+
+/// A new link to choose a password. The old one works until then. The name, if there is such a member.
+pub fn invite_again(tx: sql.Tx, member: i64, code: str, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(code)
+    let ends = now + INVITE_MS
+    let _ = tx.exec(sql"UPDATE members SET invite = $hash, invite_ends = $ends WHERE id = $member")?
+    name_of_member(tx, member)?
+}
+
+/// Whom this link is for.
+pub fn invited(code: str, now: i64) -> Option<Person> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(code)
+    sql"SELECT id, name FROM members WHERE invite = $hash AND invite_ends > $now".query_opt<Person>()?
+}
+
+/// Trades a link for a password. All sessions of the old password end with it.
+pub fn join(tx: sql.Tx, code: str, salt: Vec<u8>, password: Vec<u8>, now: i64) -> Option<Person> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(code)
+    tx.query_opt<Person>(sql"UPDATE members SET salt = $salt, hash = $password, invite = NULL, invite_ends = NULL, used = $now WHERE invite = $hash AND invite_ends > $now RETURNING id, name")?
+}
+
+/// Whether there is such a member.
+pub fn set_password(tx: sql.Tx, member: i64, salt: Vec<u8>, password: Vec<u8>) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"UPDATE members SET salt = $salt, hash = $password WHERE id = $member")? == 1
+}
+
+fn name_of_member(tx: sql.Tx, member: i64) -> Option<str> needs { sql.Db } fails { sql.Error } { tx.scalar_opt<str>(sql"SELECT name FROM members WHERE id = $member")? }
+
+fn grant(tx: sql.Tx, member: i64, access: Access) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM grants WHERE member = $member")?
+    match access {
+        .All => { let _ = tx.exec(sql"INSERT INTO grants(member, project) VALUES($member, 0)")? },
+        .Some(projects) => for project in projects {
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO grants(member, project) SELECT $member, id FROM projects WHERE id = $project")?
+        },
+    }
+}
+
+/// The name of the member, if there is one with this id.
+pub fn change_member(tx: sql.Tx, member: i64, owner: bool, access: Access) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rank: i64 = if owner { 1 } else { 0 }
+    let .Some(name) = tx.scalar_opt<str>(sql"UPDATE members SET owner = $rank WHERE id = $member RETURNING name")? else { return .None }
+    grant(tx, member, if owner { .All } else { access })?
+    // Nobody works on what they can't see.
+    let _ = tx.exec(sql"UPDATE issues SET assignee = NULL WHERE assignee = $member AND 0 NOT IN (SELECT project FROM grants WHERE member = $member) AND project NOT IN (SELECT project FROM grants WHERE member = $member)")?
+    .Some(name)
+}
+
+/// With their agents. What they did stays in the history, under their name. The name, if there was one with this id.
+pub fn delete_member(tx: sql.Tx, member: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = name_of_member(tx, member)? else { return .None }
+    let _ = tx.exec(sql"DELETE FROM members WHERE id = $member")?
+    let _ = tx.exec(sql"DELETE FROM grants WHERE member = $member")?
+    let _ = tx.exec(sql"DELETE FROM agents WHERE member = $member")?
+    let _ = tx.exec(sql"DELETE FROM codes WHERE member = $member")?
+    let _ = tx.exec(sql"UPDATE issues SET assignee = NULL WHERE assignee = $member")?
+    .Some(name)
+}
+
+pub enum Assigned {
+    /// To this person, or to nobody with "".
+    To(str)
+    No(str)
+}
+
+/// `to` is an id, or 0 for nobody.
+pub fn assign_issue(tx: sql.Tx, issue: i64, to: i64) -> Assigned needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = home_of(tx, issue)? else { return .No("There is no issue $issue") }
+    let id = home.id
+    if to == 0 {
+        let _ = tx.exec(sql"UPDATE issues SET assignee = NULL WHERE id = $id")?
+        return .To("")
+    }
+    let .Some(name) = name_of_member(tx, to)? else { return .No("There is no such person") }
+    if tx.scalar_opt<i64>(sql"SELECT 1 FROM grants WHERE member = $to AND project IN (0, ${home.project}) LIMIT 1")?.is_none() { return .No("$name does not see this project") }
+    let _ = tx.exec(sql"UPDATE issues SET assignee = $to WHERE id = $id")?
+    .To(name)
+}

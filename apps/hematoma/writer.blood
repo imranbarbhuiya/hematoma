@@ -16,7 +16,7 @@ enum Change {
     SeeRelease { project: i64, release: str, environment: str, answer: http.Response }
     DeleteIssue(i64)
     DeleteProject(i64)
-    AddAlert { project: i64, url: str, home: str, by_agent: bool }
+    AddAlert { project: i64, url: str, home: str }
     TestAlert(i64)
     DeleteAlert(i64)
     AddUploadKey { project: i64, key: str, keep: bool, base: str }
@@ -26,10 +26,33 @@ enum Change {
     AddChunk { project: i64, hash: Vec<u8>, body: Vec<u8> }
     BeginUpload { project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>> }
     TellFailure { project: i64, hash: Vec<u8>, why: str }
+    Hide { project: i64, names: Vec<str>, usual: bool }
+    /// `token` is None to keep the one there is.
+    SetGithub { project: i64, token: Option<str>, sync: bool }
+    Assign { issue: i64, to: i64 }
+    Comment { issue: i64, text: str }
+    DeleteComment(i64)
+    /// `made` if Hematoma made the issue on GitHub just now.
+    Link { issue: i64, link: str, made: bool }
+    SignIn(http.Response)
+    Join { code: str, salt: Vec<u8>, hash: Vec<u8>, answer: http.Response }
+    SetPassword { salt: Vec<u8>, hash: Vec<u8>, answer: http.Response }
+    Invite { name: str, owner: bool, access: hematoma.core.Access, code: str }
+    InviteAgain { member: i64, code: str }
+    ChangeMember { member: i64, owner: bool, access: hematoma.core.Access }
+    DeleteMember(i64)
+    /// Somebody asked for a backup.
+    BackUp
+}
+
+/// A change, and who wants it. Errors and uploads come with a key, and are nobody's.
+struct Act {
+    by: hematoma.core.Caller
+    change: Change
 }
 
 struct Write {
-    change: Change
+    act: Act
     job: Job
 }
 
@@ -58,14 +81,14 @@ fn turn_back(move write: Write) {
 
 const SWEEP_EVERY_MS: i64 = 3_600_000
 
-fn write_loop(writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, keep: i64, limit: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn write_loop(wires: Wires, keep: i64, limit: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let writer = hematoma.core.Writer.new(keep, limit)
     let next_sweep = now_ms() + SWEEP_EVERY_MS
     while true {
         // Deleting is done in small steps, and what waits to be saved goes first.
         let wait = if writer.is_sweeping() { 0 } else { std.num.clamp(next_sweep - now_ms(), 0, SWEEP_EVERY_MS) }
-        match move writes.recv_timeout(wait.to_u64() * 1_000_000) {
-            .Ok(first) => write_group(mut writer, writes, held, alerts, uploads, herald, move first),
+        match move wires.writes.recv_timeout(wait.to_u64() * 1_000_000) {
+            .Ok(first) => write_group(mut writer, wires, move first),
             .Err(.Closed) => return,
             .Err(.Timeout) => (),
         }
@@ -88,38 +111,45 @@ fn sweep(mut writer: hematoma.core.Writer) needs { sql.Db, std.sys.Clock, std.sy
     }
 }
 
-fn write_group(mut writer: hematoma.core.Writer, writes: std.sync.Channel<Write>, held: std.sync.Atomic<u64>, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    let changes: Vec<Change> = []
+fn write_group(mut writer: hematoma.core.Writer, wires: Wires, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let acts: Vec<Act> = []
     let jobs = Vec.new_linear<Job>()
-    let Write { change, job } = move first
-    changes.push(move change)
+    let Write { act, job } = move first
+    acts.push(move act)
     jobs.push_linear(move job)
-    while changes.len() < GROUP {
-        match move writes.try_recv() {
+    while acts.len() < GROUP {
+        match move wires.writes.try_recv() {
             .Ok(write) => {
-                let Write { change, job } = move write
-                changes.push(move change)
+                let Write { act, job } = move write
+                acts.push(move act)
                 jobs.push_linear(move job)
             },
             .Err(_) => break,
         }
     }
-    let together = try commit(mut writer, alerts, uploads, herald, changes)
+    let together = try commit(mut writer, wires, acts)
     let size: u64 = 0
-    for change in changes { size += size_of(change) }
+    for act in acts { size += size_of(act.change) }
     // Before the answers, or whoever sends another one right away could be turned back.
-    let _ = held.fetch_sub(size, .AcqRel)
+    let _ = wires.held.fetch_sub(size, .AcqRel)
     let i: u64 = 0
+    let lost = false
     for job in move jobs {
         // If the group failed, one change may be to blame. The others still get in.
-        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, alerts, uploads, herald, changes[i]) }
+        let response = if together is .Ok(all) { all.get_cloned(i) } else { commit_one(mut writer, wires, acts[i]) }
+        if response.is_none() {
+            lost = true
+            if acts[i].change is .Save { .. } { wires.pulse.turned_away(now_ms()) }
+        }
         job.answer(response ?? refused(503, "This could not be saved").with_header("Retry-After", "1"))
         i += 1
     }
+    // One bad change is no reason to call the whole server broken.
+    if lost { probe(wires) }
 }
 
-fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, change: Change) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    match try commit(mut writer, alerts, uploads, herald, [change.clone()]) {
+fn commit_one(mut writer: hematoma.core.Writer, wires: Wires, act: Act) -> Option<http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match try commit(mut writer, wires, [act.clone()]) {
         .Ok(all) => all.get_cloned(0),
         .Err(e) => {
             std.sys.Stdio.eprintln("Could not write to the database: $e")
@@ -128,84 +158,258 @@ fn commit_one(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, 
     }
 }
 
-fn commit(mut writer: hematoma.core.Writer, alerts: std.sync.Channel<bool>, uploads: std.sync.Channel<bool>, herald: std.sync.Channel<Ring>, changes: Vec<Change>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// What a group of changes comes to, besides their answers.
+struct Outcome {
+    news: bool = false
+    uploaded: bool = false
+    github: bool = false
+    backup: bool = false
+    saved: u64 = 0
+    counted: u64 = 0
+    /// Projects of which some errors were only counted.
+    limited: Vec<i64> = []
+}
+
+fn commit(mut writer: hematoma.core.Writer, wires: Wires, acts: Vec<Act>) -> Vec<http.Response> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
+    let began = std.sys.Clock.now()
     let ok = false
-    let news = false
-    let uploaded = false
+    let outcome = Outcome {}
     writer.begin()
-    defer { if !ok { writer.undo() } }
+    defer {
+        if !ok {
+            writer.undo()
+        }
+    }
     let all = sql.tx_write { mut tx: sql.Tx =>
         let answers: Vec<http.Response> = []
-        for change in changes {
-            answers.push(match change {
-                .Save { arrivals, id } => {
-                    for arrival in arrivals {
-                        let saved = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
-                        if saved.is_news() { news = true }
-                    }
-                    http.Response.json(200, Taken { id: id.clone() })
-                },
-                .AddProject { name, key, repo, base } => {
-                    let (project, new) = hematoma.core.add_project(tx, name, key, repo, now)?
-                    http.Response.json(if new { 201 } else { 200 }, project_json(project, base))
-                },
-                .SetRepo { project, repo, keep } => if hematoma.core.set_repo(tx, project, repo, keep)? { http.Response.no_content() } else if keep { refused(409, "There is no such project, or it has a repository, which only the user can change") } else { missing() },
-                .AddCode { code, home } => http.Response.json(201, NewCode { code: code.clone(), ends: hematoma.core.add_code(tx, code, home, now)? }),
-                .Connect { code, name, token, address } => match hematoma.core.connect_agent(tx, code, name, token, now)? {
-                    .Yes => http.Response.json(201, NewToken { token: token.clone(), address: address.clone() }),
-                    .WrongCode => refused(401, "This code is wrong, was used already, or is over. The dashboard makes a new one under Agents"),
-                    .TooMany => refused(429, "There are too many agents. Remove some of them first"),
-                },
-                .DeleteAgent(id) => done(hematoma.core.delete_agent(tx, id)?),
-                .Resolve { issue, fix } => if hematoma.core.resolve_issue(tx, issue, fix, now)? is .Some(note) { http.Response.json(200, Note { note }) } else { missing() },
-                .Reopen(id) => done(hematoma.core.reopen_issue(tx, id)?),
-                .Ignore { issue, until, more } => done(hematoma.core.ignore_issue(tx, issue, until, more, now)?),
-                .Merge(issues) => match hematoma.core.merge_issues(tx, issues)? {
-                    .Into(id) => http.Response.json(200, IssueId { id }),
-                    .No(why) => refused(409, why),
-                },
-                .Split(id) => done(hematoma.core.split_issue(tx, id)?),
-                .SeeRelease { project, release, environment, answer } => if writer.see_release(tx, project, release, environment, now)? { answer.clone() } else { missing() },
-                .DeleteIssue(id) => done(writer.delete_issue(tx, id)?),
-                .DeleteProject(id) => done(writer.delete_project(tx, id)?),
-                .AddAlert { project, url, home, by_agent } => {
-                    news = true
-                    done(hematoma.core.add_alert(tx, project, url, home, now, by_agent)?)
-                },
-                .TestAlert(id) => {
-                    news = true
-                    done(hematoma.core.test_alert(tx, id)?)
-                },
-                .DeleteAlert(id) => done(hematoma.core.delete_alert(tx, id)?),
-                .AddUploadKey { project, key, keep, base } => if hematoma.core.set_upload_key(tx, project, key, keep)? is .Some(counts) {
-                    http.Response.json(if counts == key { 201 } else { 200 }, UploadKey { env: "SENTRY_URL=$base SENTRY_AUTH_TOKEN=$counts SENTRY_ORG=hematoma SENTRY_PROJECT=$project", key: counts })
-                } else { missing() },
-                .AddChunk { project, hash, body } => {
-                    if hematoma.core.add_chunk(tx, project, hash, body, now)? { http.Response.text(200, "") } else { refused(429, "Too many pieces of other uploads are waiting. They are deleted after a day") }
-                },
-                .BeginUpload { project, hash, chunks } => {
-                    uploaded = true
-                    hematoma.core.begin_upload(tx, project, hash, chunks, now)?
-                    assembled("created")
-                },
-                .TellFailure { project, hash, why } => {
-                    hematoma.core.failure_told(tx, project, hash)?
-                    assembled("error", [], .Some(why.clone()))
-                },
-            })
-        }
+        for act in acts { answers.push(perform(mut writer, tx, act, mut outcome, now)?) }
         answers
     }?
     ok = true
-    // They wake the tasks that send alerts, tell about events, and read uploads. If one is full, its task will look anyway.
-    if news {
-        let _ = alerts.try_send(true)
-        tell_herald(herald, .News)
+    wires.pulse.stuck.store(0, .Release)
+    wires.pulse.commit_us.store((std.sys.Clock.now() - began) / 1_000, .Relaxed)
+    let _ = wires.pulse.commits.fetch_add(1, .Relaxed)
+    let _ = wires.pulse.saved.fetch_add(outcome.saved, .Relaxed)
+    let _ = wires.pulse.counted.fetch_add(outcome.counted, .Relaxed)
+    if !outcome.limited.is_empty() {
+        let limited = outcome.limited
+        std.sync.Mutex.with(wires.limited, |mut all: Map<i64, i64>| { for project in limited { all.insert(project, now) } })
     }
-    if uploaded { let _ = uploads.try_send(true) }
+    // They wake the other tasks. If a channel is full, its task will look anyway.
+    if outcome.news {
+        let _ = wires.alerts.try_send(true)
+        tell_herald(wires.herald, .News)
+    }
+    if outcome.uploaded { let _ = wires.uploads.try_send(true) }
+    if outcome.backup { let _ = wires.backups.try_send(true) }
+    if outcome.github && move wires.github.try_send(.Look) is .Err(back) { match move back { .Full(errand) | .Closed(errand) => abandon(move errand) } }
     all
 }
+
+/// Does one change, and writes down who did it.
+fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: Outcome, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let by = act.by
+    match act.change {
+        .Save { arrivals, id } => {
+            for arrival in arrivals {
+                let saved = writer.save(tx, arrival, now) catch { hematoma.core.Damaged {} => fail sql.Error.Internal, _ => ? }
+                if saved.is_news() {
+                    outcome.news = true
+                    // It may have to be opened on GitHub again.
+                    if saved == .CameBack { outcome.github = true }
+                }
+                if saved == .Counted {
+                    outcome.counted += 1
+                    if !outcome.limited.contains(arrival.project) { outcome.limited.push(arrival.project) }
+                } else if saved != .Known && saved != .Unwanted { outcome.saved += 1 }
+            }
+            http.Response.json(200, Taken { id: id.clone() })
+        },
+        .AddProject { name, key, repo, base } => {
+            let (project, new) = hematoma.core.add_project(tx, name, key, repo, now)?
+            if !new && !hematoma.core.sees(by.member, project.id)? { return refused(409, "There is a project of this name, which you don't see. Ask an owner for access") }
+            if new {
+                hematoma.core.see_own_project(tx, by.member, project.id)?
+                by.log(tx, .Project(project.id), "project", "added the project $name", "", now)?
+            }
+            http.Response.json(if new { 201 } else { 200 }, project_json(project, base))
+        },
+        .SetRepo { project, repo, keep } => {
+            if !hematoma.core.set_repo(tx, project, repo, keep)? { return if keep { refused(409, "There is no such project, or it has a repository, which only the user can change") } else { missing() } }
+            by.log(tx, .Project(project), "project", if repo.is_empty() { "removed the repository of the project" } else { "set the repository to $repo" }, "", now)?
+            http.Response.no_content()
+        },
+        .Hide { project, names, usual } => {
+            if !hematoma.core.set_hidden(tx, project, names, usual)? { return missing() }
+            by.log(tx, .Project(project), "project", "changed what is hidden in new errors", "", now)?
+            http.Response.no_content()
+        },
+        .SetGithub { project, token, sync } => {
+            if !hematoma.core.set_github(tx, project, token, sync)? { return missing() }
+            by.log(tx, .Project(project), "project", if token is .Some(t) { if t.is_empty() { "removed the token for GitHub" } else { "set a token for GitHub" } } else { "changed what goes to GitHub" }, "", now)?
+            http.Response.no_content()
+        },
+        .AddCode { code, home } => http.Response.json(201, NewCode { code: code.clone(), ends: hematoma.core.add_code(tx, code, home, by.member, now)? }),
+        .Connect { code, name, token, address } => match hematoma.core.connect_agent(tx, code, name, token, now)? {
+            .Yes => http.Response.json(201, NewToken { token: token.clone(), address: address.clone() }),
+            .WrongCode => refused(401, "This code is wrong, was used already, or is over. The dashboard makes a new one under Agents"),
+            .TooMany => refused(429, "There are too many agents. Remove some of them first"),
+        },
+        .DeleteAgent(id) => {
+            let .Some(name) = hematoma.core.delete_agent(tx, id, by)? else { return missing() }
+            by.log(tx, .Server, "agent", "removed the agent $name", "", now)?
+            http.Response.no_content()
+        },
+        .Resolve { issue, fix } => {
+            let .Some(resolved) = hematoma.core.resolve_issue(tx, issue, fix, now)? else { return missing() }
+            outcome.github = true
+            by.log(tx, .Issue(issue), "resolved", resolved.did(), "", now)?
+            http.Response.json(200, Note { note: resolved.note() })
+        },
+        .Reopen(id) => {
+            if !hematoma.core.reopen_issue(tx, id, now)? { return missing() }
+            outcome.github = true
+            by.log(tx, .Issue(id), "reopened", "opened this again", "", now)?
+            http.Response.no_content()
+        },
+        .Ignore { issue, until, more } => {
+            if !hematoma.core.ignore_issue(tx, issue, until, more, now)? { return missing() }
+            by.log(tx, .Issue(issue), "ignored", "ignored this${for_how_long(until - now, more)}", "", now)?
+            http.Response.no_content()
+        },
+        .Merge(issues) => match hematoma.core.merge_issues(tx, issues)? {
+            .Into(id) => {
+                by.log(tx, .Issue(id), "merged", "merged the issues ${std.text.join(numbers_of(issues), ", ")}", "", now)?
+                http.Response.json(200, IssueId { id })
+            },
+            .No(why) => refused(409, why),
+        },
+        .Split(id) => {
+            if !hematoma.core.split_issue(tx, id)? { return missing() }
+            by.log(tx, .Issue(id), "split", "made this an issue of its own again", "", now)?
+            http.Response.no_content()
+        },
+        .Assign { issue, to } => match hematoma.core.assign_issue(tx, issue, to)? {
+            .To(name) => {
+                by.log(tx, .Issue(issue), "assigned", if name.is_empty() { "assigned this to nobody" } else if to == by.member && by.agent == 0 { "took this on" } else { "assigned this to $name" }, "", now)?
+                http.Response.no_content()
+            },
+            .No(why) => refused(409, why),
+        },
+        .Comment { issue, text } => {
+            if hematoma.core.project_of_issue(issue)?.is_none() { return missing() }
+            by.log(tx, .Issue(issue), "comment", "wrote", text, now)?
+            http.Response.no_content()
+        },
+        .DeleteComment(id) => done(hematoma.core.delete_comment(tx, by, id)?),
+        .Link { issue, link, made } => {
+            if !hematoma.core.link_issue(tx, issue, link)? { return missing() }
+            by.log(tx, .Issue(issue), "linked", if link.is_empty() { "removed the link" } else if made { "made $link" } else { "linked this to $link" }, "", now)?
+            http.Response.json(200, LinkJson { link: link.clone() })
+        },
+        .SeeRelease { project, release, environment, answer } => if writer.see_release(tx, project, release, environment, now)? { answer.clone() } else { missing() },
+        .DeleteIssue(id) => {
+            by.log(tx, .Issue(id), "deleted", "deleted the issue $id", "", now)?
+            done(writer.delete_issue(tx, id)?)
+        },
+        .DeleteProject(id) => {
+            let .Some(name) = writer.delete_project(tx, id)? else { return missing() }
+            by.log(tx, .Project(id), "project", "deleted the project $name", "", now)?
+            http.Response.no_content()
+        },
+        .AddAlert { project, url, home } => {
+            outcome.news = true
+            if !hematoma.core.add_alert(tx, project, url, home, by, now)? { return missing() }
+            by.log(tx, .Project(project), "alert", "added an alert to ${host_of(url)}", "", now)?
+            http.Response.no_content()
+        },
+        .TestAlert(id) => {
+            outcome.news = true
+            done(hematoma.core.test_alert(tx, id)?)
+        },
+        .DeleteAlert(id) => {
+            let .Some(alert) = hematoma.core.alert_of(id)? else { return missing() }
+            if !hematoma.core.delete_alert(tx, id)? { return missing() }
+            by.log(tx, .Project(alert.project), "alert", "removed an alert", "", now)?
+            http.Response.no_content()
+        },
+        .AddUploadKey { project, key, keep, base } => {
+            let .Some(counts) = hematoma.core.set_upload_key(tx, project, key, keep)? else { return missing() }
+            if counts == key { by.log(tx, .Project(project), "project", "made a new key for source maps", "", now)? }
+            http.Response.json(if counts == key { 201 } else { 200 }, UploadKey { env: "SENTRY_URL=$base SENTRY_AUTH_TOKEN=$counts SENTRY_ORG=hematoma SENTRY_PROJECT=$project", key: counts })
+        },
+        .AddChunk { project, hash, body } => if hematoma.core.add_chunk(tx, project, hash, body, now)? { http.Response.text(200, "") } else { refused(429, "Too many pieces of other uploads are waiting. They are deleted after a day") },
+        .BeginUpload { project, hash, chunks } => {
+            outcome.uploaded = true
+            hematoma.core.begin_upload(tx, project, hash, chunks, now)?
+            assembled("created")
+        },
+        .TellFailure { project, hash, why } => {
+            hematoma.core.failure_told(tx, project, hash)?
+            assembled("error", [], .Some(why.clone()))
+        },
+        .SignIn(answer) => {
+            by.log(tx, .Server, "signed_in", "signed in", "", now)?
+            answer.clone()
+        },
+        .Join { code, salt, hash, answer } => {
+            let .Some(person) = hematoma.core.join(tx, code, salt, hash, now)? else { return refused(401, OLD_LINK) }
+            let them = hematoma.core.Caller { member: person.id, name: person.name.clone(), ..hematoma.core.Caller.master() }
+            them.log(tx, .Server, "member", "chose a password", "", now)?
+            answer.clone()
+        },
+        .SetPassword { salt, hash, answer } => {
+            if !hematoma.core.set_password(tx, by.member, salt, hash)? { return missing() }
+            by.log(tx, .Server, "member", "changed their password", "", now)?
+            answer.clone()
+        },
+        .Invite { name, owner, access, code } => match hematoma.core.invite_member(tx, name, owner, access, code, now)? {
+            .Yes(id) => {
+                by.log(tx, .Server, "member", "invited $name${if owner { " as an owner" } else { "" }}", "", now)?
+                invitation(id, code, now)
+            },
+            .No(why) => refused(409, why),
+        },
+        .InviteAgain { member, code } => {
+            let .Some(name) = hematoma.core.invite_again(tx, member, code, now)? else { return missing() }
+            by.log(tx, .Server, "member", "made a new link for $name", "", now)?
+            invitation(member, code, now)
+        },
+        .ChangeMember { member, owner, access } => {
+            let .Some(name) = hematoma.core.change_member(tx, member, owner, access)? else { return missing() }
+            by.log(tx, .Server, "member", "changed what $name may do", "", now)?
+            http.Response.no_content()
+        },
+        .DeleteMember(id) => {
+            let .Some(name) = hematoma.core.delete_member(tx, id)? else { return missing() }
+            by.log(tx, .Server, "member", "removed $name", "", now)?
+            http.Response.no_content()
+        },
+        .BackUp => {
+            outcome.backup = true
+            by.log(tx, .Server, "backup", "started a backup", "", now)?
+            http.Response.empty(202)
+        },
+    }
+}
+
+fn numbers_of(ids: [i64]) -> Vec<str> {
+    let all: Vec<str> = []
+    for id in ids { all.push("$id") }
+    all
+}
+
+/// "" for good.
+fn for_how_long(ms: i64, more: i64) -> str {
+    if more > 0 { return " until $more more errors" }
+    if ms <= 0 { return "" }
+    let hours = (ms + 1_800_000) / 3_600_000
+    if hours < 1 { " for ${std.num.max(ms / 60_000, 1)} minutes" } else if hours == 1 { " for an hour" } else if hours < 48 { " for $hours hours" } else { " for ${(hours + 12) / 24} days" }
+}
+
+@derive(std.Json)
+struct LinkJson { link: str }
 
 @derive(std.Json)
 struct UploadKey {
@@ -230,7 +434,7 @@ struct NewToken {
 @derive(std.Json)
 struct Note { note: str }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 struct IssueId { id: i64 }
 
 fn done(found: bool) -> http.Response { if found { http.Response.no_content() } else { missing() } }

@@ -18,7 +18,7 @@ struct Listener {
     after: i64
     /// Where the dashboard is, for the links.
     base: str
-    /// 0 for whoever has the password.
+    /// 0 for a person.
     agent: i64
     way: Way
 }
@@ -288,16 +288,16 @@ fn event_kind(name: str) -> Option<hematoma.core.EventKind> {
 }
 
 /// Answers at once, or once there is something, or when the time is up.
-fn listen(req: http.Request, base: str, agent: i64) -> Next needs { sql.Db } fails { sql.Error } {
+fn listen(req: http.Request, base: str, caller: hematoma.core.Caller) -> Next needs { sql.Db } fails { sql.Error } {
     let .Some(kind) = event_kind(query(req, "event")) else { return .Reply(refused(400, "The events are $NEW, $CAME_BACK and $SPIKING")) }
-    let project = project_asked(req)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? }
+    let project = project_asked(req, caller.member)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? }
     let issue = query(req, "issue")
-    let filter = hematoma.core.EventFilter { project, issue: if issue.is_empty() { 0 } else { std.num.parse_i64(issue) ?? return .Reply(refused(400, "issue is the number of an issue")) }, kind }
+    let filter = hematoma.core.EventFilter { scope: caller.member, project, issue: if issue.is_empty() { 0 } else { std.num.parse_i64(issue) ?? return .Reply(refused(400, "issue is the number of an issue")) }, kind }
     let asked = query(req, "after")
     let last = hematoma.core.last_event()?
     // Whoever is ahead of this server listened to the file before somebody went back to a copy.
     let after = if asked.is_empty() { last } else { std.num.min(std.num.parse_i64(asked) ?? return .Reply(refused(400, "after is the number of an event")), last) }
     let wait = std.num.clamp(number(req, "wait"), 0, LONGEST_WAIT_MS / 1_000) * 1_000
-    if wait > 0 { return .Wait(Listener { filter, after, base: base.clone(), agent, way: .Once { wait } }) }
+    if wait > 0 { return .Wait(Listener { filter, after, base: base.clone(), agent: caller.agent, way: .Once { wait } }) }
     .Reply(events_response(hematoma.core.events_after(filter, after)?, after, base))
 }

@@ -74,8 +74,9 @@ const SINCE_4: str = """
     CREATE UNIQUE INDEX agents_hash ON agents(hash);
     """
 
-/// What 0.4 added. `home` is the issue that speaks for this one: itself, or the one it was merged into. `labels` are the names of releases (kind 0) and environments (kind 1), and `seen` says which issue
-/// had errors from which of them, 0 being none.
+/// What 0.4 added. `home` is the issue that speaks for this one: itself, or the one it was merged into. `labels` are the
+/// names of releases (kind 0) and environments (kind 1), and `seen` says which issue had errors from which of them, 0
+/// being none. Member 0 is whoever has the password of the server, and a grant of project 0 is one for all projects.
 const SINCE_5: str = """
     ALTER TABLE projects ADD COLUMN hide TEXT NOT NULL DEFAULT '';
     ALTER TABLE projects ADD COLUMN hide_usual INTEGER NOT NULL DEFAULT 1;
@@ -94,9 +95,22 @@ const SINCE_5: str = """
     CREATE INDEX seen_release ON seen(release, issue);
     CREATE INDEX seen_environment ON seen(environment, issue);
     ALTER TABLE alerts ADD COLUMN warned INTEGER NOT NULL DEFAULT 0;
-    CREATE TABLE warnings(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, about INTEGER NOT NULL, text TEXT NOT NULL, since INTEGER NOT NULL);
+    CREATE TABLE warnings(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, about INTEGER NOT NULL, text TEXT NOT NULL, since INTEGER NOT NULL, ended INTEGER);
     CREATE UNIQUE INDEX warnings_kind ON warnings(kind, about);
     CREATE TABLE backups(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, place TEXT NOT NULL, error TEXT);
+    CREATE TABLE members(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, owner INTEGER NOT NULL, salt BLOB, hash BLOB, invite BLOB, invite_ends INTEGER, created INTEGER NOT NULL, used INTEGER);
+    CREATE UNIQUE INDEX members_invite ON members(invite);
+    CREATE TABLE grants(member INTEGER NOT NULL, project INTEGER NOT NULL, PRIMARY KEY(member, project)) WITHOUT ROWID;
+    ALTER TABLE codes ADD COLUMN member INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE agents ADD COLUMN member INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE alerts ADD COLUMN member INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE issues ADD COLUMN assignee INTEGER;
+    ALTER TABLE issues ADD COLUMN link TEXT NOT NULL DEFAULT '';
+    ALTER TABLE projects ADD COLUMN github TEXT;
+    ALTER TABLE projects ADD COLUMN github_sync INTEGER NOT NULL DEFAULT 1;
+    CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, member INTEGER NOT NULL, who TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, did TEXT NOT NULL, text TEXT NOT NULL, issue INTEGER NOT NULL, project INTEGER NOT NULL);
+    CREATE INDEX history_issue ON history(issue, id);
+    CREATE TABLE chores(issue INTEGER PRIMARY KEY, open INTEGER NOT NULL, tries INTEGER NOT NULL, next INTEGER NOT NULL);
     """
 
 @derive(Copy)
@@ -325,6 +339,7 @@ pub fn Writer.save(mut w: Writer, tx: sql.Tx, arrival: Arrival, now: i64) -> Sav
     if saved.why() is .Some(why) {
         add_event(tx, home, why, now)?
         notify(tx, project, home, why)?
+        if saved != .New { itself().log(tx, .Issue(home), kind_of(why), told_by(why, report.release), "", now)? }
     }
     if (w.limit > 0 && count > w.limit) || stored.bytes >= MOST_BYTES {
         let _ = tx.exec(sql"UPDATE issues SET skipped = skipped + 1 WHERE id = $issue")?

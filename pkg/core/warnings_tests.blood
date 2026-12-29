@@ -1,0 +1,45 @@
+namespace hematoma.core
+
+fn keep_found(found: [Trouble], now: i64) -> bool needs { sql.Db } fails { sql.Error } { sql.tx_write({ mut tx: sql.Tx => keep_warnings(tx, found, now)? })? }
+
+fn full() -> Trouble { Trouble { kind: "disk", text: "Full" } }
+
+test "a warning is told once, and again after a day" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        assert watch(0)? && watch(1)?
+        for alert in [1i64, 2] { message_sent(Message { alert, url: "", home: "", trial: true, by_agent: false, news: [], issues: 0, last: 0, warnings: [], warned: 0 }, 0)? }
+        assert differs([full()])? && keep_found([full()], 0)? && !differs([full()])? && !keep_found([full()], 1)?
+        assert keep_found([full(), Trouble { kind: "limit", about: 1, text: "Many" }], 2)? && list_warnings()?.len() == 2 && list_warnings()?[0].since == 0
+        // Only who hears of all projects.
+        let told = message(GATHER)?
+        assert told.alert == 1 && told.warnings.len() == 2 && told.news.is_empty()
+        message_sent(told, GATHER)?
+        assert next_message(3 * GATHER)?.is_none() && next_time()?.is_none()
+        // It flaps.
+        assert !keep_found([], 5)? && list_warnings()?.is_empty() && !keep_found([full()], 6)? && next_time()?.is_none()
+        assert !keep_found([], 7)? && keep_found([full()], FLAPS)? && message(FLAPS)?.warnings.len() == 1
+        assert differs([Trouble { kind: "disk", text: "Fuller" }])?
+    }
+}
+
+test "an alert of an agent hears nothing of the server" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, 0, "https://a.example/b", "", Caller { agent: 3, agent_name: "x", ..Caller.master() }, 0)? })?
+        assert keep_found([Trouble { kind: "disk", text: "Full" }], 0)?
+        assert message(0)?.warnings.is_empty() && receivers()?.is_empty()
+    }
+}
+
+test "backups are listed, and the names that are too many in S3" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        for n in 0..5i64 { add_backup(BackupRow { at: n, name: "b$n", size: 9, place: if n == 2 { "folder" } else { "folder, s3" }, error: if n == 4 { .Some("x") } else { .None } })? }
+        assert list_backups()?.len() == 5 && last_good_backup()? == .Some(3) && old_uploads(2)? == ["b1", "b0"]
+        upload_deleted("b1")?
+        assert old_uploads(2)? == ["b0"]
+        for n in 0..70i64 { add_backup(BackupRow { at: n, name: "", size: 0, place: "", error: .Some("x") })? }
+        assert list_backups(100)?.len() == 54
+    }
+}

@@ -8,16 +8,21 @@ pub const COMMANDS: str = """
     hematoma listen [--project NAME] [--event new|came_back|spiking] [--issue ID] [--count N] [--follow] [--timeout TIME] [--after ID]
     hematoma projects [--json]
     hematoma project NAME [--repo REPO] [--json]
-    hematoma issues [--project NAME] [--resolved] [--ignored] [--environment NAME] [--release VERSION] [--words WORDS] [--json]
+    hematoma issues [--project NAME] [--resolved] [--ignored] [--environment NAME] [--release VERSION] [--assignee WHO] [--words WORDS] [--json]
     hematoma issue ID [--json]
     hematoma error ID [--json]
     hematoma find WHO [--json]
     hematoma resolve ID [--in RELEASE]
     hematoma ignore ID [--for TIME] [--errors N]
     hematoma reopen ID
+    hematoma assign ID WHO
+    hematoma comment ID TEXT
+    hematoma link ID URL
     hematoma release VERSION [--project NAME]
     hematoma upload-key PROJECT
     hematoma alert URL [--project NAME]
+    hematoma status [--json]
+    hematoma backup
     """
 
 const SECOND: u64 = 1_000_000_000
@@ -52,6 +57,7 @@ struct Order {
     ignored: bool = false
     environment: str = ""
     release: str = ""
+    assignee: str = ""
     /// Where an issue is fixed.
     fixed_in: str = ""
     /// In nanoseconds.
@@ -123,6 +129,7 @@ fn read_order(args: Vec<str>) -> Order fails { Stop } {
             "--timeout" => { order.timeout = read_time(name, value)? },
             "--environment" => { order.environment = value },
             "--release" => { order.release = value },
+            "--assignee" => { order.assignee = value },
             "--in" => { order.fixed_in = value },
             "--for" => { order.ignore_for = read_time(name, value)? },
             "--errors" => {
@@ -228,7 +235,8 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
         "issues" => {
             let state = if order.resolved { "resolved" } else if order.ignored { "ignored" } else { "open" }
             // Version 0.3 knows only the first of these two.
-            let path = "/v1/issues?resolved=${order.resolved}&state=$state&words=${escaped(order.words)}&environment=${escaped(order.environment)}&release=${escaped(order.release)}"
+            let path = "/v1/issues?resolved=${order.resolved}&state=$state"
+            for (name, value) in [("words", order.words.clone()), ("environment", order.environment.clone()), ("release", order.release.clone()), ("assignee", order.assignee.clone())] { if !value.is_empty() { path.push("&$name=${escaped(value)}") } }
             if !order.project.is_empty() { path.push("&project=${find_project(server, order.project)?.id}") }
             let answer = get(server, path)?
             if order.json { return print_json(answer)? }
@@ -266,6 +274,31 @@ fn obey(server: Server, order: Order) needs { std.sys.Host } fails { Stop, std.s
             let minutes = (order.ignore_for + 60 * SECOND - 1) / (60 * SECOND)
             named(try post(server, "/v1/issues/$id/ignore", "{\"minutes\":$minutes,\"count\":${order.ignore_errors}}"), "There is no issue $id")?
             print("Issue $id is ignored. To take that back: hematoma reopen $id")?
+        },
+        "assign" => {
+            let id = read_id(what, "an issue")?
+            let to = order.operands.get_cloned(1) ?? ""
+            named(try post(server, "/v1/issues/$id/assign", std.json.encode(Assignee { to: to.clone() })), "There is no issue $id")?
+            print("Issue $id is assigned to ${cell(to, 60)}")?
+        },
+        "comment" => {
+            let id = read_id(what, "an issue")?
+            named(try post(server, "/v1/issues/$id/comments", std.json.encode(NewComment { text: order.operands.get_cloned(1) ?? "" })), "There is no issue $id")?
+            print("The comment is at issue $id")?
+        },
+        "link" => {
+            let id = read_id(what, "an issue")?
+            named(try post(server, "/v1/issues/$id/link", std.json.encode(NewLink { url: order.operands.get_cloned(1) ?? "" })), "There is no issue $id")?
+            print("Issue $id is linked")?
+        },
+        "status" => {
+            let answer = get(server, "/v1/status")?
+            if order.json { return print_json(answer)? }
+            print_table(status_rows(answer) ?? fail unreadable(server), "")?
+        },
+        "backup" => {
+            post(server, "/v1/backup", "")?
+            print("The backup has started. hematoma status shows when it is done")?
         },
         "release" => {
             let project = only_project(server, order.project)?
@@ -306,6 +339,38 @@ struct NewProject {
 
 @derive(std.Json)
 struct Fixed { @std.Json(rename: "in") place: str }
+
+@derive(std.Json)
+struct Assignee { to: str }
+
+@derive(std.Json)
+struct NewComment { text: str }
+
+@derive(std.Json)
+struct NewLink { url: str }
+
+/// Every warning, and what somebody wants to know first.
+fn status_rows(answer: http.ClientResponse) -> Vec<Vec<str>> needs { std.sys.Clock } fails { std.json.Bad } {
+    let all = std.json.Cursor.new(answer.body)
+    let now = std.time.wall_ns() / 1_000_000
+    let rows: Vec<Vec<str>> = [["Version", cell(all.str_or("version", "")?, 40)], ["Started", age(now, all.i64_or("started", now)?)]]
+    let database = all.field("database")?
+    let size = "${database.i64_or("size", 0)? / 1_048_576} MB"
+    if (try database.field("free")?.as_i64()) is .Ok(free) { size.push(", and ${free / 1_048_576} MB are free") }
+    rows.push(["Database", size])
+    let errors = all.field("errors")?
+    rows.push(["Errors", "${errors.i64_or("saved", 0)?} saved, ${errors.i64_or("counted", 0)?} only counted, ${errors.i64_or("refused", 0)?} refused since then"])
+    let backups = all.field("backups")?
+    let last = backups.field("last")?
+    let backup = if backups.bool_or("running", false)? { "running" } else if !backups.bool_or("on", false)? { "off" } else if last.next_elem()? is .Some(row) {
+        let error = row.str_or("error", "") ?? ""
+        if error.is_empty() { "${age(now, row.i64_or("at", now)?)}, ${row.i64_or("size", 0)? / 1_048_576} MB" } else { "failed ${age(now, row.i64_or("at", now)?)}" }
+    } else { "none yet" }
+    rows.push(["Backup", backup])
+    let warnings = all.field("warnings")?
+    while warnings.next_elem()? is .Some(warning) { rows.push(["Warning", cell(warning.str_or("text", "")?, 300)]) }
+    rows
+}
 
 @derive(std.Json)
 struct NewRelease { version: str }
@@ -502,7 +567,7 @@ fn send(server: Server, move request: http.ClientRequest, seconds: u64 = 30) -> 
     }
 }
 
-fn unreadable(server: Server) -> Stop { Stop { why: "The answer of ${server.url} can't be read. Is that a Hematoma, and at least version 0.3?", again: .Always } }
+fn unreadable(server: Server) -> Stop { Stop { why: "The answer of ${server.url} can't be read. Is that a Hematoma, and at least version 0.4?", again: .Always } }
 
 fn unreachable(url: str, kind: http.RequestError) -> Stop {
     match kind {
@@ -530,7 +595,7 @@ fn refusal(server: Server, response: http.ClientResponse) -> Stop {
     let why = match status {
         401 => if server.token.is_empty() { "$url has a password. Make a code there under Agents, and run: hematoma connect $url CODE" } else { "$url did not accept the token. Make a code there under Agents, and run: hematoma connect $url CODE" },
         _ if status >= 300 && status < 400 => "$url sends this on to ${cell(response.header("location") ?? "another address", 200)}. Connect to that address instead",
-        404 => "$url has no such page. Is that a Hematoma, and at least version 0.3?",
+        404 => "$url has no such page. Is that a Hematoma, and at least version 0.4?",
         _ if !said.is_empty() => said,
         _ => "$url answered $status. Look at its log, or at the proxy in front of it",
     }

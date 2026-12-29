@@ -30,20 +30,24 @@ pub fn Writer.delete_issue(mut w: Writer, tx: sql.Tx, issue: i64) -> bool needs 
     true
 }
 
-/// Whether there is such a project.
-pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if tx.exec(sql"DELETE FROM projects WHERE id = $project")? == 0 { return false }
+/// Its name, if there is such a project.
+pub fn Writer.delete_project(mut w: Writer, tx: sql.Tx, project: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = tx.scalar_opt<str>(sql"SELECT name FROM projects WHERE id = $project")? else { return .None }
+    let _ = tx.exec(sql"DELETE FROM projects WHERE id = $project")?
     let _ = tx.exec(sql"INSERT INTO gone(issue) SELECT id FROM issues WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM hours WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM events WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
     let _ = tx.exec(sql"DELETE FROM seen WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM chores WHERE issue IN (SELECT id FROM issues WHERE project = $project)")?
+    let _ = tx.exec(sql"DELETE FROM history WHERE issue IN (SELECT id FROM issues WHERE project = $project) AND kind != 'deleted'")?
+    let _ = tx.exec(sql"DELETE FROM grants WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM labels WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM issues WHERE project = $project")?
     let _ = tx.exec(sql"DELETE FROM alerts WHERE project = $project")?
     w.forget()
     w.sweep.due = true
-    true
+    .Some(name)
 }
 
 fn forget_issue(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
@@ -51,6 +55,8 @@ fn forget_issue(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"DELETE FROM notices WHERE issue = $issue")?
     let _ = tx.exec(sql"DELETE FROM events WHERE issue = $issue")?
     let _ = tx.exec(sql"DELETE FROM seen WHERE issue = $issue")?
+    let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $issue")?
+    forget_history(tx, issue)?
 }
 
 /// Looks for old errors again, from the start.
@@ -144,7 +150,7 @@ fn remove_chapter(tx: sql.Tx, chapter: Chapter, end: i64) needs { sql.Db } fails
 }
 
 @derive(sql.Row, Copy)
-struct Member {
+struct Packed {
     id: i64
     pack: i64
     slot: i64
@@ -161,7 +167,7 @@ fn remove_people(tx: sql.Tx, chapter: Chapter, end: i64) needs { sql.Db } fails 
     let open: i64 = 0
     let joined: Vec<u8> = []
     let at: u64 = 0
-    for member in tx.query_as<Member>(sql"SELECT id, pack, slot FROM errors WHERE issue = $issue AND id >= $from AND id < $end AND pack IS NOT NULL ORDER BY pack, slot")? {
+    for member in tx.query_as<Packed>(sql"SELECT id, pack, slot FROM errors WHERE issue = $issue AND id >= $from AND id < $end AND pack IS NOT NULL ORDER BY pack, slot")? {
         if member.pack != open {
             open = member.pack
             joined = expand(tx.query_one<Body>(sql"SELECT body FROM packs WHERE id = $open")?.body, first, MAX_PACK)?

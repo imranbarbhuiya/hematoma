@@ -1,0 +1,365 @@
+namespace hematoma.app
+
+// Copies of the database, made while the server goes on.
+//
+// A reader holds a snapshot while the files are copied. SQLite then moves nothing from the log to the main file that is
+// newer than the snapshot, and doesn't start the log over. So the main file and after it the log, up to any later
+// moment, make a whole database. The log is folded into the copy, the copy is checked, and only then it gets its name.
+
+const UNFINISHED: str = ".unfinished"
+const COPY_BYTES: u64 = 1_048_576
+/// What a backup leaves free, because errors need room too.
+const SPARE_BYTES: u64 = 268_435_456
+/// Commits fail once the log has a gigabyte of pages, and it can't shrink during the copy.
+const MAX_LOG_BYTES: u64 = 536_870_912
+
+/// Tests fill the disk, stop the server and write in between.
+service Surroundings {
+    /// Bytes that the server may still write to the file's disk. None if the system can't say.
+    fn free(fd: std.os.Fd) -> Option<u64>
+    /// Asked before each step. The backup gives up on true.
+    fn given_up() -> bool
+}
+
+layer RealSurroundings(wires: view Wires): Surroundings needs { Disk } {
+    fn free(fd: std.os.Fd) -> Option<u64> { if disk_room(fd.borrow().raw_fd()) is .Some(room) { .Some(room.free) } else { .None } }
+    fn given_up() -> bool { wires.backups.is_closed() }
+}
+
+shareable extern service Disk {
+    fn fstatvfs(fd: i32, mut out: DiskWords) -> i32 = "fstatvfs"
+}
+
+/// `struct statvfs`, which is shorter on every system.
+@repr(C)
+@derive(Copy)
+struct DiskWords { words: [u64; 32] }
+
+@derive(Copy)
+struct DiskRoom {
+    /// What the owner of the file can still write.
+    free: u64
+    total: u64
+}
+
+fn disk_room(raw: i32) -> Option<DiskRoom> needs { Disk } {
+    let d = DiskWords { words: [0; 32] }
+    if Disk.fstatvfs(raw, mut d) != 0 { return .None }
+    // The blocks are counted in 32 bits on macOS and in 64 on Linux.
+    let mac = std.os.target() is .MacOs
+    let free = if mac { d.words[3] & 0xffff_ffff } else { d.words[4] }
+    let total = if mac { d.words[2] & 0xffff_ffff } else { d.words[2] }
+    .Some(DiskRoom { free: free.saturating_mul(d.words[1]), total: total.saturating_mul(d.words[1]) })
+}
+
+/// Why there is no backup, in words for the status page.
+struct NoBackup { why: str }
+
+fn megabytes(bytes: u64) -> str { "${(bytes + 1_048_575) / 1_048_576} MB" }
+
+/// Removes what a backup left that was cut off.
+fn remove_unfinished(copy: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let name = "$copy$suffix"
+        // Also a link that leads nowhere.
+        if (try std.sys.Fs.lstat(name)).is_ok() { std.sys.Fs.remove(name)? }
+    }
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.len } else { 0 } }
+
+fn check_room(to: std.os.Fd, need: u64) needs { Surroundings } fails { NoBackup } {
+    let free = Surroundings.free(to) ?? return
+    if free < need + SPARE_BYTES { fail NoBackup { why: "It needs ${megabytes(need + SPARE_BYTES)} of free disk space, and there are ${megabytes(free)}" } }
+}
+
+/// Copies up to `len` bytes, or all there are. `log` is watched meanwhile.
+fn copy_file(from: std.os.Fd, to: std.os.Fd, len: u64, log: str) needs { std.sys.Fs, Surroundings } fails { NoBackup, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < len {
+        if Surroundings.given_up() { fail NoBackup { why: STOPPING } }
+        if file_size(log) > MAX_LOG_BYTES { fail NoBackup { why: "Too much was written meanwhile. It is tried again" } }
+        check_room(to, COPY_BYTES)?
+        buf.clear()
+        let n = std.sys.Fs.read_at(from, at, std.num.min(COPY_BYTES, len - at), mut buf)?
+        if n == 0 { break }
+        std.sys.Fs.write_all(to, buf)?
+        at += n
+    }
+}
+
+const STOPPING: str = "The server was stopped meanwhile"
+
+fn create_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)? }
+
+/// The generation of the log. Another one starts when everything in it is in the main file.
+fn log_header(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 32, mut buf)?
+    buf.view_of().to_vec()
+}
+
+fn copy_files(path: str, copy: str) needs { std.sys.Fs, Surroundings } fails { NoBackup, std.sys.IoError } {
+    let log = "$path-wal"
+    let from = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move from) }
+    let to = create_private(copy)?
+    defer { std.sys.Fs.close_quiet(move to) }
+    let len = std.sys.Fs.size(from)?
+    // The log once beside the copy and once folded into it.
+    check_room(to, len + 2 * file_size(log))?
+    copy_file(from, to, len, log)?
+    // The snapshot can lie wholly in the main file. The log may then start over once, and only once, because nothing
+    // gets into the main file any more. Half of each log would be neither.
+    for _ in 0..3 {
+        if !std.sys.Fs.exists(log)? { return }
+        let wal = std.sys.Fs.open(log, .Read)?
+        defer { std.sys.Fs.close_quiet(move wal) }
+        let before = log_header(wal)?
+        let out = create_private("$copy-wal")?
+        defer { std.sys.Fs.close_quiet(move out) }
+        copy_file(wal, out, std.sys.Fs.size(wal)?, log)?
+        if log_header(wal)? == before {
+            // It has grown since the first look, and is still to be folded in.
+            check_room(to, std.sys.Fs.size(out)?)?
+            return
+        }
+        std.sys.Fs.remove("$copy-wal")?
+    }
+    fail NoBackup { why: "The log of the database kept starting over" }
+}
+
+fn try_snapshot(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    errdefer { db.close() }
+    let _ = db.exec("BEGIN")?
+    let _ = db.query("SELECT id FROM secret")?
+    move db
+}
+
+/// A reader can find the log's locks taken while a commit starts it over.
+fn snapshot(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { NoBackup } {
+    for _ in 0..200 {
+        match move (try try_snapshot(path)) {
+            .Ok(db) => return move db,
+            .Err(bsqlite.Error.Busy) => (),
+            .Err(e) => fail NoBackup { why: "The database can't be read: $e" },
+        }
+        if Surroundings.given_up() { fail NoBackup { why: STOPPING } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail NoBackup { why: "The database stayed busy" }
+}
+
+/// Holds the snapshot for as long as the files are being copied.
+fn copy_snapshot(path: str, copy: str) needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { NoBackup, std.sys.IoError } {
+    let pin = snapshot(path)?
+    defer pin.close()
+    copy_files(path, copy)?
+}
+
+/// Folds the log into the copy. Opening it this way checks every page, and `integrity_check` then compares the indexes
+/// with their tables.
+fn finish_copy(copy: str) needs { std.sys.Fs, std.sys.Clock } fails { NoBackup, sql.Error } {
+    provide { sql.sqlite.Open(copy, readers: 1) } {
+        if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail NoBackup { why: "The log could not be folded in" } }
+        if sql.sqlite.Sqlite.pragma_str("integrity_check")? != "ok" { fail NoBackup { why: "The copy is damaged, and so may be the database" } }
+    }
+}
+
+/// Makes a checked copy at `copy`, which must not have its final name yet.
+fn make_copy(path: str, copy: str) needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { NoBackup } {
+    try {
+        remove_unfinished(copy)?
+        copy_snapshot(path, copy)?
+        if Surroundings.given_up() { fail NoBackup { why: STOPPING } }
+        finish_copy(copy)?
+        for suffix in ["-wal", "-shm"] { if std.sys.Fs.exists("$copy$suffix")? { std.sys.Fs.remove("$copy$suffix")? } }
+        let done = std.sys.Fs.open(copy, .Read)?
+        defer { std.sys.Fs.close_quiet(move done) }
+        std.sys.Fs.sync(done, .Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail NoBackup { why: "The copy could not be written: $kind" },
+        NoBackup { why } => fail NoBackup { why },
+        e => fail NoBackup { why: "The copy can't be read: $e" },
+    }
+}
+
+/// How the server was started: where the database is, and where backups go.
+struct Setup {
+    data: str
+    /// "" without one.
+    folder: str = ""
+    keep: i64 = 7
+    s3: Option<S3> = .None
+    /// How long to wait between two.
+    every: i64 = DAY_MS
+    /// "" for the real one.
+    github: str = ""
+}
+
+fn Setup.backs_up(s: Setup) -> bool { !s.folder.is_empty() || s.s3.is_some() }
+
+fn Setup.places(s: Setup) -> Vec<str> {
+    let all: Vec<str> = []
+    if !s.folder.is_empty() { all.push("folder") }
+    if s.s3.is_some() { all.push("s3") }
+    all
+}
+
+/// "hematoma" for ./data/hematoma.db, so that two servers can share a folder.
+fn stem_of(data: str) -> str {
+    let slash: Option<u64> = try std.text.rfind(data, "/")
+    let name = data[if slash is .Some(at) { at + 1 } else { 0 }..].clone()
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    if dot == 0 { name } else { name[..dot].clone() }
+}
+
+/// "hematoma-2026-12-29-030000.db", in UTC.
+fn backup_name(data: str, at: i64) -> str {
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: at / 1_000 * 1_000_000_000 })
+    let clock = time[11..19].clone()
+    "${stem_of(data)}-${time[..10]}-${clock.replace(":", "")}.db"
+}
+
+fn is_backup_name(data: str, name: str) -> bool {
+    let start = "${stem_of(data)}-"
+    if !name.starts_with(start) || !name.ends_with(".db") || name.len() != start.len() + "2026-12-29-030000.db".len() { return false }
+    let middle = name[start.len()..name.len() - 3]
+    let i: u64 = 0
+    for b in std.bytes.of_str(middle) {
+        let dash = i == 4 || i == 7 || i == 10
+        if dash != (b == '-') || (!dash && (b < '0' || b > '9')) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Names of the same length and form sort by their time.
+fn delete_old_files(setup: Setup) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(setup.folder)? { if is_backup_name(setup.data, entry.name) { names.push(entry.name.clone()) } }
+    names.sort()
+    let extra = names.len().to_i64() - setup.keep
+    for i in 0..std.num.max(extra, 0).to_u64() { std.sys.Fs.remove("${setup.folder}/${names[i]}")? }
+}
+
+/// Where the copy is until it is whole.
+fn Setup.unfinished(s: Setup) -> str { if s.folder.is_empty() { "${s.data}$UNFINISHED" } else { "${s.folder}/${stem_of(s.data)}$UNFINISHED" } }
+
+/// One backup, to all places. What went well is kept, also if another place failed.
+fn back_up(setup: Setup, at: i64) -> hematoma.core.BackupRow needs { std.sys.Fs, std.sys.Clock, http.Client, Surroundings } {
+    let row = hematoma.core.BackupRow { at, name: backup_name(setup.data, at), size: 0, place: "", error: .None }
+    let copy = setup.unfinished()
+    try { make_copy(setup.data, copy)? } catch {
+        NoBackup { why } => {
+            row.error = .Some(why)
+            let _ = try remove_unfinished(copy)
+            return row
+        },
+    }
+    row.size = file_size(copy).to_i64()
+    let places: Vec<str> = []
+    let file = copy.clone()
+    if !setup.folder.is_empty() {
+        let whole = "${setup.folder}/${row.name}"
+        try {
+            std.sys.Fs.rename(copy, whole)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(setup.folder))?
+            file = whole
+            places.push("folder")
+            delete_old_files(setup)?
+        } catch { std.sys.IoError { kind, .. } => { row.error = .Some("The folder ${setup.folder} can't be written: $kind") } }
+    }
+    if setup.s3 is .Some(s3) {
+        let (sent, why) = to_s3(s3, row.name, file)
+        if sent { places.push("s3") } else { row.error = .Some(why) }
+        if setup.folder.is_empty() { let _ = try remove_unfinished(copy) }
+    }
+    row.place = std.text.join(places, ", ")
+    row
+}
+
+/// Sends the last copy to S3 if it lies in the folder and only that failed.
+fn upload_again(setup: Setup, at: i64) -> Option<hematoma.core.BackupRow> needs { sql.Db, std.sys.Fs, std.sys.Clock, http.Client, Surroundings } {
+    let .Some(s3) = setup.s3 else { return .None }
+    let last = hematoma.core.list_backups(1) ?? return .None
+    if last.is_empty() || last[0].error.is_none() || last[0].place != "folder" || setup.folder.is_empty() { return .None }
+    let file = "${setup.folder}/${last[0].name}"
+    if !(std.sys.Fs.exists(file) ?? false) { return .None }
+    let row = hematoma.core.BackupRow { at, name: last[0].name.clone(), size: last[0].size, place: "folder", error: .None }
+    let (sent, why) = to_s3(s3, row.name, file)
+    if sent { row.place = "folder, s3" } else { row.error = .Some(why) }
+    .Some(row)
+}
+
+/// Whether it got there, and why not.
+fn to_s3(s3: S3, name: str, file: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, http.Client, Surroundings } {
+    try {
+        let from = std.sys.Fs.open(file, .Read)?
+        defer { std.sys.Fs.close_quiet(move from) }
+        s3.put_file(name, from)?
+        (true, "")
+    } catch {
+        S3Error { why, .. } => (false, "The copy did not reach ${s3.host}: $why"),
+        std.sys.IoError { kind, .. } => (false, "The copy could not be read: $kind"),
+    }
+}
+
+/// The ones in S3 are known from the table, because listing a bucket needs more rights than most keys have.
+fn delete_old_uploads(setup: Setup) needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.Client, Surroundings } fails { sql.Error } {
+    let .Some(s3) = setup.s3 else { return }
+    for name in hematoma.core.old_uploads(setup.keep)? {
+        try { s3.remove(name)? } catch {
+            S3Error { why, .. } => {
+                std.sys.Stdio.eprintln("Could not delete the old backup $name from ${s3.host}: $why")
+                return
+            },
+        }
+        hematoma.core.upload_deleted(name)?
+    }
+}
+
+/// After one that failed.
+const AFTER_FAILURE_MS: i64 = 3_600_000
+
+/// When the next one is due.
+fn next_backup(setup: Setup, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let last = hematoma.core.list_backups(1)?
+    if last.is_empty() { return now }
+    // A clock that was set back must not stop the backups.
+    std.num.min(last[0].at, now) + if last[0].error.is_some() { std.num.min(AFTER_FAILURE_MS, setup.every) } else { setup.every }
+}
+
+fn backup_loop(wires: Wires, setup: Setup) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, Disk } {
+    if !setup.backs_up() { return }
+    provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), RealSurroundings(wires) } {
+        if (try remove_unfinished(setup.unfinished())).is_err() { std.sys.Stdio.eprintln("Could not remove ${setup.unfinished()}, which a backup left that was cut off") }
+        // Also if it could not be noted.
+        let tried = std.i64.MIN
+        while !wires.backups.is_closed() {
+            let now = now_ms()
+            let due = std.num.max(next_backup(setup, now) ?? now + 60_000, tried.saturating_add(std.num.min(AFTER_FAILURE_MS, setup.every)))
+            let asked = false
+            if due > now {
+                match wires.backups.recv_timeout(std.num.min(due - now, 3_600_000).to_u64() * 1_000_000) {
+                    .Err(.Timeout) => continue,
+                    .Err(.Closed) => return,
+                    .Ok(_) => { asked = true },
+                }
+            }
+            wires.pulse.copying.store(true, .Release)
+            tried = now_ms()
+            // A copy that only did not get to S3 goes there now. New ones each hour would push the older ones out of the folder.
+            let row = if asked { back_up(setup, tried) } else { upload_again(setup, tried) ?? back_up(setup, tried) }
+            if row.error is .Some(why) { std.sys.Stdio.eprintln("Backup failed. $why") }
+            // A stop is no failure, and the next start makes it.
+            if !wires.backups.is_closed() {
+                hematoma.core.add_backup(row) catch { e => std.sys.Stdio.eprintln("Could not note the backup: $e") }
+                if row.error.is_none() { delete_old_uploads(setup) catch { e => std.sys.Stdio.eprintln("Could not read the old backups: $e") } }
+            }
+            wires.pulse.copying.store(false, .Release)
+        }
+    }
+}

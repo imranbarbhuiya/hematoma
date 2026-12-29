@@ -2,16 +2,24 @@ namespace hematoma.app
 
 const USAGE: str = """
     hematoma [--data FILE] [--address IPV4] [--port PORT] [--keep DAYS] [--limit N]
+             [--backups FOLDER] [--backup-keep N]
     hematoma --compact [--data FILE]
     hematoma --version
 
     Keeps every error in one file. FILE is ./hematoma.db, and the server listens on 127.0.0.1:7718.
-    Set HEMATOMA_PASSWORD, of at least 12 characters, to listen on another address.
+    Set HEMATOMA_PASSWORD, of at least 12 characters, to listen on another address. Whoever has it is an owner, and
+    can invite others, who get accounts of their own.
 
     --keep     Deletes errors that are older. Without it they stay until you delete them.
     --limit    Keeps at most N errors of one issue in an hour, and only counts the rest. It is
                ${hematoma.core.LIMIT} without this. 0 keeps all.
+    --backups  Puts a checked copy of the database into FOLDER once a day, while the server runs. A copy is a
+               database like any other: to go back, stop the server and start it with a copy as FILE.
+    --backup-keep  How many copies stay. It is 7 without this.
     --compact  Makes the file smaller after a lot was deleted. The server has to be stopped.
+
+    HEMATOMA_S3_URL, like https://ENDPOINT/BUCKET/FOLDER, sends the copies to storage that speaks S3 as well, with
+    AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION, which is us-east-1 without this.
 
     With a command, it asks a server that runs already:
 
@@ -28,6 +36,9 @@ const USAGE: str = """
                 again. --in says where the fix is: a release, "next" if it is not released yet, or "now"
                 if any new error should open it again.
     ignore      Takes an issue out of the list, for a time like 2h or 3d, or until N more errors.
+    assign      Says who takes care of an issue: a name, "me" for the person whose token this is, or "nobody".
+    link        Where the work on an issue goes on, such as its issue or pull request on GitHub.
+    status      What the server says about itself: warnings, the last backup, and the size of the database.
     release     Tells the server about a release when you deploy it. The Sentry SDKs that send sessions,
                 and uploads of source maps, do that by themselves.
     upload-key  Prints what a build needs to upload source maps.
@@ -46,6 +57,8 @@ struct Options {
     /// In milliseconds, or 0 for ever.
     keep: i64 = 0
     limit: i64 = hematoma.core.LIMIT
+    backups: str = ""
+    backup_keep: i64 = 7
     task: Task = .Serve
 }
 
@@ -73,11 +86,17 @@ fn read_options(args: Vec<str>) -> Options fails { Stop } {
             i += 1
             continue
         }
-        if name != "--data" && name != "--address" && name != "--port" && name != "--keep" && name != "--limit" { fail Stop { why: "There is no option $name. Try --help" } }
+        if name != "--data" && name != "--address" && name != "--port" && name != "--keep" && name != "--limit" && name != "--backups" && name != "--backup-keep" { fail Stop { why: "There is no option $name. Try --help" } }
         let .Some(value) = args.get_cloned(i + 1) else { fail Stop { why: "$name needs a value" } }
         match name {
             "--data" => { options.data = value },
             "--address" => { options.address = value },
+            "--backups" => { options.backups = if value.len() > 1 && value.ends_with("/") { value[..value.len() - 1].clone() } else { value } },
+            "--backup-keep" => {
+                let n = std.num.parse_u64(value) ?? 0
+                if n == 0 || n > 1_000 { fail Stop { why: "--backup-keep needs a number of copies, from 1 to 1000" } }
+                options.backup_keep = n.to_i64()
+            },
             "--keep" => {
                 let days = std.num.parse_u64(value) ?? 0
                 if days == 0 || days > 36_500 { fail Stop { why: "--keep needs a number of days, from 1 to 36500" } }
@@ -98,7 +117,7 @@ fn read_options(args: Vec<str>) -> Options fails { Stop } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk } {
         std.sys.Process.ignore_sigpipe()
         try {
             let args = std.os.args()
@@ -119,11 +138,15 @@ pub fn main() -> u8 {
     }
 }
 
-fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks } fails { Stop, hematoma.core.WrongFormat, std.sys.IoError, sql.Error } {
+fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks, Disk } fails { Stop, hematoma.core.WrongFormat, std.sys.IoError, sql.Error } {
     let address = std.sys.Ipv4Addr.parse(options.address) ?? fail Stop { why: "${options.address} is not an IPv4 address" }
     let serves = options.task is .Serve
     if serves && password.is_empty() && address.bits() != http.LOOPBACK { fail Stop { why: "Set HEMATOMA_PASSWORD to listen on an address that others can reach" } }
     if serves && !password.is_empty() && password.len() < SHORTEST_PASSWORD { fail Stop { why: "HEMATOMA_PASSWORD needs at least $SHORTEST_PASSWORD characters" } }
+    let setup = Setup { data: options.data.clone(), folder: options.backups.clone(), keep: options.backup_keep, github: env("HEMATOMA_TEST_GITHUB_API"), s3: read_s3(env("HEMATOMA_S3_URL"), env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY"), env("AWS_REGION"))? }
+    if serves && !setup.folder.is_empty() && !std.sys.Fs.exists(setup.folder)? { std.sys.Fs.create_dir_mode(setup.folder, 0o700) ?? fail Stop { why: "The folder ${setup.folder} for backups can't be made" } }
     if !serves && !std.sys.Fs.exists(options.data)? { fail Stop { why: "There is no file ${options.data}" } }
     // SQLite locks single writes. This lock keeps a second server off the same file.
     let lock = std.sys.Fs.open("${options.data}.lock", .ReadWriteCreateNoFollow)?
@@ -140,27 +163,20 @@ fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks 
         if serves {
             let access = Access { password: password.clone(), port: options.port, secret: hematoma.core.keep_secret(random)? }
             // What one listener can have waiting is more than the herald tells it at once.
-            provide { http.SseHub.Memory(.{ max_pending_per_conn: 512 }) } { serve(access, address.bits(), options.keep, options.limit)? }
+            provide { http.SseHub.Memory(.{ max_pending_per_conn: 512 }) } { serve(access, address.bits(), options.keep, options.limit, setup)? }
         } else { sql.exec_script("VACUUM")? }
         let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
     }
 }
 
-fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, http.SseHub, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+fn serve(access: Access, address: u32, keep: i64, limit: i64, setup: Setup) needs { sql.Db, http.SseHub, std.sys.Host, std.tasks.Tasks, Disk } fails { std.sys.IoError } {
     // Before any thread starts, so that all of them leave the signals to this one.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
-    let writes = std.sync.Channel.new<Write>(WAITING)
-    defer { writes.close_drain { move write => turn_back(move write) } }
-    let bell = std.sync.Channel.new<bool>(1)
-    defer bell.release()
-    let uploads = std.sync.Channel.new<bool>(1)
-    defer uploads.release()
-    let herald = std.sync.Channel.new<Ring>(4_096)
-    defer { herald.close_drain { move ring => leave(move ring) } }
+    let wires = Wires.new(now_ms())
+    defer { wires.release() }
     let door = std.sync.Mutex.new(Door.new()?)
     defer { let _ = door.into_inner() }
-    let held = std.sync.Atomic.new<u64>(0)
     let line = std.sync.Channel.new<Asked>(WAITING)
     defer { line.close_drain { move asked => turn_away(move asked) } }
     let jobs = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: WAITING, retry_after_secs: .Some(1) })
@@ -174,31 +190,40 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64) needs { sql.Db, ht
     std.sys.Stdio.eprintln("Hematoma is on http://${std.sys.Ipv4Addr.from_bits(address).text()}:${access.port}")
     if access.password.is_empty() { std.sys.Stdio.eprintln("There is no password. Set HEMATOMA_PASSWORD before you put a proxy in front of it") }
     scope {
-        let writer = fork { write_loop(writes, held, bell, uploads, herald, keep, limit) }
-        let courier = fork { courier_loop(bell) }
-        let maps = fork { maps_loop(uploads, keep) }
-        let speaker = fork { herald_loop(herald, handle) }
+        let writer = fork { write_loop(wires, keep, limit) }
+        let courier = fork { courier_loop(wires.alerts) }
+        let maps = fork { maps_loop(wires.uploads, keep) }
+        let speaker = fork { herald_loop(wires.herald, handle) }
+        let github = fork { provide { RealGithub(setup.github) } { github_loop(wires) } }
+        let guard = fork { guard_loop(wires, setup) }
+        let copier = fork { backup_loop(wires, setup) }
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..READERS {
-            let worker = fork { work_loop(line, writes, herald, held, access, door) }
+            let worker = fork { work_loop(line, wires, access, door, setup) }
             workers.push_linear(move worker)
         }
         // In this order when it stops: the server has drained, then the workers, then the last commit.
         defer {
             line.close()
             for worker in move workers { worker.join_ok() }
-            writes.close()
+            wires.writes.close()
             writer.join_ok()
-            herald.close()
+            wires.herald.close()
             speaker.join_ok()
-            bell.close()
-            uploads.close()
+            wires.alerts.close()
+            wires.uploads.close()
+            wires.github.close()
+            wires.backups.close()
+            wires.watch.close()
             maps.join_ok()
-            // Only the courier is left, and may wait for a slow receiver.
+            // The others may wait for a slow receiver.
             std.tasks.scope_token().cancel()
             courier.join_ok()
+            github.join_ok()
+            guard.join_ok()
+            copier.join_ok()
         }
-        provide { Routes(herald), Lane(jobs, line, handle), http.PipeLane.None, http.Ticker.None } {
+        provide { Routes(wires), Lane(jobs, line, handle), http.PipeLane.None, http.Ticker.None } {
             // A test compiles the routes, so they can't clash here.
             server.run_on_signals(signals) catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, conflict => { std.sys.Stdio.eprintln("$conflict") } }
         }

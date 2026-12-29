@@ -2,8 +2,8 @@ namespace hematoma.app
 
 test "no two routes are the same" {
     let b = http.RouterBuilder.new()
-    let herald = std.sync.Channel.new<Ring>(1)
-    defer { herald.close_drain { move ring => leave(move ring) } }
-    provide { Routes(herald) } { http.Exchange.routes(mut b)? }
+    let wires = Wires.new(0)
+    defer { wires.release() }
+    provide { Routes(wires) } { http.Exchange.routes(mut b)? }
     let _ = b.compile()?
 }

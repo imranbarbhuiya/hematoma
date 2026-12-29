@@ -1,0 +1,144 @@
+namespace hematoma.core
+
+// What is wrong with Hematoma itself, as long as it lasts, and the backups that were made.
+
+/// Trouble that comes and goes is told once in this time.
+const FLAPS: i64 = 24 * HOUR
+
+pub struct Trouble {
+    /// "disk", "writes", "refused", "limit", "alert" or "backup".
+    kind: str
+    /// Which one, if there can be several: a project or an alert.
+    about: i64 = 0
+    text: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct Warning {
+    kind: str
+    about: i64
+    text: str
+    since: i64
+}
+
+pub fn list_warnings() -> Vec<Warning> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT kind, about, text, since FROM warnings WHERE ended IS NULL ORDER BY id".query_as<Warning>()?
+}
+
+@derive(sql.Row, Copy)
+struct WarningRow {
+    id: i64
+    since: i64
+    ended: Option<i64>
+}
+
+@derive(sql.Row)
+struct Lasting {
+    id: i64
+    kind: str
+    about: i64
+}
+
+/// `found` is all there is now. What isn't in it any more is over. Whether there is something new to tell.
+pub fn keep_warnings(tx: sql.Tx, found: [Trouble], now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let news = false
+    for trouble in found {
+        let kind = trouble.kind
+        let about = trouble.about
+        let known = tx.query_opt<WarningRow>(sql"SELECT id, since, ended FROM warnings WHERE kind = $kind AND about = $about")?
+        if known is .Some(row) {
+            if row.ended.is_none() || now - row.since < FLAPS {
+                let _ = tx.exec(sql"UPDATE warnings SET text = ${trouble.text}, ended = NULL WHERE id = ${row.id}")?
+                continue
+            }
+            let _ = tx.exec(sql"DELETE FROM warnings WHERE id = ${row.id}")?
+        }
+        let _ = tx.exec(sql"INSERT INTO warnings(kind, about, text, since) VALUES($kind, $about, ${trouble.text}, $now)")?
+        news = true
+    }
+    for row in tx.query_as<Lasting>(sql"SELECT id, kind, about FROM warnings WHERE ended IS NULL")? {
+        let lasts = false
+        for trouble in found { if trouble.kind == row.kind && trouble.about == row.about { lasts = true } }
+        if !lasts { let _ = tx.exec(sql"UPDATE warnings SET ended = $now WHERE id = ${row.id}")? }
+    }
+    news
+}
+
+/// Whether there is anything to write, so that a quiet server doesn't write every minute.
+pub fn differs(found: [Trouble]) -> bool needs { sql.Db } fails { sql.Error } {
+    let known = list_warnings()?
+    if known.len() != found.len() { return true }
+    for trouble in found {
+        let same = false
+        for warning in known { if warning.kind == trouble.kind && warning.about == trouble.about && warning.text == trouble.text { same = true } }
+        if !same { return true }
+    }
+    false
+}
+
+@derive(sql.Row, Copy)
+pub struct Failing {
+    id: i64
+    project: i64
+}
+
+/// Alerts that have failed for more than an hour. The pauses between the tries add up to that.
+pub fn failing_alerts() -> Vec<Failing> needs { sql.Db } fails { sql.Error } { sql"SELECT id, project FROM alerts WHERE tries >= 7 ORDER BY id LIMIT 20".query_as<Failing>()? }
+
+/// Whether the database takes a change at all.
+pub fn try_to_write() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx => { let _ = tx.exec(sql"UPDATE secret SET value = value WHERE id = 1")? } }?
+}
+
+pub fn open_issues() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM issues WHERE home = id AND resolved IS NULL AND ignored IS NULL".scalar<i64>()? }
+
+pub fn unsent_alerts() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(DISTINCT alert) FROM notices".scalar<i64>()? }
+
+/// Where the owners hear of trouble with the server.
+@derive(sql.Row)
+pub struct Receiver {
+    url: str
+    home: str
+}
+
+pub fn receivers() -> Vec<Receiver> needs { sql.Db } fails { sql.Error } { sql"SELECT url, home FROM alerts WHERE project = 0 AND by_agent = 0 ORDER BY id".query_as<Receiver>()? }
+
+// Backups
+
+@derive(sql.Row, std.Json)
+pub struct BackupRow {
+    at: i64
+    name: str
+    size: i64
+    /// "folder", "s3" or both.
+    place: str
+    error: Option<str>
+}
+
+pub fn list_backups(most: i64 = 10) -> Vec<BackupRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT at, name, size, place, error FROM backups ORDER BY id DESC LIMIT $most".query_as<BackupRow>()?
+}
+
+pub fn last_good_backup() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT at FROM backups WHERE error IS NULL ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
+}
+
+pub fn add_backup(row: BackupRow) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx =>
+        let _ = tx.exec(sql"INSERT INTO backups(at, name, size, place, error) VALUES(${row.at}, ${row.name}, ${row.size}, ${row.place}, ${row.error})")?
+        // The bad ones only tell what went wrong lately.
+        let old = tx.scalar<i64>(sql"SELECT MAX(id) FROM backups")? - 50
+        let _ = tx.exec(sql"DELETE FROM backups WHERE place = '' AND id <= $old")?
+    }?
+}
+
+/// Names in S3 beyond the `keep` latest ones.
+pub fn old_uploads(keep: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let names: Vec<str> = []
+    for row in sql"SELECT at, name, size, place, error FROM backups WHERE place IN ('s3', 'folder, s3') ORDER BY id DESC LIMIT 100 OFFSET $keep".query_as<BackupRow>()? { names.push(row.name.clone()) }
+    names
+}
+
+pub fn upload_deleted(name: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx: sql.Tx => { let _ = tx.exec(sql"DELETE FROM backups WHERE name = $name")? } }?
+}

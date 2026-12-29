@@ -72,42 +72,54 @@ fn turn_away(move asked: Asked) {
 
 fn busy() -> http.Response { refused(503, "The server is busy").with_header("Retry-After", "1") }
 
-fn work_loop(line: std.sync.Channel<Asked>, writes: std.sync.Channel<Write>, herald: std.sync.Channel<Ring>, held: std.sync.Atomic<u64>, access: Access, door: std.sync.Mutex<Door>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn work_loop(line: std.sync.Channel<Asked>, wires: Wires, access: Access, door: std.sync.Mutex<Door>, setup: Setup) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let places = hematoma.core.Places.new()
     while true {
         let asked = line.recv() catch { std.sync.ChannelClosed {} => return }
         let Asked { route, req, job } = move asked
-        let next = answer(access, door, mut places, route, req) catch {
+        let next = answer(access, door, mut places, wires, setup, route, req) catch {
             hematoma.core.Damaged {} => .Reply(refused(500, "The stored error is damaged")),
             e => {
                 std.sys.Stdio.eprintln("Could not read the database: $e")
                 .Reply(refused(503, "The database can't be read"))
             },
         }
-        // A change is one, whoever asked for it.
-        let next = match move next {
-            .Tool { call, change } => {
-                job.call = move call
-                Next.Change(move change)
+        let act = match move next {
+            .Reply(response) => {
+                job.answer(move response)
+                continue
             },
-            other => move other,
-        }
-        match move next {
-            .Reply(response) => job.answer(move response),
-            .Tool { .. } => job.answer(busy()),
-            .Wait(listener) => tell_herald(herald, .Join { listener, job }),
-            .Change(change) => {
-                let size = size_of(change)
-                if held.fetch_add(size, .AcqRel) + size > MOST_HELD {
-                    let _ = held.fetch_sub(size, .AcqRel)
-                    job.answer(busy())
-                    continue
+            .Wait(listener) => {
+                tell_herald(wires.herald, .Join { listener, job })
+                continue
+            },
+            .Github { issue, title, body, access: way, by } => {
+                if move wires.github.try_send(.Make { issue, title, body, access: way, by, job }) is .Err(back) {
+                    match move back { .Full(errand) | .Closed(errand) => abandon(move errand) }
                 }
-                match move writes.try_send(Write { change, job }) {
-                    .Ok(_) => (),
-                    .Err(back) => {
-                        let _ = held.fetch_sub(size, .AcqRel)
-                        match move back { .Full(write) | .Closed(write) => turn_back(move write) }
+                continue
+            },
+            .Change(change) => Act { by: hematoma.core.Caller.master(), change },
+            .Act { call, by, change } => {
+                job.call = move call
+                Act { by, change }
+            },
+        }
+        let size = size_of(act.change)
+        if wires.held.fetch_add(size, .AcqRel) + size > MOST_HELD {
+            let _ = wires.held.fetch_sub(size, .AcqRel)
+            if act.change is .Save { .. } { wires.pulse.turned_away(now_ms()) }
+            job.answer(busy())
+            continue
+        }
+        match move wires.writes.try_send(Write { act, job }) {
+            .Ok(_) => (),
+            .Err(back) => {
+                let _ = wires.held.fetch_sub(size, .AcqRel)
+                match move back {
+                    .Full(write) | .Closed(write) => {
+                        if write.act.change is .Save { .. } { wires.pulse.turned_away(now_ms()) }
+                        turn_back(move write)
                     },
                 }
             },

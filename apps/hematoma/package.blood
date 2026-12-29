@@ -3,9 +3,11 @@ Package {
     name: "hematoma.app"
     version: "0.3.0"
     entry: "hematoma.app.main"
+    ffi: Ffi { symbols: ["fstatvfs"] }
     deps: [
         Dep { name: "hematoma.core", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "brotli", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

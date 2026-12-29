@@ -5,7 +5,7 @@ fn news(title: str, message: str = "", why: i64 = hematoma.core.NEW) -> hematoma
 }
 
 fn message_to(url: str, move about: Vec<hematoma.core.News>, issues: i64 = 1) -> hematoma.core.Message {
-    hematoma.core.Message { alert: 1, url: url.clone(), home: "https://errors.example", trial: false, by_agent: false, news: about, issues, last: 1 }
+    hematoma.core.Message { alert: 1, url: url.clone(), home: "https://errors.example", trial: false, by_agent: false, news: about, issues, last: 1, warnings: [], warned: 0 }
 }
 
 test "a chat message can't be steered by an error" {
@@ -31,7 +31,7 @@ test "a long message is cut between issues, and says how many are missing" {
     for _ in 0..10 { many.push(news("é".repeat(400), "é".repeat(400))) }
     let text = chat_text(message_to("https://discord.com/x", move many, 500), "**", false)
     assert text.len() < 1_900
-    assert text.starts_with("**500 issues are new or came back**")
+    assert text.starts_with("**500 issues need a look**")
     let shown = (text.split("```").len() - 1) / 2
     assert shown >= 1 && text.ends_with("and ${500 - shown} more https://errors.example")
 }

@@ -1,0 +1,142 @@
+namespace hematoma.app
+
+// Signing in, and the accounts of people. An invitation is a link that works once. There is no mail server to set up:
+// whoever invites somebody sends it to them.
+
+@derive(std.Json)
+struct SignedOut {
+    error: str
+    /// Whether to ask for a name besides the password.
+    accounts: bool
+}
+
+fn signed_out() -> http.Response needs { sql.Db } fails { sql.Error } { http.Response.json(401, SignedOut { error: "Log in first", accounts: hematoma.core.has_accounts()? }) }
+
+fn with_session(move response: http.Response, req: http.Request, session: str) -> http.Response {
+    // Only the browser knows whether the proxy in front speaks TLS.
+    let secure = if (req.header("origin") ?? "").starts_with("https://") { "; Secure" } else { "" }
+    response.with_header("Set-Cookie", "hematoma=$session; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; SameSite=Strict$secure")
+}
+
+/// Without a name it is the password of the server.
+fn login(access: Access, door: std.sync.Mutex<Door>, req: http.Request) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !from_own_page(access, req) { return .Reply(refused(403, "Another site sent this")) }
+    let name = field(req, "name").trim().clone()
+    let given = field(req, "password")
+    if name.is_empty() {
+        return .Reply(match try_password(access, door, req, given) {
+            .Open => with_session(http.Response.no_content(), req, new_session(access, 0, std.bytes.of_str(access.password), now_ms())),
+            .Refused => refused(401, "That is not the password"),
+            .Later => too_often(),
+        })
+    }
+    if is_shut(door, req) || access.password.is_empty() { return .Reply(too_often()) }
+    let account = hematoma.core.account_named(name)?
+    // The same work for a name that nobody has, or the time would tell.
+    let right = if account is .Some(known) { is_password_of(known, given) } else {
+        let _ = password_hash(given, access.secret)
+        false
+    }
+    match knock(door, req, right) {
+        .Refused => return .Reply(refused(401, "The name or the password is wrong")),
+        .Later => return .Reply(too_often()),
+        .Open => (),
+    }
+    let .Some(known) = account else { return .Reply(refused(401, "The name or the password is wrong")) }
+    let answer = with_session(http.Response.no_content(), req, new_session(access, known.id, known.hash, now_ms()))
+    .Act { call: "", by: known.caller(), change: .SignIn(answer) }
+}
+
+fn too_often() -> http.Response { refused(429, "There were too many wrong passwords. Try again in ten minutes").with_header("Retry-After", "600") }
+
+const OLD_LINK: str = "This link was used, was replaced by a newer one, or is over. Whoever sent it can make a new one under People"
+
+/// Whom a link is for.
+fn who_is_invited(access: Access, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !from_own_page(access, req) { return refused(403, "Another site sent this") }
+    match hematoma.core.invited(field(req, "code"), now_ms())? {
+        .Some(person) => http.Response.json(200, person),
+        .None => refused(401, OLD_LINK),
+    }
+}
+
+fn join(access: Access, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !from_own_page(access, req) { return .Reply(refused(403, "Another site sent this")) }
+    let code = field(req, "code")
+    // Before the slow work, which would be free for everybody otherwise.
+    let .Some(person) = hematoma.core.invited(code, now_ms())? else { return .Reply(refused(401, OLD_LINK)) }
+    let password = field(req, "password")
+    if password.len() < SHORTEST_PASSWORD || password.len() > LONGEST_PASSWORD { return .Reply(refused(400, WRONG_LENGTH)) }
+    let salt = std.sys.Random.bytes(16) ?? return .Reply(busy())
+    let hash = password_hash(password, salt)
+    if hash.is_empty() { return .Reply(busy()) }
+    let answer = with_session(http.Response.no_content(), req, new_session(access, person.id, hash, now_ms()))
+    .Change(.Join { code, salt, hash, answer })
+}
+
+const LONGEST_PASSWORD: u64 = 1_000
+const WRONG_LENGTH: str = "A password has $SHORTEST_PASSWORD to $LONGEST_PASSWORD characters"
+
+fn change_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, caller: hematoma.core.Caller) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if caller.member == 0 { return .Reply(refused(409, "The password of the server is HEMATOMA_PASSWORD, which is set where it runs")) }
+    if is_shut(door, req) { return .Reply(too_often()) }
+    let .Some(account) = hematoma.core.account(caller.member)? else { return .Reply(missing()) }
+    match knock(door, req, is_password_of(account, field(req, "old"))) {
+        .Refused => return .Reply(refused(403, "That is not your password now")),
+        .Later => return .Reply(too_often()),
+        .Open => (),
+    }
+    let password = field(req, "new")
+    if password.len() < SHORTEST_PASSWORD || password.len() > LONGEST_PASSWORD { return .Reply(refused(400, WRONG_LENGTH)) }
+    let salt = std.sys.Random.bytes(16) ?? return .Reply(busy())
+    let hash = password_hash(password, salt)
+    if hash.is_empty() { return .Reply(busy()) }
+    let answer = with_session(http.Response.no_content(), req, new_session(access, account.id, hash, now_ms()))
+    .Change(.SetPassword { salt, hash, answer })
+}
+
+/// What an owner chose: all projects, or those of a list.
+fn access_in(req: http.Request) -> hematoma.core.Access {
+    let body = std.json.Cursor.new(req.body_bytes())
+    if body.bool_or("all", false) ?? false { return .All }
+    .Some(whole_numbers(body, "projects", 1_000))
+}
+
+/// At most one more than `most`, so that too many can be told.
+fn whole_numbers(body: std.json.Cursor, name: str, most: u64) -> Vec<i64> {
+    let found: Vec<i64> = []
+    if (body.opt_field(name) ?? .None) is .Some(list) {
+        let all = list
+        while (all.next_elem() ?? .None) is .Some(one) && found.len() <= most { found.push(one.as_i64() ?? 0) }
+    }
+    found
+}
+
+@derive(std.Json)
+struct Invitation {
+    id: i64
+    /// Goes after the address of the dashboard.
+    link: str
+    ends: i64
+}
+
+fn invitation(id: i64, code: str, now: i64) -> http.Response { http.Response.json(201, Invitation { id, link: "/#/join/$code", ends: now + hematoma.core.INVITE_MS }) }
+
+fn new_code() -> Option<str> needs { std.sys.Random } {
+    let random = std.sys.Random.bytes(24) ?? return .None
+    .Some("$INVITE${std.enc.hex_str(random)}")
+}
+
+/// Whom somebody means: "me", a name, an id, or nobody with "". None if there is no such person.
+fn person_meant(name: str, project: i64, caller: hematoma.core.Caller) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let wanted = name.trim()
+    if wanted.is_empty() || std.text.eq_ignore_ascii_case(wanted, "nobody") { return .Some(0) }
+    if std.text.eq_ignore_ascii_case(wanted, "me") { return if caller.member == 0 { .None } else { .Some(caller.member) } }
+    for person in hematoma.core.who_sees(project)? { if std.text.eq_ignore_ascii_case(person.name, wanted) || "${person.id}" == wanted { return .Some(person.id) } }
+    .None
+}
+
+fn nobody_like(name: str, caller: hematoma.core.Caller) -> str {
+    if std.text.eq_ignore_ascii_case(name.trim(), "me") && caller.member == 0 { return "The password of the server is nobody in particular. Make an account for yourself under People" }
+    "Nobody of this name sees this project"
+}

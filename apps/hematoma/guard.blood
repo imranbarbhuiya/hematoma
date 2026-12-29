@@ -1,0 +1,191 @@
+namespace hematoma.app
+
+// Looks after the server itself: once a minute it notes what is wrong, and the courier tells who gets alerts for all
+// projects. What it measures is what `/v1/status` and `/metrics` show.
+
+const LOOK_MS: i64 = 60_000
+const LOW_DISK: u64 = 1_073_741_824
+
+/// The disk of the database, and its size on it. Tests fill it.
+service Room {
+    fn size() -> u64
+    fn room() -> Option<DiskRoom>
+}
+
+layer RealRoom(data: str): Room needs { std.sys.Fs, Disk } {
+    fn size() -> u64 { file_size(data) + file_size("$data-wal") }
+    fn room() -> Option<DiskRoom> {
+        let file = std.sys.Fs.open(data, .Read) ?? return .None
+        defer { std.sys.Fs.close_quiet(move file) }
+        disk_room(file.borrow().raw_fd())
+    }
+}
+
+/// Less than 1 GiB or 5 %, whichever is smaller.
+fn is_low(room: DiskRoom) -> bool { room.free < std.num.min(LOW_DISK, room.total / 20) }
+
+fn guard_loop(wires: Wires, setup: Setup) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, Disk } {
+    provide { RealRoom(setup.data) } {
+        // Whether the receivers know that nothing can be written. The database can't remember it then.
+        let told = false
+        loop {
+            if wires.pulse.stuck.load(.Acquire) != 0 { probe(wires) }
+            let stuck = wires.pulse.stuck.load(.Acquire)
+            if stuck == 0 { told = false } else if !told { told = tell_stuck() }
+            look(wires, setup, now_ms()) catch { e => std.sys.Stdio.eprintln("Could not look after the server: $e") }
+            if move wires.watch.recv_timeout(LOOK_MS.to_u64() * 1_000_000) is .Err(.Closed) { return }
+        }
+    }
+}
+
+/// Finds out whether the database takes changes, also when nobody sends any.
+fn probe(wires: Wires) needs { sql.Db, std.sys.Clock } {
+    if (try hematoma.core.try_to_write()).is_ok() { wires.pulse.stuck.store(0, .Release) } else { let _ = wires.pulse.stuck.compare_exchange(0, now_ms(), .AcqRel, .Acquire) }
+}
+
+fn look(wires: Wires, setup: Setup, now: i64) needs { sql.Db, Room } fails { sql.Error } {
+    if Room.room() is .Some(room) {
+        wires.pulse.free.store(room.free, .Relaxed)
+        wires.pulse.total.store(room.total, .Relaxed)
+    }
+    wires.pulse.size.store(Room.size(), .Relaxed)
+    wires.pulse.open.store(hematoma.core.open_issues()?, .Relaxed)
+    let found = troubles(wires, setup, now)?
+    if wires.pulse.stuck.load(.Acquire) != 0 || !hematoma.core.differs(found)? { return }
+    if sql.tx_write({ mut tx: sql.Tx => hematoma.core.keep_warnings(tx, found, now)? })? { let _ = wires.alerts.try_send(true) }
+}
+
+const HOUR_MS: i64 = 3_600_000
+
+fn troubles(wires: Wires, setup: Setup, now: i64) -> Vec<hematoma.core.Trouble> needs { sql.Db, Room } fails { sql.Error } {
+    let found: Vec<hematoma.core.Trouble> = []
+    if Room.room() is .Some(room) && is_low(room) { found.push(hematoma.core.Trouble { kind: "disk", text: "The disk of the database is nearly full. ${gigabytes(room.free)} of ${gigabytes(room.total)} are left" }) }
+    let refused_at = wires.pulse.refused_at.load(.Relaxed)
+    if refused_at != 0 && now - refused_at < HOUR_MS { found.push(hematoma.core.Trouble { kind: "refused", text: "Errors were turned away, because more came than could be written. The SDKs don't send them again" }) }
+    for project in hematoma.core.list_projects(0)? {
+        let at = std.sync.Mutex.with(wires.limited, |mut all: Map<i64, i64>| -> i64 { all.get_cloned(project.id) ?? 0 })
+        if at != 0 && now - at < HOUR_MS { found.push(hematoma.core.Trouble { kind: "limit", about: project.id, text: "${project.name} sends so many errors of one kind that some are only counted" }) }
+    }
+    for alert in hematoma.core.failing_alerts()? { found.push(hematoma.core.Trouble { kind: "alert", about: alert.id, text: "An alert has not been delivered for more than an hour" }) }
+    if setup.backs_up() {
+        let last = hematoma.core.list_backups(1)?
+        let good = hematoma.core.last_good_backup()? ?? 0
+        if !last.is_empty() && last[0].error is .Some(why) { found.push(hematoma.core.Trouble { kind: "backup", text: "The last backup failed. $why" }) } else if !last.is_empty() && now - good > 2 * setup.every + HOUR_MS { found.push(hematoma.core.Trouble { kind: "backup", text: "The last good backup is more than ${2 * setup.every / HOUR_MS} hours old" }) }
+    }
+    found
+}
+
+fn gigabytes(bytes: u64) -> str {
+    let tenths = bytes * 10 / 1_073_741_824
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+const STUCK: str = "Nothing can be written to the database, so errors are turned away. The disk may be full"
+
+/// Sends it to the receivers right away, without a note in the database. Whether that is done.
+fn tell_stuck() -> bool needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let all = hematoma.core.receivers() catch {
+        e => {
+            std.sys.Stdio.eprintln("Could not read who to tell: $e")
+            return false
+        },
+    }
+    for receiver in all {
+        let warning = hematoma.core.Warning { kind: "writes", about: 0, text: STUCK, since: 0 }
+        let message = hematoma.core.Message { alert: 0, url: receiver.url.clone(), home: receiver.home.clone(), trial: false, by_agent: false, news: [], issues: 0, last: 0, warnings: [warning], warned: 0 }
+        if deliver(message) is .Some(why) { std.sys.Stdio.eprintln("Could not tell ${host_of(receiver.url)} that nothing can be written: $why") }
+    }
+    true
+}
+
+// What it shows
+
+@derive(std.Json)
+struct Status {
+    version: str
+    started: i64
+    database: Size
+    errors: Counts
+    warnings: Vec<hematoma.core.Warning>
+    backups: Backups
+}
+
+@derive(Copy, std.Json)
+struct Size {
+    size: u64
+    /// On its disk. None if the system can't say.
+    free: Option<u64>
+}
+
+/// Since the start.
+@derive(Copy, std.Json)
+struct Counts {
+    saved: u64
+    counted: u64
+    refused: u64
+}
+
+@derive(std.Json)
+struct Backups {
+    on: bool
+    to: Vec<str>
+    keep: i64
+    running: bool
+    last: Vec<hematoma.core.BackupRow>
+}
+
+fn status_now(wires: Wires, setup: Setup) -> Status needs { sql.Db } fails { sql.Error } {
+    let warnings = hematoma.core.list_warnings()?
+    let stuck = wires.pulse.stuck.load(.Acquire)
+    if stuck != 0 { warnings.push(hematoma.core.Warning { kind: "writes", about: 0, text: STUCK, since: stuck }) }
+    let total = wires.pulse.total.load(.Relaxed)
+    Status {
+        version: VERSION.clone(),
+        started: wires.pulse.started,
+        database: Size { size: wires.pulse.size.load(.Relaxed), free: if total == 0 { .None } else { .Some(wires.pulse.free.load(.Relaxed)) } },
+        errors: Counts { saved: wires.pulse.saved.load(.Relaxed), counted: wires.pulse.counted.load(.Relaxed), refused: wires.pulse.refused.load(.Relaxed) },
+        warnings,
+        backups: Backups { on: setup.backs_up(), to: setup.places(), keep: setup.keep, running: wires.pulse.copying.load(.Acquire), last: hematoma.core.list_backups()? },
+    }
+}
+
+/// For Prometheus. Nothing here reads a big table.
+fn metrics_now(wires: Wires, setup: Setup) -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    metric(mut out, "info", "gauge", "The version that runs.", [("{version=\"$VERSION\"}", "1")])
+    metric(mut out, "start_time_seconds", "gauge", "When the server started.", [("", seconds(wires.pulse.started))])
+    metric(mut out, "errors_total", "counter", "Errors that came in, by what became of them.", [("{result=\"saved\"}", "${wires.pulse.saved.load(.Relaxed)}"), ("{result=\"counted\"}", "${wires.pulse.counted.load(.Relaxed)}"), ("{result=\"refused\"}", "${wires.pulse.refused.load(.Relaxed)}")])
+    let answers: Vec<(str, str)> = []
+    for (class, count) in [(1u64, wires.pulse.answers_1.load(.Relaxed)), (2, wires.pulse.answers_2.load(.Relaxed)), (3, wires.pulse.answers_3.load(.Relaxed)), (4, wires.pulse.answers_4.load(.Relaxed)), (5, wires.pulse.answers_5.load(.Relaxed))] { answers.push(("{status=\"${class}xx\"}", "$count")) }
+    metric(mut out, "http_responses_total", "counter", "Answers by the class of their status.", answers)
+    metric(mut out, "commits_total", "counter", "Groups of changes that were written.", [("", "${wires.pulse.commits.load(.Relaxed)}")])
+    metric(mut out, "last_commit_seconds", "gauge", "How long the last one took.", [("", micro(wires.pulse.commit_us.load(.Relaxed)))])
+    metric(mut out, "writable", "gauge", "Whether the database takes changes.", [("", if wires.pulse.stuck.load(.Acquire) == 0 { "1" } else { "0" })])
+    metric(mut out, "waiting_bytes", "gauge", "Errors and uploads that wait for the disk.", [("", "${wires.held.load(.Relaxed)}")])
+    metric(mut out, "database_bytes", "gauge", "Size of the database.", [("", "${wires.pulse.size.load(.Relaxed)}")])
+    if wires.pulse.total.load(.Relaxed) != 0 { metric(mut out, "disk_free_bytes", "gauge", "Free space on its disk.", [("", "${wires.pulse.free.load(.Relaxed)}")]) }
+    metric(mut out, "open_issues", "gauge", "Issues that are neither resolved nor ignored.", [("", "${wires.pulse.open.load(.Relaxed)}")])
+    metric(mut out, "unsent_alerts", "gauge", "Alerts with something that is not delivered yet.", [("", "${hematoma.core.unsent_alerts()?}")])
+    if setup.backs_up() { metric(mut out, "last_backup_timestamp_seconds", "gauge", "The last good backup, or 0.", [("", seconds(hematoma.core.last_good_backup()? ?? 0))]) }
+    let warnings = hematoma.core.list_warnings()?
+    let kinds: Vec<(str, str)> = []
+    for kind in ["disk", "refused", "limit", "alert", "backup"] {
+        let n: u64 = 0
+        for warning in warnings { if warning.kind == kind { n += 1 } }
+        kinds.push(("{kind=\"$kind\"}", "$n"))
+    }
+    metric(mut out, "warnings", "gauge", "What is wrong now.", kinds)
+    out
+}
+
+fn metric(mut out: str, name: str, kind: str, what: str, values: [(str, str)]) {
+    out.push("# HELP hematoma_$name $what\n# TYPE hematoma_$name $kind\n")
+    for (labels, value) in values { out.push("hematoma_$name$labels $value\n") }
+}
+
+fn seconds(ms: i64) -> str { "${ms / 1_000}" }
+
+fn micro(us: u64) -> str {
+    let rest = "${1_000_000 + us % 1_000_000}"
+    "${us / 1_000_000}.${rest[1..]}"
+}

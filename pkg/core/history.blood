@@ -1,0 +1,124 @@
+namespace hematoma.core
+
+// What was done, by whom, and when. The same rows are the timeline of an issue and the log of the whole server.
+
+pub const LONGEST_COMMENT: u64 = 10_000
+const STEPS: i64 = 200
+
+/// What Hematoma did by itself.
+const ITSELF: i64 = -1
+
+fn itself() -> Caller { Caller { member: ITSELF, name: "", owner: false, agent: 0, agent_name: "" } }
+
+@derive(sql.Row, std.Json)
+pub struct Deed {
+    id: i64
+    at: i64
+    /// 0 for whoever had the password of the server, and -1 for Hematoma itself.
+    member: i64
+    /// The name they had then.
+    who: str
+    /// The agent that did it for them, or "".
+    agent: str
+    kind: str
+    /// Goes on after the name, as in "resolved this".
+    did: str
+    /// What a comment says.
+    text: str
+    issue: i64
+    project: i64
+}
+
+/// Who it was, in words.
+pub fn Deed.actor(e: Deed) -> str {
+    let person = if e.member == ITSELF { "Hematoma" } else if e.who.is_empty() { "the owner" } else { e.who.clone() }
+    if e.agent.is_empty() { person } else { "${e.agent} for $person" }
+}
+
+/// What an entry is about.
+@derive(Copy)
+pub enum About {
+    Server
+    Project(i64)
+    Issue(i64)
+}
+
+pub fn Caller.log(by: Caller, tx: sql.Tx, about: About, kind: str, did: str, text: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let issue: i64 = 0
+    let project: i64 = 0
+    match about {
+        .Server => (),
+        .Project(id) => { project = id },
+        .Issue(id) => {
+            let .Some(home) = home_of(tx, id)? else { return }
+            issue = home.id
+            project = home.project
+        },
+    }
+    let _ = tx.exec(sql"INSERT INTO history(at, member, who, agent, kind, did, text, issue, project) VALUES($now, ${by.member}, ${by.name}, ${by.agent_name}, $kind, $did, $text, $issue, $project)")?
+}
+
+fn kind_of(why: i64) -> str { match why { SPIKING => "spiking", WOKE => "woke", _ => "came_back" } }
+
+fn told_by(why: i64, release: str) -> str {
+    let from = if release.is_empty() { "" } else { " in $release" }
+    match why {
+        SPIKING => "saw many more errors than usual",
+        WOKE => "stopped ignoring this, because it still happens",
+        _ => "opened this again, because it came back$from",
+    }
+}
+
+/// The latest steps of an issue, the first first.
+pub fn timeline(issue: i64) -> Vec<Deed> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT id, at, member, who, agent, kind, did, text, issue, project FROM history WHERE issue IN (SELECT id FROM issues WHERE home = $issue) ORDER BY id DESC LIMIT $STEPS".query_as<Deed>()?
+    let steps: Vec<Deed> = []
+    for i in 0..all.len() { steps.push(all[all.len() - 1 - i].clone()) }
+    steps
+}
+
+@derive(std.Json)
+pub struct DeedPage {
+    entries: Vec<Deed>
+    more: bool
+}
+
+/// The latest first. What Hematoma did by itself is in the timelines.
+pub fn list_history(project: i64, before: i64) -> DeedPage needs { sql.Db } fails { sql.Error } {
+    let under = if before == 0 { std.i64.MAX } else { before }
+    let limit = PAGE + 1
+    let entries = sql"SELECT id, at, member, who, agent, kind, did, '' AS text, issue, project FROM history WHERE id < $under AND member != $ITSELF AND ($project = 0 OR project = $project) ORDER BY id DESC LIMIT $limit".query_as<Deed>()?
+    let more = entries.len() > PAGE.to_u64()
+    if more { entries.truncate(PAGE.to_u64()) }
+    DeedPage { entries, more }
+}
+
+@derive(sql.Row, Copy)
+struct CommentRow {
+    issue: i64
+    member: i64
+    project: i64
+}
+
+/// Whether it was one of theirs. An owner can remove the comments of others too.
+pub fn delete_comment(tx: sql.Tx, by: Caller, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(comment) = tx.query_opt<CommentRow>(sql"SELECT issue, member, project FROM history WHERE id = $id AND kind = 'comment'")? else { return false }
+    if comment.member != by.member && !by.owner { return false }
+    if by.member != 0 && tx.scalar_opt<i64>(sql"SELECT 1 FROM grants WHERE member = ${by.member} AND project IN (0, ${comment.project}) LIMIT 1")?.is_none() { return false }
+    tx.exec(sql"UPDATE history SET kind = 'comment_removed', did = 'wrote a comment that was removed', text = '' WHERE id = $id")? == 1
+}
+
+/// What people wrote about an issue goes with it. That somebody deleted it stays.
+fn forget_history(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM history WHERE issue = $issue AND kind != 'deleted'")?
+}
+
+// Links to where the work goes on
+
+/// "" removes it. Whether there is such an issue.
+pub fn link_issue(tx: sql.Tx, issue: i64, link: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(home) = home_of(tx, issue)? else { return false }
+    let id = home.id
+    let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $id")?
+    tx.exec(sql"UPDATE issues SET link = $link WHERE id = $id")? == 1
+}

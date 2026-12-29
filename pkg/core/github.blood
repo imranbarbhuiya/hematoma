@@ -1,0 +1,89 @@
+namespace hematoma.core
+
+// Issues that have a counterpart on GitHub. What there is to change over there waits in `chores`, so that a restart
+// or an hour without GitHub loses nothing.
+
+const GITHUB: str = "https://github.com/"
+
+/// The issue on GitHub that a link leads to.
+pub struct GithubIssue {
+    /// "owner/name"
+    repo: str
+    number: i64
+}
+
+pub fn github_issue(link: str) -> Option<GithubIssue> {
+    if !link.starts_with(GITHUB) { return .None }
+    let rest = link[GITHUB.len()..].clone()
+    let parts = rest.split("/")
+    if parts.len() != 4 || parts[2] != "issues" { return .None }
+    let number = std.num.parse_i64(parts[3]) ?? return .None
+    if number <= 0 { return .None }
+    .Some(GithubIssue { repo: "${parts[0]}/${parts[1]}", number })
+}
+
+/// Remembers to open or close it there, if it has a counterpart in the repository of its project, and a token for that.
+fn ask_github(tx: sql.Tx, issue: i64, open: bool, now: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = tx.query_opt<LinkRow>(sql"SELECT i.link, p.repo FROM issues i JOIN projects p ON p.id = i.project WHERE i.id = $issue AND i.link != '' AND p.github IS NOT NULL AND p.github_sync = 1")? else { return }
+    let .Some(there) = github_issue(row.link) else { return }
+    if !std.text.eq_ignore_ascii_case(there.repo, row.repo) { return }
+    let opens: i64 = if open { 1 } else { 0 }
+    let _ = tx.exec(sql"INSERT OR REPLACE INTO chores(issue, open, tries, next) VALUES($issue, $opens, 0, $now)")?
+}
+
+@derive(sql.Row)
+struct LinkRow {
+    link: str
+    repo: str
+}
+
+@derive(sql.Row)
+pub struct Chore {
+    issue: i64
+    open: i64
+    tries: i64
+    next: i64
+    link: str
+    token: str
+}
+
+/// The next one that is due, or that will be.
+pub fn next_chore() -> Option<Chore> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT c.issue, c.open, c.tries, c.next, i.link, COALESCE(p.github, '') AS token FROM chores c JOIN issues i ON i.id = c.issue JOIN projects p ON p.id = i.project ORDER BY c.next, c.issue LIMIT 1".query_opt<Chore>()?
+}
+
+/// Takes it off the list, unless somebody changed their mind meanwhile. `why` is empty if it worked.
+pub fn chore_done(chore: Chore, why: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let issue = chore.issue
+    sql.tx_write { mut tx: sql.Tx =>
+        if tx.exec(sql"DELETE FROM chores WHERE issue = $issue AND open = ${chore.open} AND tries = ${chore.tries}")? == 0 { return }
+        let what = if chore.open == 1 { "opened" } else { "closed" }
+        if why.is_empty() { itself().log(tx, .Issue(issue), "github", "$what it on GitHub too", "", now)? } else { itself().log(tx, .Issue(issue), "github", "could not change it on GitHub: $why", "", now)? }
+    }?
+}
+
+pub fn chore_later(chore: Chore, next: i64) needs { sql.Db } fails { sql.Error } {
+    let issue = chore.issue
+    sql.tx_write { mut tx: sql.Tx => { let _ = tx.exec(sql"UPDATE chores SET tries = tries + 1, next = $next WHERE issue = $issue AND open = ${chore.open} AND tries = ${chore.tries}")? } }?
+}
+
+@derive(sql.Row)
+pub struct GithubAccess {
+    repo: str
+    token: str
+}
+
+/// What it takes to make an issue there. None without a repository or a token.
+pub fn github_access(project: i64) -> Option<GithubAccess> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT repo, github AS token FROM projects WHERE id = $project AND repo != '' AND github IS NOT NULL".query_opt<GithubAccess>()?
+}
+
+/// `token` is None to keep the one there is, and "" to remove it. Whether there is such a project.
+pub fn set_github(tx: sql.Tx, project: i64, token: Option<str>, sync: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    let both: i64 = if sync { 1 } else { 0 }
+    if token is .Some(new) {
+        let kept: Option<str> = if new.is_empty() { .None } else { .Some(new.clone()) }
+        let _ = tx.exec(sql"UPDATE projects SET github = $kept WHERE id = $project")?
+    }
+    tx.exec(sql"UPDATE projects SET github_sync = $both WHERE id = $project")? == 1
+}

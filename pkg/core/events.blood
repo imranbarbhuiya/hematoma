@@ -32,6 +32,8 @@ pub fn Event.known_level(event: Event) -> str {
 /// Zero means any.
 @derive(Copy)
 pub struct EventFilter {
+    /// Only what this member sees at that moment.
+    scope: i64
     project: i64 = 0
     issue: i64 = 0
     kind: EventKind = .Any
@@ -52,11 +54,12 @@ fn add_event(tx: sql.Tx, issue: i64, why: i64, now: i64) needs { sql.Db } fails 
 
 /// The next ones after this one, the first first.
 pub fn events_after(filter: EventFilter, after: i64, most: i64 = EVENTS) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    let scope = filter.scope
     let project = filter.project
     let issue = filter.issue
     let (kind, other): (i64, i64) = match filter.kind { .Any => (-1, -1), .New => (NEW, NEW), .CameBack => (CAME_BACK, WOKE), .Spiking => (SPIKING, SPIKING) }
     let limit = std.num.clamp(most, 1, EVENTS)
-    sql"SELECT e.id, e.at, i.home AS issue, e.came_back AS why, p.name AS project, i.title, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR i.home = $issue) AND ($kind = -1 OR e.came_back IN ($kind, $other)) ORDER BY e.id LIMIT $limit"
+    sql"SELECT e.id, e.at, i.home AS issue, e.came_back AS why, p.name AS project, i.title, i.level FROM events e JOIN issues i ON i.id = e.issue JOIN projects p ON p.id = i.project WHERE e.id > $after AND ($scope = 0 OR 0 IN (SELECT project FROM grants WHERE member = $scope) OR i.project IN (SELECT project FROM grants WHERE member = $scope)) AND ($project = 0 OR i.project = $project) AND ($issue = 0 OR i.home = $issue) AND ($kind = -1 OR e.came_back IN ($kind, $other)) ORDER BY e.id LIMIT $limit"
         .query_as<Event>()?
 }
 

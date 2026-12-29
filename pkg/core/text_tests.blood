@@ -1,9 +1,9 @@
 namespace hematoma.core
 
-const SHOWN: Issue = Issue { id: 3, project: 1, title: "TypeError", message: "x is null", place: "total in cart.ts", level: "error", first_seen: 0, last_seen: 86_400_000, count: 2, skipped: 0, resolved: .None, fixed: 0, fixed_in: .None, came_back: .None, ignored: .None, ignored_until: .None, ignored_count: .None, spiked: .None, merged: 0 }
+const SHOWN: Issue = Issue { id: 3, project: 1, title: "TypeError", message: "x is null", place: "total in cart.ts", level: "error", first_seen: 0, last_seen: 86_400_000, count: 2, skipped: 0, resolved: .None, fixed: 0, fixed_in: .None, came_back: .None, ignored: .None, ignored_until: .None, ignored_count: .None, spiked: .None, merged: 0, assignee: .None, assigned_to: .None, link: "" }
 const INFO: ErrorInfo = ErrorInfo { id: 9, issue: 3, project: 1, at: 86_400_000, newer: .None, older: .Some(4) }
 
-fn shown(error: str) -> str { error_text(SHOWN, "shop", .Some(INFO), std.bytes.of_str(error)) }
+fn shown(error: str) -> str { error_text(SHOWN, [], "shop", .Some(INFO), std.bytes.of_str(error)) }
 
 test "the text begins where it happened, and leaves the person out" {
     let text = shown(r#"{"release":"shop@1","environment":"live","user":{"email":"kim@example.com"},"tags":{"region":"eu","user.email":"kim@example.com"},
@@ -44,7 +44,7 @@ test "the text begins where it happened, and leaves the person out" {
 }
 
 test "text of odd and of huge errors" {
-    assert error_text(SHOWN, "shop", .None, []).ends_with("None of its errors is kept any more.\n")
+    assert error_text(SHOWN, [], "shop", .None, []).ends_with("None of its errors is kept any more.\n")
     for odd in ["", "[]", "{", r#"{"exception":5,"tags":[1,["a"]],"breadcrumbs":{"values":[7]}}"#, r#"{"exception":[{"stacktrace":{"frames":[{"lineno":"x","context_line":5,"pre_context":{}}]}}]}"#] { assert shown(odd).starts_with("TypeError: x is null\n") }
     let deep = r#"{"function":"f","filename":"a.js"},"#.repeat(5_000)
     let text = shown(r#"{"exception":[{"type":"E","stacktrace":{"frames":[DEEP{"function":"g"}]}}]}"#.replace("DEEP", deep))
@@ -61,4 +61,12 @@ test "what a terminal obeys, or what hides, is left out" {
         assert visible("${odd}b") == "ab"
     }
     assert !shown(r#"{"release":"a\u001b[31m"}"#).contains("\x1b")
+}
+
+test "what people did comes before the error" {
+    let steps: Vec<Deed> = []
+    for n in 0..22i64 { steps.push(Deed { id: n, at: 0, member: 3, who: "Kim", agent: if n == 21 { "Claude Code" } else { "" }, kind: if n == 21 { "comment" } else { "assigned" }, did: "took this on", text: if n == 21 { "It is null.\nSee cart.ts" } else { "" }, issue: 3, project: 1 }) }
+    let text = error_text(Issue { assigned_to: .Some("Kim"), link: "https://a.example/1", ..SHOWN }, steps, "shop", .None, [])
+    assert text.contains("Assigned to Kim\nLink: https://a.example/1\n\nWhat was done about it:\n  … 2 steps before\n  1970-01-01T00:00:00Z Kim took this on\n")
+    assert text.contains("\n  1970-01-01T00:00:00Z Claude Code for Kim: It is null.\n    See cart.ts\n")
 }

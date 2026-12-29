@@ -1,6 +1,6 @@
 namespace hematoma.core
 
-fn resolve(fix: Fix, now: i64, issue: i64 = 1) -> str needs { sql.Db } fails { sql.Error } { sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, issue, fix, now)? })? ?? "" }
+fn resolve(fix: Fix, now: i64, issue: i64 = 1) -> str needs { sql.Db } fails { sql.Error } { if sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, issue, fix, now)? })? is .Some(done) { done.note() } else { "" } }
 
 fn announce(mut w: Writer, release: str, now: i64) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => w.see_release(tx, 1, release, "production", now)? })? }
 
@@ -103,11 +103,11 @@ test "an ignored issue is quiet until its time is over" {
         let _ = save(mut w, sample(1), 1)?
         assert ignore(100, 0, 2)? && count("notices")? == 0
         assert save(mut w, sample(2), 50)? == .Again && count("notices")? == 0
-        assert list_issues(.{ now: 50 })?.issues.is_empty() && list_issues(.{ state: .Ignored, now: 50 })?.issues.len() == 1
+        assert list_issues(.{ scope: 0, now: 50 })?.issues.is_empty() && list_issues(.{ scope: 0, state: .Ignored, now: 50 })?.issues.len() == 1
         // Then it is in the list again by itself, and the next error tells.
-        assert list_issues(.{ now: 100 })?.issues.len() == 1 && list_issues(.{ state: .Ignored, now: 100 })?.issues.is_empty()
+        assert list_issues(.{ scope: 0, now: 100 })?.issues.len() == 1 && list_issues(.{ scope: 0, state: .Ignored, now: 100 })?.issues.is_empty()
         assert save(mut w, sample(3), 100)? == .Woke && message(GATHER)?.news[0].why == WOKE
-        assert ids(EventFilter { kind: .CameBack })?.len() == 1
+        assert ids(EventFilter { scope: 0, kind: .CameBack })?.len() == 1
         assert save(mut w, sample(4), 101)? == .Again
         assert !ignore(0, 0, 1, 99)?
     }
@@ -122,7 +122,7 @@ test "or until there are so many more, or for good" {
         assert save(mut w, sample(10), 3)? == .Again && save(mut w, sample(11), 3)? == .Again && save(mut w, sample(12), 3)? == .Woke
         assert ignore(0, 0, 4)?
         for n in 20..200 { assert save(mut w, sample(n), 100 * DAYS)? == .Again }
-        assert sql.tx_write({ mut tx: sql.Tx => reopen_issue(tx, 1)? })? && list_issues(.{})?.issues.len() == 1
+        assert sql.tx_write({ mut tx: sql.Tx => reopen_issue(tx, 1, 5)? })? && list_issues(.{ scope: 0 })?.issues.len() == 1
         // It can't be both.
         assert ignore(0, 0, 5)? && !resolve(.Now, 6)?.is_empty() && read(1)?.issue.ignored.is_none()
         assert ignore(0, 0, 7)? && read(1)?.issue.resolved.is_none()
@@ -146,7 +146,7 @@ test "tells once a day when an issue has far more errors than usual" {
         for i in 0..400u64 { if save(mut w, sample(10_000 + i), 72 * HOUR)? == .Spiking { told.push(i + 1) } }
         // Also those that are only counted by then.
         assert told == [200]
-        assert read(1)?.issue.spiked == .Some(72 * HOUR) && ids(EventFilter { kind: .Spiking })?.len() == 1
+        assert read(1)?.issue.spiked == .Some(72 * HOUR) && ids(EventFilter { scope: 0, kind: .Spiking })?.len() == 1
         let news = message(GATHER)?.news[0].clone()
         assert news.why == NEW
         assert sql"DELETE FROM notices".exec()? == 1
@@ -187,9 +187,9 @@ test "merged issues are one, and can be split again" {
         let _ = save(mut w, sample(91), 1, 2)?
         assert merge([1, 4])? == 0 && merge([1, 99])? == 0 && merge([])? == 0
         assert merge([2, 1])? == 1 && merge([2, 3])? == 1 && merge([1, 2, 3])? == 1
-        let page = list_issues(.{ project: 1 })?
+        let page = list_issues(.{ scope: 0, project: 1 })?
         assert page.issues.len() == 1 && page.issues[0].count == 41 && page.issues[0].merged == 2 && page.issues[0].last_seen == 40 * HOUR && page.issues[0].first_seen == 0
-        assert list_issues(.{ words: "KeyError" })?.issues.len() == 1 && list_issues(.{ environment: "staging" })?.issues.len() == 1 && list_issues(.{ release: "1.1" })?.issues[0].id == 1
+        assert list_issues(.{ scope: 0, words: "KeyError" })?.issues.len() == 1 && list_issues(.{ scope: 0, environment: "staging" })?.issues.len() == 1 && list_issues(.{ scope: 0, release: "1.1" })?.issues[0].id == 1
         // Whichever of them is asked for, all answer as one.
         for id in [1i64, 2, 3] {
             let all = read(id)?
@@ -200,13 +200,13 @@ test "merged issues are one, and can be split again" {
             assert info.issue == 1 && info.newer == (if id == 41 { .None } else { .Some(id + 1) }) && info.older == (if id == 1 { .None } else { .Some(id - 1) })
             assert read_error(id)?.is_some()
         }
-        assert find_errors("90", 0)?.errors[0].issue == 1
+        assert find_errors("90", 0, 0)?.errors[0].issue == 1
         // One message for all, and events of all of them name the one that is left.
         assert message(0)?.issues == 1 && message(0)?.news[0].count == 41
-        for event in events_after(EventFilter { project: 1 }, 0)? { assert event.issue == 1 }
+        for event in events_after(EventFilter { scope: 0, project: 1 }, 0)? { assert event.issue == 1 }
         // The state is that of all, and so is a new error of any.
         let _ = resolve(.Now, 41 * HOUR, 2)?
-        assert list_issues(.{ project: 1 })?.issues.is_empty()
+        assert list_issues(.{ scope: 0, project: 1 })?.issues.is_empty()
         assert save(mut w, sample(95, "KeyError"), 42 * HOUR)? == .CameBack
         assert read(1)?.issue.resolved.is_none() && read(1)?.issue.last_seen == 42 * HOUR
         assert sql.tx_write({ mut tx: sql.Tx => split_issue(tx, 3)? && !split_issue(tx, 3)? && !split_issue(tx, 1)? })?
@@ -232,7 +232,7 @@ test "a merged issue goes with all its parts" {
         let w = Writer.new()
         for n in 0..40u64 { let _ = save(mut w, sample(n, if n % 2 == 0 { "TypeError" } else { "RangeError" }))? }
         assert merge([1, 2])? == 1 && sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 1)? })?
-        assert find_errors("5", 0)?.errors.is_empty()
+        assert find_errors("5", 0, 0)?.errors.is_empty()
         let _ = sweep(mut w)?
         assert_empty(ALL)?
     }

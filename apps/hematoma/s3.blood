@@ -1,0 +1,161 @@
+namespace hematoma.app
+
+// Puts files into storage that speaks the protocol of Amazon S3, and removes them. Requests are signed with version 4,
+// and the bucket is in the path, which every such storage understands.
+
+const S3_TIMEOUT_MS: u64 = 120_000
+const S3_TRIES: u64 = 4
+/// A file goes up in parts of this size, so that memory stays small.
+const PART: u64 = 8_388_608
+const MOST_PARTS: u64 = 9_000
+
+struct S3 {
+    /// "https://host"
+    origin: str
+    /// As it is in the Host header.
+    host: str
+    /// "/bucket" or "/bucket/prefix".
+    path: str
+    zone: str
+    id: str
+    secret: str
+}
+
+struct S3Error { why: str, again: bool = false }
+
+/// From the environment. None if there is no address, and the reason if something is wrong with it.
+fn read_s3(url: str, id: str, secret: str, zone: str) -> Option<S3> fails { Stop } {
+    if url.is_empty() { return .None }
+    let u = http.parse_url(url) ?? fail Stop { why: "HEMATOMA_S3_URL is not an address. It is written https://ENDPOINT/BUCKET or https://ENDPOINT/BUCKET/FOLDER" }
+    let path = u.target
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    if path.is_empty() || path.contains("?") { fail Stop { why: "HEMATOMA_S3_URL needs a bucket, as in https://ENDPOINT/BUCKET" } }
+    if id.is_empty() || secret.is_empty() { fail Stop { why: "HEMATOMA_S3_URL needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY too" } }
+    let tls = url.starts_with("https://")
+    let host = if u.port == (if tls { 443 } else { 80 }) { u.host.clone() } else { "${u.host}:${u.port}" }
+    .Some(S3 { origin: "${if tls { "https" } else { "http" }}://$host", host, path, zone: if zone.is_empty() { "us-east-1" } else { zone.clone() }, id: id.clone(), secret: secret.clone() })
+}
+
+/// "20261229T030000Z"
+fn stamp(at: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: at / 1_000 * 1_000_000_000 })
+    text.replace("-", "").replace(":", "")
+}
+
+/// Every byte that is not plain, as SigV4 wants it. "/" stays in a path.
+fn escaped(s: str, slash: bool) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || (b == '/' && !slash)
+        if plain { out.push(std.text.from_utf8_lossy([b])) } else {
+            out.push("%")
+            out.push(std.text.ascii_upper_str(std.enc.hex_str([b])))
+        }
+    }
+    out
+}
+
+/// The headers that sign a request. `query` is in the order of its names already, and escaped.
+fn S3.signed(s: S3, method: str, path: str, query: str, body: [u8], now: i64) -> Vec<(str, str)> {
+    let at = stamp(now)
+    let day = at[..8]
+    let hash = std.enc.hex_str(std.crypto.sha256(body))
+    let names = "host;x-amz-content-sha256;x-amz-date"
+    let canonical = "$method\n$path\n$query\nhost:${s.host}\nx-amz-content-sha256:$hash\nx-amz-date:$at\n\n$names\n$hash"
+    let scope = "$day/${s.zone}/s3/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$at\n$scope\n${std.enc.hex_str(std.crypto.sha256(canonical))}"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${s.secret}"), day)
+    for part in [s.zone.clone(), "s3", "aws4_request"] { key = std.crypto.hmac_sha256(key, part) }
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(key, to_sign))
+    [("x-amz-date", at.clone()), ("x-amz-content-sha256", hash), ("Authorization", "AWS4-HMAC-SHA256 Credential=${s.id}/$scope, SignedHeaders=$names, Signature=$signature")]
+}
+
+fn S3.send(s: S3, method: http.Method, name: str, query: str, body: Vec<u8>) -> http.ClientResponse needs { std.sys.Clock, http.Client } fails { S3Error } {
+    let path = escaped("${s.path}/$name", false)
+    let url = "${s.origin}$path${if query.is_empty() { "" } else { "?$query" }}"
+    let word = match method { .Put => "PUT", .Post => "POST", .Delete => "DELETE", _ => "GET" }
+    let request = http.ClientRequest.new(method, url)
+        .with_timeout(.{ connect_ms: 15_000, headers_ms: S3_TIMEOUT_MS, total_ms: S3_TIMEOUT_MS, idle_ms: S3_TIMEOUT_MS })
+        .with_max_response_bytes(1_048_576)
+    for (header, value) in s.signed(word, path, query, body, now_ms()) { request = (move request).with_header(header, value) ?? fail S3Error { why: "the keys have characters that no key has" } }
+    if method is .Put || method is .Post { request = (move request).with_bytes_body(body.clone()) }
+    let response = http.Client.execute(request) catch { e => fail S3Error { why: why_failed(e), again: true } }
+    if response.is_ok() { return response }
+    let said = std.text.from_utf8_lossy(response.body)
+    let code = harmless(between(said, "<Code>", "</Code>"), 60)
+    fail S3Error { why: "it answered ${response.status}${if code.is_empty() { "" } else { " $code" }}", again: response.status >= 500 || response.status == 429 || response.status == 408 }
+}
+
+fn between(s: str, from: str, to: str) -> str {
+    let start = (s.find(from) ?? return "") + from.len()
+    let end = s.find_from(to, start) ?? return ""
+    s[start..end].clone()
+}
+
+/// Tries again what may work the next time.
+fn S3.ask(s: S3, method: http.Method, name: str, query: str, body: Vec<u8>) -> http.ClientResponse needs { std.sys.Clock, http.Client, Surroundings } fails { S3Error } {
+    let wait: i64 = 1_000
+    for n in 1..S3_TRIES + 1 {
+        match try s.send(method, name, query, body) {
+            .Ok(response) => return response,
+            .Err(e) => if !e.again || n == S3_TRIES || Surroundings.given_up() { fail e },
+        }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait *= 4
+    }
+    fail S3Error { why: "it did not work" }
+}
+
+/// Uploads a file, in parts if it is large.
+fn S3.put_file(s: S3, name: str, from: std.os.Fd) needs { std.sys.Fs, std.sys.Clock, http.Client, Surroundings } fails { S3Error, std.sys.IoError } {
+    let size = std.sys.Fs.size(from)?
+    if size <= PART {
+        let _ = s.ask(.Put, name, "", read_part(from, 0, size)?)?
+        return
+    }
+    let begun = s.ask(.Post, name, "uploads=", [])?
+    let upload = between(std.text.from_utf8_lossy(begun.body), "<UploadId>", "</UploadId>")
+    if upload.is_empty() { fail S3Error { why: "it did not begin the upload" } }
+    let id = escaped(upload, true)
+    try { s.put_parts(name, id, from, size)? } catch {
+        S3Error { why, again } => {
+            // Or the parts would stay there, and cost money.
+            let _ = try s.send(.Delete, name, "uploadId=$id", [])
+            fail S3Error { why, again }
+        },
+        std.sys.IoError { kind, path } => {
+            let _ = try s.send(.Delete, name, "uploadId=$id", [])
+            fail std.sys.IoError { kind, path }
+        },
+    }
+}
+
+fn S3.put_parts(s: S3, name: str, id: str, from: std.os.Fd, size: u64) needs { std.sys.Fs, std.sys.Clock, http.Client, Surroundings } fails { S3Error, std.sys.IoError } {
+    let part = std.num.max(PART, size / MOST_PARTS + 1)
+    let list = ""
+    let at: u64 = 0
+    let n: u64 = 1
+    while at < size {
+        if Surroundings.given_up() { fail S3Error { why: "the server is stopping" } }
+        let sent = s.ask(.Put, name, "partNumber=$n&uploadId=$id", read_part(from, at, std.num.min(part, size - at))?)?
+        let tag = sent.header("etag") ?? fail S3Error { why: "it did not name the part" }
+        list.push("<Part><PartNumber>$n</PartNumber><ETag>${tag.replace("&", "&amp;").replace("<", "&lt;")}</ETag></Part>")
+        at += part
+        n += 1
+    }
+    let end = s.ask(.Post, name, "uploadId=$id", std.bytes.of_str("<CompleteMultipartUpload>$list</CompleteMultipartUpload>"))?
+    // It can answer 200 and then say that it failed.
+    let said = std.text.from_utf8_lossy(end.body)
+    if said.contains("<Error>") { fail S3Error { why: harmless(between(said, "<Code>", "</Code>"), 60) } }
+}
+
+fn read_part(from: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < len {
+        let n = std.sys.Fs.read_at(from, at + out.len(), len - out.len(), mut out)?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn S3.remove(s: S3, name: str) needs { std.sys.Clock, http.Client, Surroundings } fails { S3Error } { let _ = s.ask(.Delete, name, "", [])? }

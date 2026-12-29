@@ -1,0 +1,110 @@
+namespace hematoma.app
+
+layer Quiet: Surroundings {
+    fn free(_fd: std.os.Fd) -> Option<u64> { .None }
+    fn given_up() -> bool { false }
+}
+
+layer FullDisk: Surroundings {
+    fn free(_fd: std.os.Fd) -> Option<u64> { .Some(SPARE_BYTES) }
+    fn given_up() -> bool { false }
+}
+
+fn temp_folder(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/tmp/hematoma-test-$name"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    path
+}
+
+test "a copy of a database in use is whole, and has its log in it" {
+    provide { std.sys.Host, Quiet } {
+        let folder = temp_folder("copy")?
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let data = "$folder/hematoma.db"
+        provide { sql.sqlite.Open(data, .{ readers: 2 }) } {
+            hematoma.core.initialize()?
+            let _ = hematoma.core.keep_secret([1, 2, 3])?
+            // Still in the log.
+            assert std.sys.Fs.exists("$data-wal")?
+            make_copy(data, "$folder/copy")?
+            assert hematoma.core.keep_secret([9])? == [1, 2, 3]
+        }
+        provide { sql.sqlite.Open("$folder/copy", .{ readers: 1 }) } { assert hematoma.core.keep_secret([9])? == [1, 2, 3] }
+        assert !std.sys.Fs.exists("$folder/copy-shm")? || std.sys.Fs.exists("$folder/copy")?
+    }
+}
+
+test "a full disk stops the copy and leaves nothing behind" {
+    provide { std.sys.Host, FullDisk } {
+        let folder = temp_folder("full")?
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let setup = Setup { data: "$folder/hematoma.db", folder: folder.clone() }
+        provide { sql.sqlite.Open(setup.data, .{ readers: 2 }), http.DnsLookup, http.ClientFetch(.{}) } {
+            hematoma.core.initialize()?
+            let _ = hematoma.core.keep_secret([1])?
+            let row = back_up(setup, 0)
+            assert row.place.is_empty() && (row.error ?? "").contains("free disk space")
+            for entry in std.sys.Fs.list(folder)? { assert entry.name.starts_with("hematoma.db") }
+        }
+    }
+}
+
+test "only the oldest copies of this database go" {
+    provide { std.sys.Host } {
+        let folder = temp_folder("old")?
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let setup = Setup { data: "/data/shop.db", folder: folder.clone(), keep: 2 }
+        for name in ["shop-2026-12-28-030000.db", "shop-2026-12-29-030000.db", "shop-2025-12-29-030000.db", "shop-2026-12-29-020000.db", "shop-notes.db", "other-2020-01-01-000000.db", "shop-2020-01-01-000000.db.txt"] { std.sys.Fs.close_quiet(create_private("$folder/$name")?) }
+        delete_old_files(setup)?
+        let left: Vec<str> = []
+        for entry in std.sys.Fs.list(folder)? { left.push(entry.name.clone()) }
+        assert left.len() == 5 && left.contains("shop-2026-12-29-030000.db") && left.contains("shop-2026-12-29-020000.db")
+        for name in ["shop-notes.db", "other-2020-01-01-000000.db", "shop-2020-01-01-000000.db.txt"] { assert left.contains(name) }
+    }
+}
+
+test "a backup is named by its time" {
+    assert backup_name("./data/hematoma.db", 1_798_513_200_123) == "hematoma-2026-12-29-030000.db"
+    assert is_backup_name("hematoma.db", backup_name("/x/hematoma.db", 0))
+    assert !is_backup_name("hematoma.db", "hematoma-2026-12-29-03000x.db") && !is_backup_name("hematoma.db", "hematoma-20261-2-29-030000.db")
+}
+
+test "the next backup is a day after the last, and an hour after one that failed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        hematoma.core.initialize()?
+        let setup = Setup { data: "a.db", folder: "b" }
+        assert next_backup(setup, 5)? == 5
+        let row = hematoma.core.BackupRow { at: 100, name: "a", size: 1, place: "folder", error: .None }
+        hematoma.core.add_backup(row)?
+        assert next_backup(setup, 200)? == 100 + DAY_MS
+        // The clock was set back.
+        assert next_backup(setup, 50)? == 50 + DAY_MS
+        hematoma.core.add_backup(hematoma.core.BackupRow { at: 200, name: "b", size: 0, place: "", error: .Some("no") })?
+        assert next_backup(setup, 300)? == 200 + AFTER_FAILURE_MS && hematoma.core.last_good_backup()? == .Some(100)
+    }
+}
+
+test "requests to S3 are signed as Amazon shows it" {
+    // From the examples of Signature Version 4 for S3: GET Bucket (List Objects).
+    let s3 = S3 { origin: "https://examplebucket.s3.amazonaws.com", host: "examplebucket.s3.amazonaws.com", path: "", zone: "us-east-1", id: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let headers = s3.signed("GET", "/", "max-keys=2&prefix=J", [], 1_369_353_600_000)
+    assert headers[0].1 == "20130524T000000Z"
+    assert headers[2].1.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+    assert escaped("/a b/ü+~", false) == "/a%20b/%C3%BC%2B~" && escaped("a/b", true) == "a%2Fb"
+}
+
+test "the address of a bucket is read, or refused with a reason" {
+    let .Some(s3) = read_s3("http://127.0.0.1:9000/errors/daily/", "a", "b", "")? else { fail Stop { why: "none" } }
+    assert s3.origin == "http://127.0.0.1:9000" && s3.host == "127.0.0.1:9000" && s3.path == "/errors/daily" && s3.zone == "us-east-1"
+    let .Some(plain) = read_s3("https://s3.example.com/errors", "a", "b", "eu-west-1")? else { fail Stop { why: "none" } }
+    assert plain.host == "s3.example.com" && plain.zone == "eu-west-1" && read_s3("", "", "", "")?.is_none()
+    for (url, id) in [("errors", "a"), ("https://s3.example.com", "a"), ("https://s3.example.com/", "a"), ("https://s3.example.com/errors", "")] { assert (try read_s3(url, id, "b", "")).is_err() }
+}
+
+test "a disk is low below 1 GiB, or below 5 % if that is less" {
+    let gib: u64 = 1_073_741_824
+    assert is_low(DiskRoom { free: gib - 1, total: 100 * gib }) && !is_low(DiskRoom { free: gib, total: 100 * gib })
+    assert !is_low(DiskRoom { free: gib / 2, total: 10 * gib }) && is_low(DiskRoom { free: gib / 2 - 1, total: 10 * gib })
+    assert gigabytes(gib * 3 / 2) == "1.5 GB" && micro(1_002_003) == "1.002003" && micro(42) == "0.000042"
+}

@@ -1,0 +1,111 @@
+namespace hematoma.app
+
+// How the tasks of the server reach each other. Each waits at its own channel, and nobody waits for a full one.
+
+struct Wires {
+    writes: std.sync.Channel<Write>
+    /// Bytes of errors and uploads that wait for the disk.
+    held: std.sync.Atomic<u64>
+    /// A message may be due.
+    alerts: std.sync.Channel<bool>
+    /// An upload of source maps waits to be read.
+    uploads: std.sync.Channel<bool>
+    herald: std.sync.Channel<Ring>
+    github: std.sync.Channel<Errand>
+    /// Somebody asks for a backup now.
+    backups: std.sync.Channel<bool>
+    /// Only closed, so that the guard ends.
+    watch: std.sync.Channel<bool>
+    /// The projects of which some errors were only counted, and when that was.
+    limited: std.sync.Mutex<Map<i64, i64>>
+    pulse: Pulse
+}
+
+fn Wires.new(now: i64) -> Wires {
+    Wires {
+        writes: std.sync.Channel.new<Write>(WAITING),
+        held: std.sync.Atomic.new<u64>(0),
+        alerts: std.sync.Channel.new<bool>(1),
+        uploads: std.sync.Channel.new<bool>(1),
+        herald: std.sync.Channel.new<Ring>(4_096),
+        github: std.sync.Channel.new<Errand>(32),
+        backups: std.sync.Channel.new<bool>(1),
+        watch: std.sync.Channel.new<bool>(1),
+        limited: std.sync.Mutex.new(Map.new()),
+        pulse: Pulse.new(now),
+    }
+}
+
+fn Wires.release(move w: Wires) {
+    let Wires { writes, alerts, uploads, herald, github, backups, watch, limited, .. } = move w
+    writes.close_drain { move write => turn_back(move write) }
+    alerts.release()
+    uploads.release()
+    herald.close_drain { move ring => leave(move ring) }
+    github.close_drain { move errand => abandon(move errand) }
+    backups.release()
+    watch.release()
+    let _ = limited.into_inner()
+}
+
+/// What the server did since it started. Reading these costs nothing, so they are no queries.
+struct Pulse {
+    started: i64
+    saved: std.sync.Atomic<u64>
+    /// Only counted, because of the limit in an hour.
+    counted: std.sync.Atomic<u64>
+    /// Turned away with 503.
+    refused: std.sync.Atomic<u64>
+    /// When that last happened.
+    refused_at: std.sync.Atomic<i64>
+    /// Since when nothing can be written, or 0.
+    stuck: std.sync.Atomic<i64>
+    /// How long the last commit took.
+    commit_us: std.sync.Atomic<u64>
+    commits: std.sync.Atomic<u64>
+    /// By the class of their status.
+    answers_1: std.sync.Atomic<u64>
+    answers_2: std.sync.Atomic<u64>
+    answers_3: std.sync.Atomic<u64>
+    answers_4: std.sync.Atomic<u64>
+    answers_5: std.sync.Atomic<u64>
+    /// Whether a backup runs.
+    copying: std.sync.Atomic<bool>
+    /// What the guard measured the last time: the free space and the size of the disk, and the open issues.
+    free: std.sync.Atomic<u64>
+    total: std.sync.Atomic<u64>
+    open: std.sync.Atomic<i64>
+    /// Of the database.
+    size: std.sync.Atomic<u64>
+}
+
+fn Pulse.new(now: i64) -> Pulse {
+    Pulse {
+        started: now,
+        saved: std.sync.Atomic.new<u64>(0), counted: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<u64>(0), refused_at: std.sync.Atomic.new<i64>(0),
+        stuck: std.sync.Atomic.new<i64>(0), commit_us: std.sync.Atomic.new<u64>(0), commits: std.sync.Atomic.new<u64>(0),
+        answers_1: std.sync.Atomic.new<u64>(0),
+        answers_2: std.sync.Atomic.new<u64>(0),
+        answers_3: std.sync.Atomic.new<u64>(0),
+        answers_4: std.sync.Atomic.new<u64>(0),
+        answers_5: std.sync.Atomic.new<u64>(0),
+        copying: std.sync.Atomic.new<bool>(false),
+        free: std.sync.Atomic.new<u64>(0), total: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<i64>(0), size: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// An error that got no place.
+fn Pulse.turned_away(p: Pulse, now: i64) {
+    let _ = p.refused.fetch_add(1, .Relaxed)
+    p.refused_at.store(now, .Relaxed)
+}
+
+fn count_answer(wires: Wires, status: u16) {
+    let _ = match status / 100 {
+        1 => wires.pulse.answers_1.fetch_add(1, .Relaxed),
+        2 => wires.pulse.answers_2.fetch_add(1, .Relaxed),
+        3 => wires.pulse.answers_3.fetch_add(1, .Relaxed),
+        4 => wires.pulse.answers_4.fetch_add(1, .Relaxed),
+        _ => wires.pulse.answers_5.fetch_add(1, .Relaxed),
+    }
+}

@@ -34,10 +34,10 @@ pub struct Labels {
 }
 
 /// The latest first. An environment that several projects have is there once.
-pub fn list_labels(project: i64) -> Labels needs { sql.Db } fails { sql.Error } { Labels { releases: labels_of(project, RELEASE)?, environments: labels_of(project, ENVIRONMENT)? } }
+pub fn list_labels(project: i64, scope: i64) -> Labels needs { sql.Db } fails { sql.Error } { Labels { releases: labels_of(project, RELEASE, scope)?, environments: labels_of(project, ENVIRONMENT, scope)? } }
 
-fn labels_of(project: i64, kind: i64) -> Vec<Named> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT name, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM labels WHERE kind = $kind AND ($project = 0 OR project = $project) GROUP BY name ORDER BY MIN(first_seen) DESC, MAX(id) DESC LIMIT 100".query_as<Named>()?
+fn labels_of(project: i64, kind: i64, scope: i64) -> Vec<Named> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM labels i WHERE kind = $kind AND ($project = 0 OR project = $project) AND ($scope = 0 OR 0 IN (SELECT project FROM grants WHERE member = $scope) OR i.project IN (SELECT project FROM grants WHERE member = $scope)) GROUP BY name ORDER BY MIN(first_seen) DESC, MAX(id) DESC LIMIT 100".query_as<Named>()?
 }
 
 pub fn knows_release(project: i64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -129,7 +129,7 @@ fn version_in(release: str) -> Option<Version> {
     let numbers: Vec<u64> = []
     for part in rest.split(".") { numbers.push(std.num.parse_u64(part) ?? return .None) }
     if numbers.len() < 2 || numbers.len() > 4 { return .None }
-    while numbers.len() < 4 { numbers.push(0) }
+    for _ in numbers.len()..4 { numbers.push(0) }
     .Some(Version { numbers, pre, build })
 }
 

@@ -12,11 +12,14 @@ const MOST_CRUMBS: u64 = 12
 const MOST_TAGS: u64 = 30
 
 /// `error` is the readable one if there are source maps, and empty if none is left.
-pub fn error_text(issue: Issue, project: str, info: Option<ErrorInfo>, error: [u8]) -> str {
+pub fn error_text(issue: Issue, steps: [Deed], project: str, info: Option<ErrorInfo>, error: [u8]) -> str {
     let out = Text { all: "", cut: false }
     out.line("${issue.title}${with_mark(": ", issue.message)}")
     out.line("Issue ${issue.id} in $project, ${if issue.resolved is .Some(at) { "resolved ${when(at)}. ${opens_with(issue.fixed, issue.fixed_in ?? "")}" } else if issue.ignored is .Some(at) { "ignored ${when(at)}" } else if issue.came_back is .Some(at) { "came back ${when(at)} after it was resolved" } else { "open" }}")
     out.line("${issue.count} ${if issue.count == 1 { "error" } else { "errors" }}, first ${when(issue.first_seen)}, last ${when(issue.last_seen)}")
+    if issue.assigned_to is .Some(name) { out.line("Assigned to $name") }
+    if !issue.link.is_empty() { out.line("Link: ${issue.link}") }
+    steps_text(steps, mut out)
     let .Some(shown) = info else {
         out.line("")
         out.line("None of its errors is kept any more.")
@@ -45,6 +48,29 @@ pub fn error_text(issue: Issue, project: str, info: Option<ErrorInfo>, error: [u
     if part(root, "tags") is .Some(tags) { tags_text(tags, mut out) }
     if out.cut { out.all.push("\nThis is cut off, because the error is long.\n") }
     out.all
+}
+
+/// How many of the latest steps go along.
+const STEPS_SHOWN: u64 = 20
+
+/// What people and agents did about it, and what they said.
+fn steps_text(steps: [Deed], mut out: Text) {
+    if steps.is_empty() { return }
+    out.line("")
+    out.line("What was done about it:")
+    if steps.len() > STEPS_SHOWN { out.line("  … ${steps.len() - STEPS_SHOWN} steps before") }
+    for i in (if steps.len() > STEPS_SHOWN { steps.len() - STEPS_SHOWN } else { 0 })..steps.len() {
+        let step = steps[i]
+        if step.kind != "comment" {
+            out.line("  ${when(step.at)} ${step.actor()} ${step.did}")
+            continue
+        }
+        let first = true
+        for line in step.text.lines() {
+            out.line(if first { "  ${when(step.at)} ${step.actor()}: $line" } else { "    $line" })
+            first = false
+        }
+    }
 }
 
 struct Text {

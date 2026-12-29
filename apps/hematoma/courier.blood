@@ -67,7 +67,7 @@ fn deliver(message: hematoma.core.Message) -> Option<str>
     }
 }
 
-const NOT_ALLOWED: str = "that address is not allowed. An agent can't add a private one, but you can"
+const NOT_ALLOWED: str = "that address is not allowed. Only an owner can add a private one, in person"
 
 /// The error itself can quote the address, which may be a secret.
 fn why_failed(e: http.ClientError) -> str {
@@ -98,8 +98,8 @@ fn refuse_address(url: str) -> str {
     ""
 }
 
-/// Cloud servers keep their keys at such addresses. Other private ones are fine if whoever has the
-/// password chose them, but an agent could be talked into it.
+/// Cloud servers keep their keys at such addresses. Other private ones are fine if an owner chose them, but an agent
+/// could be talked into it.
 fn is_link_local(address: str) -> bool {
     match http.parse_ip(address) {
         .Some(.V4 { addr }) => addr >> 16 == 0xa9fe,
@@ -136,6 +136,8 @@ struct Plain {
     /// All there are. `issues` has the latest of them.
     total: i64
     issues: Vec<NewsJson>
+    /// What is wrong with the server itself.
+    warnings: Vec<hematoma.core.Warning>
 }
 
 @derive(std.Json)
@@ -173,15 +175,19 @@ fn body_for(message: hematoma.core.Message) -> str {
         })
     }
     // Most other chat servers show `text` too.
-    std.json.encode(Plain { text: chat_text(message, "**", false), trial: message.trial, total: message.issues, issues })
+    std.json.encode(Plain { text: chat_text(message, "**", false), trial: message.trial, total: message.issues, issues, warnings: message.warnings.clone() })
 }
 
 fn link_to(message: hematoma.core.Message, issue: i64) -> str { if message.home.is_empty() { "" } else { "${message.home}/#/issues/$issue" } }
 
 /// Strangers wrote the errors. Between code marks nothing of theirs is a link or a mention.
 fn chat_text(message: hematoma.core.Message, bold: str, slack: bool) -> str {
-    if message.news.is_empty() { return "${bold}Hematoma${bold}: alerts arrive here. ${message.home}" }
-    let out = if message.issues == 1 { "" } else { "${bold}${message.issues} issues need a look${bold}\n" }
+    let trouble = ""
+    for warning in message.warnings { trouble.push("${harmless(warning.text, 300)}\n") }
+    if !trouble.is_empty() { trouble = "${bold}The server of Hematoma needs a look${bold} ${message.home}/#/status\n```\n$trouble```\n" }
+    if slack { trouble = trouble.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+    if message.news.is_empty() { return if trouble.is_empty() { "${bold}Hematoma${bold}: alerts arrive here. ${message.home}" } else { trouble } }
+    let out = if message.issues == 1 { trouble } else { "$trouble${bold}${message.issues} issues need a look${bold}\n" }
     let named: i64 = 0
     for news in message.news {
         let what = match news.why { hematoma.core.NEW => "New in", hematoma.core.SPIKING => "Many more than usual, ${news.hour} in an hour, in", hematoma.core.WOKE => "Still there, and no longer ignored, in", _ => "It came back in" }

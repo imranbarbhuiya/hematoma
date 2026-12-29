@@ -420,7 +420,22 @@ test('the other commands', async () => {
   assert.equal((await ask('alert', 'https://hooks.example/x?a=b', '--project', '1')).code, 0)
   assert.deepEqual([server.seen.at(-1).body, server.seen.at(-1).origin], [{ project: 1, url: 'https://hooks.example/x?a=b' }, server.url])
   await ask('issues', '--words', 'a&b é', '--resolved', '--project', 'shop')
-  assert.deepEqual([...server.seen.at(-1).query], [['resolved', 'true'], ['words', 'a&b é'], ['project', '1']])
+  assert.deepEqual([...server.seen.at(-1).query], [['resolved', 'true'], ['state', 'resolved'], ['words', 'a&b é'], ['project', '1']])
+  await ask('issues', '--ignored', '--environment', 'live', '--release', 'shop@1', '--assignee', 'me')
+  assert.deepEqual([...server.seen.at(-1).query], [['resolved', 'false'], ['state', 'ignored'], ['environment', 'live'], ['release', 'shop@1'], ['assignee', 'me']])
+  for (const [args, path, body] of [
+    [['resolve', '3', '--in', 'next'], 'resolve', { in: 'next' }],
+    [['ignore', '3', '--for', '2d'], 'ignore', { minutes: 2880, count: 0 }],
+    [['ignore', '3', '--errors', '50'], 'ignore', { minutes: 0, count: 50 }],
+    [['assign', '3', 'Kim'], 'assign', { to: 'Kim' }],
+    [['comment', '3', 'It is null'], 'comments', { text: 'It is null' }],
+    [['link', '3', 'https://a.example/1'], 'link', { url: 'https://a.example/1' }],
+  ]) {
+    assert.equal((await ask(...args)).code, 0, args.join(' '))
+    assert.deepEqual([server.seen.at(-1).path, server.seen.at(-1).body], [`/v1/issues/3/${path}`, body])
+  }
+  failed(await ask('ignore', '3', '--for', '2d', '--errors', '5'), /Choose one/)
+  failed(await ask('comment', '3'), /Use it like this/)
   failed(await ask('dance'), /no command dance/)
   server.trouble = (request, response) => response.writeHead(302, { location: 'https://b.example/' }).end()
   failed(await ask('projects'), /sends this on to https:\/\/b.example/)

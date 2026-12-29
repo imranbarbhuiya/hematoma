@@ -1,0 +1,58 @@
+namespace hematoma.app
+
+// Who may ask for what. A route that is not listed is only for an owner in person.
+
+@derive(Copy, Eq)
+enum Rank {
+    /// Everybody with an account, and their agents.
+    Agent
+    /// A person. An agent can be talked into things by the text of an error.
+    Person
+    /// An owner in person.
+    Owner
+}
+
+/// What the id in the address is, so that nobody reaches a project they don't see.
+@derive(Copy, Eq)
+enum Subject {
+    Nothing
+    Issue
+    Error
+    Project
+    Alert
+    /// The whole server, which only those see who see all projects.
+    Everything
+}
+
+fn rule_of(route: u32) -> (Rank, Subject) {
+    match route {
+        ME | PROJECTS | ISSUES | LABELS | SEARCH | EVENTS | ADD_PROJECT | ALERTS | ADD_ALERT | PEOPLE => (.Agent, .Nothing),
+        ISSUE | ISSUE_TEXT | RESOLVE | REOPEN | IGNORE | COMMENT | ASSIGN | LINK => (.Agent, .Issue),
+        ERROR | ERROR_TEXT => (.Agent, .Error),
+        SET_REPO | ADD_UPLOAD_KEY | UPLOADS | ADD_RELEASE => (.Agent, .Project),
+        TEST_ALERT => (.Agent, .Alert),
+        STATUS | METRICS => (.Agent, .Everything),
+        MERGE | AGENTS | ADD_AGENT | DELETE_AGENT | DELETE_COMMENT | PASSWORD => (.Person, .Nothing),
+        SPLIT | GITHUB => (.Person, .Issue),
+        DELETE_ALERT => (.Person, .Alert),
+        _ => (.Owner, .Nothing),
+    }
+}
+
+/// Why they can't have it, if they can't. What somebody doesn't see is not there for them.
+fn forbidden(route: u32, id: i64, caller: hematoma.core.Caller) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    let (rank, subject) = rule_of(route)
+    if rank != .Agent && caller.agent != 0 { return .Some(refused(403, "Agents can't do this. Ask the user")) }
+    if rank == .Owner && !caller.owner { return .Some(refused(403, "Only an owner can do this")) }
+    if subject == .Everything { return if hematoma.core.sees(caller.member, 0)? { .None } else { .Some(refused(403, "Only who sees all projects can see this")) } }
+    if subject == .Nothing { return .None }
+    let project: Option<i64> = match subject {
+        .Issue => hematoma.core.project_of_issue(id)?,
+        .Error => hematoma.core.project_of_error(id)?,
+        .Alert => if hematoma.core.alert_of(id)? is .Some(alert) { .Some(alert.project) } else { .None },
+        _ => .Some(id),
+    }
+    let .Some(found) = project else { return .Some(missing()) }
+    if !hematoma.core.sees(caller.member, found)? { return .Some(missing()) }
+    .None
+}

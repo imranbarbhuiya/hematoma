@@ -5,34 +5,54 @@ pub const SHORTEST_PASSWORD: u64 = 12
 
 /// Who may open the dashboard. Sending errors needs a project's key instead.
 pub struct Access {
-    /// Empty: only this computer can connect, and needs no password.
+    /// The password of the server, whose owner may do everything. Empty: only this computer can connect, and needs none.
     password: str
     port: u16
     /// Random, and kept in the database.
     secret: Vec<u8>
 }
 
-/// A session is its end and a signature, so it doesn't have to be stored. A new password ends all of them.
-fn new_session(access: Access, now: i64) -> str {
+/// A session is its end, its member and a signature, so it doesn't have to be stored. A new password ends all sessions
+/// of the old one. `password` is the hash of the member's, or that of the server for member 0.
+fn new_session(access: Access, member: i64, password: [u8], now: i64) -> str {
     let end = now + SESSION_MS
-    "$end.${signature(access, end)}"
+    "$end.$member.${signature(access, end, member, password)}"
 }
 
 /// With the password alone, every made-up session would be a guess at it that nothing counts.
-fn signature(access: Access, end: i64) -> str {
-    let key = std.crypto.hmac_sha256(access.secret, access.password)
-    std.enc.hex_str(std.crypto.hmac_sha256(key, "$end"))
+fn signature(access: Access, end: i64, member: i64, password: [u8]) -> str {
+    let key = std.crypto.hmac_sha256(access.secret, password)
+    std.enc.hex_str(std.crypto.hmac_sha256(key, "$end.$member"))
 }
 
-fn is_session(access: Access, session: str, now: i64) -> bool {
-    let dot = session.find(".") ?? return false
-    let end = std.num.parse_i64(session[..dot]) ?? return false
-    std.crypto.ct_eq(session[dot + 1..], signature(access, end)) && end > now
+struct Session {
+    end: i64
+    member: i64
+    signature: str
 }
+
+fn read_session(session: str, now: i64) -> Option<Session> {
+    let parts = session.split(".")
+    if parts.len() != 3 { return .None }
+    let end = std.num.parse_i64(parts[0]) ?? return .None
+    let member = std.num.parse_i64(parts[1]) ?? return .None
+    if end <= now || member < 0 { return .None }
+    .Some(Session { end, member, signature: parts[2].clone() })
+}
+
+fn Session.is_real(s: Session, access: Access, password: [u8]) -> bool { std.crypto.ct_eq(s.signature, signature(access, s.end, s.member, password)) }
 
 fn is_password(password: str, given: str) -> bool {
     // Comparing hashes hides the length too.
     !password.is_empty() && std.crypto.ct_eq(std.crypto.sha256(password), std.crypto.sha256(given))
+}
+
+/// Slow on purpose, for whoever steals a backup. It takes 19 MiB for a moment.
+fn password_hash(password: str, salt: [u8]) -> Vec<u8> { std.crypto.argon2id(std.bytes.of_str(password), salt, 19_456, 2, 1, 32) ?? [] }
+
+fn is_password_of(account: hematoma.core.Account, given: str) -> bool {
+    let hash = password_hash(given, account.salt)
+    !hash.is_empty() && std.crypto.ct_eq(hash, account.hash)
 }
 
 @derive(Copy, Eq)
@@ -44,36 +64,51 @@ enum Entry {
 }
 
 enum Visitor {
-    /// Has the password.
-    Owner
-    Agent { id: i64, home: str }
+    Known { caller: hematoma.core.Caller, home: str }
     Refused
     Later
 }
 
 const TOKEN: str = "hma_"
 const CODE: str = "hmc_"
+const INVITE: str = "hmi_"
 
 /// Who asks to read or change what the dashboard shows.
 fn visitor(access: Access, door: std.sync.Mutex<Door>, req: http.Request, now: i64) -> Visitor needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if !from_own_page(access, req) { return .Refused }
-    if access.password.is_empty() { return .Owner }
-    let .Some(given) = bearer(req) else { return if is_session(access, cookie(req.header("cookie") ?? "", "hematoma"), now) { .Owner } else { .Refused } }
+    let master = Visitor.Known { caller: hematoma.core.Caller.master(), home: "" }
+    if access.password.is_empty() { return master }
+    let .Some(given) = bearer(req) else {
+        let .Some(session) = read_session(cookie(req.header("cookie") ?? "", "hematoma"), now) else { return .Refused }
+        if session.member == 0 { return if session.is_real(access, std.bytes.of_str(access.password)) { master } else { .Refused } }
+        let .Some(account) = hematoma.core.account(session.member)? else { return .Refused }
+        if !session.is_real(access, account.hash) { return .Refused }
+        if account.is_stale(now) { hematoma.core.account_used(account.id, now) ?? () }
+        return .Known { caller: account.caller(), home: "" }
+    }
     // Nobody can guess a token, so a wrong one doesn't count. An agent that was removed would lock everybody out.
     if given.starts_with(TOKEN) {
         let .Some(agent) = hematoma.core.agent_of(given)? else { return .Refused }
         if agent.is_stale(now) { hematoma.core.agent_used(agent.id, now) ?? () }
-        return .Agent { id: agent.id, home: agent.home.clone() }
+        return .Known { caller: agent.caller, home: agent.home }
     }
-    match try_password(access, door, req, given) { .Open => .Owner, .Refused => .Refused, .Later => .Later }
+    match try_password(access, door, req, given) { .Open => master, .Refused => .Refused, .Later => .Later }
 }
 
-fn try_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, given: str) -> Entry needs { std.sys.Clock } {
-    let right = is_password(access.password, given)
+fn try_password(access: Access, door: std.sync.Mutex<Door>, req: http.Request, given: str) -> Entry needs { std.sys.Clock } { knock(door, req, is_password(access.password, given)) }
+
+fn knock(door: std.sync.Mutex<Door>, req: http.Request, right: bool) -> Entry needs { std.sys.Clock } {
     let from = caller(req)
     // Not the time of day, which can be set back.
-    let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+    let now = steady_ms()
     std.sync.Mutex.with(door, |mut d: Door| -> Entry { d.knock(from, right, now) })
+}
+
+/// Whether a password would be looked at. Asked before the slow work of hashing one.
+fn is_shut(door: std.sync.Mutex<Door>, req: http.Request) -> bool needs { std.sys.Clock } {
+    let from = caller(req)
+    let now = steady_ms()
+    std.sync.Mutex.with(door, |mut d: Door| -> bool { d.knock(from, true, now) is .Later })
 }
 
 const MINUTE_MS: i64 = 60_000

@@ -1,6 +1,6 @@
 namespace hematoma.core
 
-fn ids(filter: EventFilter = EventFilter {}, after: i64 = 0, most: i64 = EVENTS) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+fn ids(filter: EventFilter = EventFilter { scope: 0 }, after: i64 = 0, most: i64 = EVENTS) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let found: Vec<i64> = []
     for event in events_after(filter, after, most)? { found.push(event.id) }
     found
@@ -15,15 +15,15 @@ test "an event for what is new and what came back, and for nothing else" {
         let _ = save(mut w, sample(10, "RangeError"), 6, 2)?
         let _ = sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, 1, .Now, 7)?.is_some() })?
         for n in 20..23 { let _ = save(mut w, sample(n), 8)? }
-        let all = events_after(EventFilter {}, 0)?
+        let all = events_after(EventFilter { scope: 0 }, 0)?
         assert all.len() == 3 && last_event()? == 3
         assert all[0].project == "shop" && all[0].title == "TypeError" && all[0].why == 0 && all[0].at == 5
         assert all[1].project == "billing" && all[2].issue == 1 && all[2].why == 1
-        assert ids(EventFilter { project: 1 })? == [1, 3]
-        assert ids(EventFilter { issue: 2 })? == [2]
-        assert ids(EventFilter { kind: .New })? == [1, 2]
-        assert ids(EventFilter { project: 1, kind: .CameBack })? == [3]
-        assert ids(EventFilter {}, 1)? == [2, 3] && ids(EventFilter {}, 1, 1)? == [2] && ids(EventFilter {}, 3)?.is_empty()
+        assert ids(EventFilter { scope: 0, project: 1 })? == [1, 3]
+        assert ids(EventFilter { scope: 0, issue: 2 })? == [2]
+        assert ids(EventFilter { scope: 0, kind: .New })? == [1, 2]
+        assert ids(EventFilter { scope: 0, project: 1, kind: .CameBack })? == [3]
+        assert ids(EventFilter { scope: 0 }, 1)? == [2, 3] && ids(EventFilter { scope: 0 }, 1, 1)? == [2] && ids(EventFilter { scope: 0 }, 3)?.is_empty()
         assert last_event_before(6)? == 1 && last_event_before(5)? == 0
     }
 }
@@ -37,7 +37,7 @@ test "a deleted issue takes its events along, and their ids are not used again" 
         let _ = save(mut w, sample(3, "RangeError"), 1, 2)?
         assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 2)? })?
         assert ids()? == [1, 3]
-        assert sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 2)? })?
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 2)?.is_some() })?
         assert ids()? == [1] && last_event()? == 3
         let _ = save(mut w, sample(4, "KeyError"))?
         assert ids()? == [1, 4]
