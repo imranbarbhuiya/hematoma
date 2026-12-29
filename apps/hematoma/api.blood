@@ -239,7 +239,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
         },
         SET_REPO => {
             let .Some(repo) = repo_name(field(req, "repo")) else { return .Reply(refused(400, WRONG_REPO)) }
-            return .Change(.SetRepo { project: id, repo, keep: caller.agent != 0 })
+            return .Change(.SetRepo { project: id, repo })
         },
         HIDE => {
             let body = std.json.Cursor.new(req.body_bytes())
@@ -278,7 +278,11 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
             let .Some(issue) = hematoma.core.read_issue(id, now_ms() - 14 * DAY_MS)? else { return .Reply(missing()) }
             http.Response.json(200, issue)
         },
-        RESOLVE => return .Change(.Resolve { issue: id, fix: fix_named(field(req, "in")) }),
+        RESOLVE => {
+            let why = refuse_release(field(req, "in"), id, caller)?
+            if !why.is_empty() { return .Reply(refused(400, why)) }
+            return .Change(.Resolve { issue: id, fix: fix_named(field(req, "in")) })
+        },
         REOPEN => return .Change(.Reopen(id)),
         IGNORE => {
             let body = std.json.Cursor.new(req.body_bytes())
@@ -317,7 +321,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
             if title.is_empty() || title.len() > 256 || body.len() > 60_000 { return .Reply(refused(400, "An issue on GitHub needs a title of at most 256 characters, and at most 60000 of text")) }
             return .Github { issue: id, title, body, access: way, by: caller.clone() }
         },
-        PEOPLE => http.Response.json(200, hematoma.core.who_sees(project_asked(req, scope)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? })?),
+        PEOPLE => http.Response.json(200, hematoma.core.who_sees(project_asked(req, scope)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? }, scope)?),
         MEMBERS => http.Response.json(200, hematoma.core.list_members()?),
         ADD_MEMBER => {
             if access.password.is_empty() { return .Reply(refused(409, "Without a password everybody at this computer is the owner. Set HEMATOMA_PASSWORD first")) }
@@ -346,7 +350,7 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
         ADD_RELEASE => {
             let release = field(req, "version").trim()
             if release.is_empty() || release.len() > 200 { return .Reply(refused(400, "A release needs a version of at most 200 characters")) }
-            return .Change(.SeeRelease { project: id, release, environment: field(req, "environment"), answer: http.Response.no_content() })
+            return .Change(.SeeRelease { project: id, release, environment: field(req, "environment"), told: true, answer: http.Response.no_content() })
         },
         DELETE_ISSUE => return .Change(.DeleteIssue(id)),
         ADD_UPLOAD_KEY => {
@@ -456,6 +460,14 @@ fn state_named(name: str) -> Option<hematoma.core.State> {
 }
 
 /// "now" and "next" are words. Whoever has a release of that name can press the button for it.
+/// Why an agent can't resolve an issue in this release, or "". One that nobody knows would keep the issue closed for good.
+fn refuse_release(name: str, issue: i64, by: hematoma.core.Caller) -> str needs { sql.Db } fails { sql.Error } {
+    if by.agent == 0 || !(fix_named(name) is .In(_)) { return "" }
+    let project = hematoma.core.project_of_issue(issue)? ?? return ""
+    if hematoma.core.knows_release(project, name.trim(), true)? { return "" }
+    "This project has no release ${hematoma.core.short(name.trim())}. Leave it out, and the issue opens again with an error from a release that should have the fix"
+}
+
 fn fix_named(name: str) -> hematoma.core.Fix {
     match name.trim() {
         "" => .Known,
@@ -631,7 +643,7 @@ fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) 
     // Sessions, traces and the like are not kept, and the SDK need not know.
     if arrivals.is_empty() {
         let taken = http.Response.json(200, Taken { id: "" })
-        return if release.is_empty() || hematoma.core.knows_release(project, release)? { .Reply(taken) } else { .Change(.SeeRelease { project, release, environment, answer: taken }) }
+        return if release.is_empty() || hematoma.core.knows_release(project, release)? { .Reply(taken) } else { .Change(.SeeRelease { project, release, environment, told: false, answer: taken }) }
     }
     .Change(.Save { id: std.enc.hex_str(arrivals[0].report.uuid), arrivals })
 }

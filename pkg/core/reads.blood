@@ -51,6 +51,8 @@ pub struct Issue {
     assigned_to: Option<str>
     /// Where the work on it goes on, such as an issue on GitHub, or "".
     link: str
+    /// An agent chose it, so Hematoma doesn't open or close it there.
+    link_by_agent: i64
 }
 
 /// One that was merged into another.
@@ -77,6 +79,8 @@ pub struct Watched {
     newest: Option<i64>
     parts: Vec<Part>
     releases: Vec<Seen>
+    /// Of the app that it is from, also if it had no error there.
+    newest_release: Option<str>
     environments: Vec<Seen>
     timeline: Vec<Deed>
 }
@@ -129,7 +133,7 @@ pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sq
     let release = filter.release
     let now = filter.now
     let limit = PAGE + 1
-    let found = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged, i.assignee, (SELECT m.name FROM members m WHERE m.id = i.assignee) AS assigned_to, i.link FROM issues i WHERE i.home = i.id AND ($scope = 0 OR 0 IN (SELECT project FROM grants WHERE member = $scope) OR i.project IN (SELECT project FROM grants WHERE member = $scope)) AND ($project = 0 OR i.project = $project) AND ($assignee = 0 OR COALESCE(i.assignee, -1) = $assignee) AND CASE WHEN i.resolved IS NOT NULL THEN 1 WHEN i.ignored IS NOT NULL AND (i.ignored_until IS NULL OR i.ignored_until > $now) THEN 2 ELSE 0 END = $state AND ($words = '' OR EXISTS (SELECT 1 FROM issues c WHERE c.home = i.id AND instr(lower(c.title || ' ' || c.message || ' ' || c.place), lower($words)) > 0)) AND ($environment = '' OR i.id IN (SELECT c.home FROM labels l JOIN seen s ON s.environment = l.id JOIN issues c ON c.id = s.issue WHERE l.name = $environment)) AND ($release = '' OR i.id IN (SELECT c.home FROM labels l JOIN seen s ON s.release = l.id JOIN issues c ON c.id = s.issue WHERE l.name = $release)) AND (i.last_seen < $before OR (i.last_seen = $before AND i.id < $before_id)) ORDER BY i.last_seen DESC, i.id DESC LIMIT $limit"
+    let found = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged, i.assignee, (SELECT m.name FROM members m WHERE m.id = i.assignee) AS assigned_to, i.link, i.link_by_agent FROM issues i WHERE i.home = i.id AND ($scope = 0 OR 0 IN (SELECT project FROM grants WHERE member = $scope) OR i.project IN (SELECT project FROM grants WHERE member = $scope)) AND ($project = 0 OR i.project = $project) AND ($assignee = 0 OR COALESCE(i.assignee, -1) = $assignee) AND CASE WHEN i.resolved IS NOT NULL THEN 1 WHEN i.ignored IS NOT NULL AND (i.ignored_until IS NULL OR i.ignored_until > $now) THEN 2 ELSE 0 END = $state AND ($words = '' OR EXISTS (SELECT 1 FROM issues c WHERE c.home = i.id AND instr(lower(c.title || ' ' || c.message || ' ' || c.place), lower($words)) > 0)) AND ($environment = '' OR i.id IN (SELECT c.home FROM labels l JOIN seen s ON s.environment = l.id JOIN issues c ON c.id = s.issue WHERE l.name = $environment)) AND ($release = '' OR i.id IN (SELECT c.home FROM labels l JOIN seen s ON s.release = l.id JOIN issues c ON c.id = s.issue WHERE l.name = $release)) AND (i.last_seen < $before OR (i.last_seen = $before AND i.id < $before_id)) ORDER BY i.last_seen DESC, i.id DESC LIMIT $limit"
         .query_as<Issue>()?
     let more = found.len() > PAGE.to_u64()
     if more { found.truncate(PAGE.to_u64()) }
@@ -138,10 +142,12 @@ pub fn list_issues(filter: IssueFilter) -> IssuePage needs { sql.Db } fails { sq
 
 /// One that was merged answers as the one it was merged into.
 pub fn read_issue(id: i64, since: i64) -> Option<Watched> needs { sql.Db } fails { sql.Error } {
-    let .Some(issue) = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged, i.assignee, (SELECT m.name FROM members m WHERE m.id = i.assignee) AS assigned_to, i.link FROM issues i WHERE i.id = (SELECT home FROM issues WHERE id = $id)".query_opt<Issue>()? else { return .None }
+    let .Some(issue) = sql"SELECT i.id, i.project, i.title, i.message, i.place, i.level, (SELECT MIN(c.first_seen) FROM issues c WHERE c.home = i.id) AS first_seen, i.last_seen, (SELECT SUM(c.count) FROM issues c WHERE c.home = i.id) AS count, (SELECT SUM(c.skipped) FROM issues c WHERE c.home = i.id) AS skipped, i.resolved, i.fixed, (SELECT l.name FROM labels l WHERE l.id = i.fixed_in) AS fixed_in, i.came_back, i.ignored, i.ignored_until, i.ignored_count, i.spiked, (SELECT COUNT(*) FROM issues c WHERE c.home = i.id) - 1 AS merged, i.assignee, (SELECT m.name FROM members m WHERE m.id = i.assignee) AS assigned_to, i.link, i.link_by_agent FROM issues i WHERE i.id = (SELECT home FROM issues WHERE id = $id)".query_opt<Issue>()? else { return .None }
     let home = issue.id
     let parts = if issue.merged == 0 { [] } else { sql"SELECT id, title, message, place, count FROM issues WHERE home = $home AND id != $home ORDER BY id".query_as<Part>()? }
-    .Some(Watched { hours: hours_of(home, since)?, newest: newest_error(home)?, parts, releases: seen_releases(home)?, environments: seen_environments(home)?, timeline: timeline(home)?, issue })
+    let project = issue.project
+    let latest = sql.tx_with(.ReadOnly) { mut tx: sql.Tx => newest_for(tx, home, project)? }?
+    .Some(Watched { newest_release: if latest is .Some(l) { .Some(l.name.clone()) } else { .None }, hours: hours_of(home, since)?, newest: newest_error(home)?, parts, releases: seen_releases(home)?, environments: seen_environments(home)?, timeline: timeline(home)?, issue })
 }
 
 fn hours_of(issue: i64, since: i64) -> Vec<Hour> needs { sql.Db } fails { sql.Error } {
@@ -223,17 +229,31 @@ pub fn find_errors(what: str, before: i64, scope: i64) -> HitPage needs { sql.Db
 
 /// The one that has this name already, if there is one. An agent that sets an app up a second time must not make another.
 /// Whether it is new.
-pub fn add_project(tx: sql.Tx, name: str, key: str, repo: str, now: i64) -> (Project, bool) needs { sql.Db } fails { sql.Error } {
+pub fn add_project(tx: sql.Tx, name: str, key: str, repo: str, by: Caller, now: i64) -> (Project, bool) needs { sql.Db } fails { sql.Error } {
     let new = tx.exec(sql"INSERT INTO projects(name, key, repo, created) SELECT $name, $key, $repo, $now WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name = $name)")? == 1
-    if !new && !repo.is_empty() { let _ = tx.exec(sql"UPDATE projects SET repo = $repo WHERE name = $name AND repo = ''")? }
+    if !new && !repo.is_empty() {
+        let trusted: i64 = if by.is_trusted() { 1 } else { 0 }
+        let _ = tx.exec(sql"UPDATE projects SET repo = $repo WHERE name = $name AND repo = '' AND ($trusted = 1 OR github IS NULL)")?
+    }
     let project = tx.query_one<Project>(sql"SELECT id, name, key, created, upload, repo, hide, hide_usual, github IS NOT NULL AS github, github_sync FROM projects WHERE name = $name ORDER BY id LIMIT 1")?
     (project, new)
 }
 
-/// With `keep` only if it has none. Whether it has this one now.
-pub fn set_repo(tx: sql.Tx, project: i64, repo: str, keep: bool = false) -> bool needs { sql.Db } fails { sql.Error } {
-    let kept: i64 = if keep { 1 } else { 0 }
-    tx.exec(sql"UPDATE projects SET repo = $repo WHERE id = $project AND ($kept = 0 OR repo = '' OR repo = $repo)")? == 1
+/// Why not, "" if it is done, or None if there is no such project. An agent can only name one where there is none. And whoever names another one has the token of the
+/// project work on that one, which is for an owner in person.
+pub fn set_repo(tx: sql.Tx, project: i64, repo: str, by: Caller) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(was) = tx.query_opt<RepoRow>(sql"SELECT repo, github IS NOT NULL AS github FROM projects WHERE id = $project")? else { return .None }
+    if was.repo == repo { return .Some("") }
+    if by.agent != 0 && !was.repo.is_empty() { return .Some("This project has a repository, which only the user can change") }
+    if was.github == 1 && !by.is_trusted() { return .Some("This project has a token for GitHub, so only an owner can change its repository") }
+    let _ = tx.exec(sql"UPDATE projects SET repo = $repo WHERE id = $project")?
+    .Some("")
+}
+
+@derive(sql.Row)
+struct RepoRow {
+    repo: str
+    github: i64
 }
 
 /// The key that counts from now on, if there is such a project: the new one, or with `keep` the one it has.

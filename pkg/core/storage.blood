@@ -89,7 +89,7 @@ const SINCE_5: str = """
     ALTER TABLE issues ADD COLUMN home INTEGER;
     UPDATE issues SET home = id;
     CREATE INDEX issues_home ON issues(home);
-    CREATE TABLE labels(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, kind INTEGER NOT NULL, name TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+    CREATE TABLE labels(id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, kind INTEGER NOT NULL, name TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0);
     CREATE UNIQUE INDEX labels_name ON labels(project, kind, name);
     CREATE TABLE seen(issue INTEGER NOT NULL, release INTEGER NOT NULL, environment INTEGER NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(issue, release, environment)) WITHOUT ROWID;
     CREATE INDEX seen_release ON seen(release, issue);
@@ -106,6 +106,7 @@ const SINCE_5: str = """
     ALTER TABLE alerts ADD COLUMN member INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE issues ADD COLUMN assignee INTEGER;
     ALTER TABLE issues ADD COLUMN link TEXT NOT NULL DEFAULT '';
+    ALTER TABLE issues ADD COLUMN link_by_agent INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE projects ADD COLUMN github TEXT;
     ALTER TABLE projects ADD COLUMN github_sync INTEGER NOT NULL DEFAULT 1;
     CREATE TABLE history(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, member INTEGER NOT NULL, who TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, did TEXT NOT NULL, text TEXT NOT NULL, issue INTEGER NOT NULL, project INTEGER NOT NULL);

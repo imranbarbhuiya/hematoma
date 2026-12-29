@@ -12,6 +12,15 @@ const MOST_KNOWN: u64 = 4_096
 /// How many of the latest releases are looked at for the newest one.
 const LATEST: i64 = 20
 
+/// `labels.told`: it was only in an error, or in another message with the public key of a project.
+const BY_ERROR: i64 = 0
+/// A deploy or somebody with access said so.
+const BY_DEPLOY: i64 = 1
+/// So far somebody only said that an issue will be fixed in it.
+const PROMISED: i64 = -1
+/// When a project has told no release for this long, those in its errors count again.
+const STOPPED_TELLING: i64 = 30 * 24 * HOUR
+
 @derive(sql.Row)
 struct Label {
     id: i64
@@ -40,37 +49,43 @@ fn labels_of(project: i64, kind: i64, scope: i64) -> Vec<Named> needs { sql.Db }
     sql"SELECT name, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM labels i WHERE kind = $kind AND ($project = 0 OR project = $project) AND ($scope = 0 OR 0 IN (SELECT project FROM grants WHERE member = $scope) OR i.project IN (SELECT project FROM grants WHERE member = $scope)) GROUP BY name ORDER BY MIN(first_seen) DESC, MAX(id) DESC LIMIT 100".query_as<Named>()?
 }
 
-pub fn knows_release(project: i64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id FROM labels WHERE project = $project AND kind = $RELEASE AND name = $name".scalar_opt<i64>()?.is_some()
+/// With `promised` also one that somebody only resolved an issue in.
+pub fn knows_release(project: i64, name: str, promised: bool = false) -> bool needs { sql.Db } fails { sql.Error } {
+    let wanted = short(name)
+    let least = if promised { PROMISED } else { BY_ERROR }
+    sql"SELECT id FROM labels WHERE project = $project AND kind = $RELEASE AND name = $wanted AND told >= $least".scalar_opt<i64>()?.is_some()
 }
 
-/// The id of a name, or 0 for none.
-fn Writer.label(mut w: Writer, tx: sql.Tx, project: i64, kind: i64, name: str, mut stored: Stored, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+/// The id of a name, or 0 for none. `told` is BY_ERROR or BY_DEPLOY.
+fn Writer.label(mut w: Writer, tx: sql.Tx, project: i64, kind: i64, name: str, mut stored: Stored, now: i64, told: i64 = BY_ERROR) -> i64 needs { sql.Db } fails { sql.Error } {
     if name.is_empty() { return 0 }
     let key = "$project $kind $name"
     // When it was last seen is only written once an hour.
-    if w.labels.get_cloned(key) is .Some((id, seen)) && now - seen < HOUR { return id }
-    let known = tx.scalar_opt<i64>(sql"UPDATE labels SET last_seen = $now WHERE project = $project AND kind = $kind AND name = $name RETURNING id")?
-    if known.is_none() {
+    if told == BY_ERROR && w.labels.get_cloned(key) is .Some((id, seen)) && now - seen < HOUR { return id }
+    let known = tx.scalar_opt<i64>(sql"UPDATE labels SET last_seen = $now, first_seen = CASE WHEN told = $PROMISED THEN $now ELSE first_seen END, told = MAX(told, $told) WHERE project = $project AND kind = $kind AND name = $name RETURNING id")?
+    // Strangers must not use up what a deploy needs.
+    if known.is_none() && told == BY_ERROR {
         if stored.labels >= MOST_LABELS { return 0 }
         stored.labels += 1
     }
-    let id = known ?? add_label(tx, project, kind, name, now)?
+    let id = known ?? add_label(tx, project, kind, name, now, told)?
     if w.labels.len() >= MOST_KNOWN { w.labels.clear() }
     w.labels.insert(key, (id, now))
     id
 }
 
-fn add_label(tx: sql.Tx, project: i64, kind: i64, name: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    tx.scalar<i64>(sql"INSERT INTO labels(project, kind, name, first_seen, last_seen) VALUES($project, $kind, $name, $now, $now) RETURNING id")?
+fn add_label(tx: sql.Tx, project: i64, kind: i64, name: str, now: i64, told: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"INSERT INTO labels(project, kind, name, first_seen, last_seen, told) VALUES($project, $kind, $name, $now, $now, $told) RETURNING id")?
 }
 
-/// A release that sends no errors is known too, or an issue could not be fixed in it. Whether there is such a project.
-pub fn Writer.see_release(mut w: Writer, tx: sql.Tx, project: i64, name: str, environment: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+/// A release that sends no errors is known too, or an issue could not be fixed in it. `told` if whoever
+/// says so has more than the public key. Whether there is such a project.
+pub fn Writer.see_release(mut w: Writer, tx: sql.Tx, project: i64, name: str, environment: str, told: bool, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return false }
     let stored = w.stored_in(project, now / HOUR)
-    let _ = w.label(tx, project, RELEASE, short(name), mut stored, now)?
-    let _ = w.label(tx, project, ENVIRONMENT, short(environment), mut stored, now)?
+    let how = if told { BY_DEPLOY } else { BY_ERROR }
+    let _ = w.label(tx, project, RELEASE, short(name), mut stored, now, how)?
+    let _ = w.label(tx, project, ENVIRONMENT, short(environment), mut stored, now, how)?
     w.stored.insert(project, stored)
     true
 }
@@ -167,13 +182,27 @@ fn is_older(a: Label, b: Label) -> bool {
 
 fn read_label(tx: sql.Tx, id: i64) -> Option<Label> needs { sql.Db } fails { sql.Error } { tx.query_opt<Label>(sql"SELECT id, name, first_seen FROM labels WHERE id = $id")? }
 
-/// The newest release of a project, of this package if it is said.
+/// The newest release of a project, of this package if it is said. Whoever has the public key can send an error from a
+/// release 999, so for a project whose deploys tell their releases only those count.
 fn newest_release(tx: sql.Tx, project: i64, package: Option<str>) -> Option<Label> needs { sql.Db } fails { sql.Error } {
+    let seen = newest_of(tx, project, package, BY_ERROR)?
+    let .Some(told) = newest_of(tx, project, package, BY_DEPLOY)? else { return seen }
+    if seen is .Some(later) && is_older(told, later) && later.first_seen - told.first_seen > STOPPED_TELLING { return seen }
+    .Some(told)
+}
+
+fn newest_of(tx: sql.Tx, project: i64, package: Option<str>, told: i64) -> Option<Label> needs { sql.Db } fails { sql.Error } {
     let newest: Option<Label> = .None
-    for label in tx.query_as<Label>(sql"SELECT id, name, first_seen FROM labels WHERE project = $project AND kind = $RELEASE ORDER BY first_seen DESC, id DESC LIMIT $LATEST")? {
+    for label in tx.query_as<Label>(sql"SELECT id, name, first_seen FROM labels WHERE project = $project AND kind = $RELEASE AND told = $told ORDER BY first_seen DESC, id DESC LIMIT $LATEST")? {
         if package is .Some(wanted) && package_of(label.name) != wanted { continue }
         if newest is .Some(best) && !is_older(best, label) { continue }
         newest = .Some(label.clone())
     }
     newest
+}
+
+/// The newest release of the app that an issue is from. A repository can have several apps in one project.
+fn newest_for(tx: sql.Tx, home: i64, project: i64) -> Option<Label> needs { sql.Db } fails { sql.Error } {
+    let last = tx.scalar_opt<i64>(sql"SELECT release FROM seen WHERE release != 0 AND issue IN (SELECT id FROM issues WHERE home = $home) ORDER BY last_seen DESC, release DESC LIMIT 1")?
+    newest_release(tx, project, if read_label(tx, last ?? 0)? is .Some(label) { .Some(package_of(label.name)) } else { .None })?
 }

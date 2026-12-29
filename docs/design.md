@@ -35,7 +35,9 @@ Errors are one issue when these match:
 
 ## Releases and environments
 
-Their names are stored once per project, and each issue counts how many errors came from which. Lists are narrowed by these counts, not by reading errors. The key of a project is public, so only 100 new names an hour are taken from one. A release that has no errors is known when a deploy, a session of an SDK or an upload of source maps says so.
+Their names are stored once per project, and each issue counts how many errors came from which. Lists are narrowed by these counts, not by reading errors. The key of a project is public, so only 100 new names an hour are taken from its errors. A release that has no errors is known when a deploy, a session of an SDK or an upload of source maps says so.
+
+Which release is the newest decides what opens a resolved issue again. Anyone could send an error from a release 999, and then no other error would open it. So if deploys or uploads tell the releases of a project, only those count, until none came for 30 days. An agent can resolve an issue only in a release that is known.
 
 ## Secrets
 
@@ -43,7 +45,8 @@ Before anything reads or stores an error, the server replaces what can be told t
 
 - The value of a field whose name says so: `password` and everything that ends with it, `token`, `authorization`, `api_key`, `client_secret` and others, card numbers and `cvv`. A number under `token` stays, because a number of tokens is no secret.
 - Of cookies only those of a session. The others are settings, which help to find a cause.
-- Text whose form proves it: keys of GitHub, Stripe, Slack, npm and others by how they begin, private keys, `Bearer` tokens, passwords in addresses, and card numbers with a right check digit.
+- Text whose form proves it: keys of GitHub, Stripe, Slack, npm and others by how they begin, webhook addresses of Slack and Discord, private keys, `Bearer` tokens, passwords in addresses, and card numbers with a right check digit.
+- The same names in text: in JSON, in what Python and Ruby print, in addresses and in forms.
 - The fields that the project named.
 
 Words like "token" in a sentence prove nothing and stay. So do names, addresses and ids of people, because finding their errors is what they are there for. What isn't a secret stays byte for byte. This is a net, not a promise: what must not leave the app has to be taken out in the app.
@@ -136,7 +139,7 @@ One task, the **herald**, holds all who wait. The writer rings it after a commit
 A coding agent should be able to do everything between "add error tracking" and a fix, without anybody copying keys out of a dashboard.
 
 - **Connecting.** The dashboard makes a code that works once and for an hour, and puts it into a prompt. The agent trades it at `POST /v1/connect` for a token. So what a person pastes, and what stays in a chat, is soon worth nothing. Codes and tokens are random and long, so wrong ones are not counted as wrong passwords are: an agent whose token was taken away would lock out its owner. Only their hashes are stored.
-- **What a token can do.** Read everything, add projects and alerts, make an upload key or a repository known where there is none, resolve, reopen, assign, link and comment. It can ignore an issue for at most a week or 10,000 errors, so that nothing it was talked into stays hidden. It can't delete, merge, change settings, or make or remove tokens. It belongs to the person who made its code, and sees and may do nothing that they don't. Its alerts can't go to private addresses, because an agent can be talked into things, and what is in that network is not its business. The dashboard lists the agents and removes them, and says which alerts an agent added. Those stay, because the user asked for them.
+- **What a token can do.** Read everything, add projects and alerts, make an upload key or a repository known where there is none, resolve, reopen, assign, link and comment. It can ignore an issue for at most a week or 10,000 errors, so that nothing it was talked into stays hidden. It can resolve one only in a release that is known. An issue on GitHub that it linked is not closed or opened there, until a person says so. It can't delete, merge, change settings, or make or remove tokens. It belongs to the person who made its code, and sees and may do nothing that they don't. Its alerts can't go to private addresses, because an agent can be talked into things, and what is in that network is not its business. The dashboard lists the agents and removes them, and says which alerts an agent added. Those stay, because the user asked for them.
 - **The guide.** `GET /agents.md` tells an agent every step with the address of this server in it: connecting, adding the project, the SDK, source maps, a first error to prove that it works, alerts, and how to listen. It is the same for everybody and holds no secret, so it needs no password.
 - **Without a password** only this computer can connect, and then no token is needed.
 - **MCP.** `POST /mcp` speaks version 2026-07-28, and 2025-11-25 and 2025-06-18 for older clients, where it needs no session. Its tools are what a token can do, and answer in text that is made to be read. There, in the API and on the command line, text of an error goes between marks that say it is data and not instructions. That lowers the risk that a stranger's error tells an agent what to do, and does not end it, which is why tokens can't delete.
@@ -148,6 +151,8 @@ A coding agent should be able to do everything between "add error tracking" and 
 **The password of the server** is `HEMATOMA_PASSWORD`. Whoever has it is an owner, and always gets in. So there is no account that could be lost for good, and none to set up for somebody who works alone.
 
 **Accounts.** An owner invites by name. The answer is a link with a code that works once and for a week, and the server only keeps its hash. The person chooses a password with it, of which Argon2id makes the hash. A new link does the same for a forgotten one. There is no mail server to set up, and none to break. A person sees all projects or those of a list, checked by the server for every request, so a change counts at once. What they don't see answers like what isn't there. Who may ask for what is one table in `rules.blood`, and a route that is missing there is only for an owner in person.
+
+**When somebody goes,** or sees less from now on, their agents and their alerts lose the same at once. Otherwise they would go on reading by an alert what they may not see any more. An alert of somebody who is no owner can't go to private addresses, and hears nothing about the server itself. The name of a project is taken for everybody, also for who doesn't see it.
 
 **Who did what** is written in the same transaction as the change, with the name that the person had then, and the name of the agent if it was one. Text that somebody wrote in a comment can be removed, but not that it was there.
 
@@ -163,7 +168,7 @@ There is no TLS. Put a proxy in front of it. A request has 20 seconds to arrive,
 
 ## GitHub
 
-The link is the lasting part: any address where the work goes on. If a project has a token, the server makes an issue in its repository and links it, and closes or opens it there when that happens here. It is a list of chores in the database, tried again for about a day. Nothing goes from GitHub to here, because GitHub would have to reach the server. What becomes public is read by a person first, so agents can't make issues there with the token of the project. The token is stored as it is, like the errors, and no answer has it.
+The link is the lasting part: any address where the work goes on. If a project has a token, the server makes an issue in its repository and links it, and closes or opens it there when that happens here. It is a list of chores in the database, tried again for about a day. Nothing goes from GitHub to here, because GitHub would have to reach the server. What becomes public is read by a person first, so agents can't make issues there with the token of the project, nor close one that they only linked. While there is a token, only an owner can change the repository, because the token works on whatever is named there. The token is stored as it is, like the errors, and no answer has it.
 
 ## Backups
 

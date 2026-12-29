@@ -19,8 +19,8 @@ test "fields with the name of a secret lose their value, and nothing else change
 }
 
 test "of cookies those of a session, and of packages none" {
-    let body = r#"{"request":{"cookies":{"theme":"dark","connect.sid":"s1","PHPSESSID":"s2","auth_v2":"s3","sid":"[Filtered]"},"headers":{"cookie":"theme=dark; sid=1"}},"modules":{"cookie":"0.7.2","token":"1.0"}}"#
-    assert hidden(body)? == body.replace("s1", "[hidden]").replace("s2", "[hidden]").replace("s3", "[hidden]").replace("theme=dark; sid=1", "[hidden]")
+    let body = r#"{"request":{"cookies":{"theme":"dark","remember_web":"s4","connect.sid":"s1","PHPSESSID":"s2","auth_v2":"s3","sid":"[Filtered]"},"headers":{"cookie":"theme=dark; sid=1"}},"modules":{"cookie":"0.7.2","token":"1.0"}}"#
+    assert hidden(body)? == body.replace("s1", "[hidden]").replace("s2", "[hidden]").replace("s3", "[hidden]").replace("s4", "[hidden]").replace("theme=dark; sid=1", "[hidden]")
 }
 
 test "headers that are sent as pairs" {
@@ -28,6 +28,7 @@ test "headers that are sent as pairs" {
     // A list of words is not a pair.
     let words = r#"{"words":["password","is wrong"],"steps":[["token","is","odd"]]}"#
     assert hidden(words)? == r#"{"words":["password","is wrong"],"steps":[["token","[hidden]","odd"]]}"#
+    assert hidden(r#"{"headers":[{"name":"Host","value":"a"},{"name":"Authorization","value":"x y"},{"key":"cookie","enabled":true,"value":"a=b"}]}"#)? == r#"{"headers":[{"name":"Host","value":"a"},{"name":"Authorization","value":"[hidden]"},{"key":"cookie","enabled":true,"value":"[hidden]"}]}"#
 }
 
 test "sentences stay as they are" {
@@ -36,6 +37,7 @@ test "sentences stay as they are" {
         "a=b", "x > y ? password : token", "see https://example.com/a?next=/login&page=2", "https://example.com:8080/a@b", "ghp_short", "eyJ is how they begin", "eyJhbGci.x.y", "git@github.com:a/b.git",
         "\"password\" is required", "password=", "-----BEGIN CERTIFICATE-----", "task-basic", "sk_live_keys_are_read_from_the_vault", "2026-12-29 10:00:00.123456789", "4111 1111 1111 1112",
         "order 4111111111111111000", "id-4111111111111111", "a4111111111111111", "1.4111111111111111", "1735468800000000", "9007199254740991",
+        "can't read 'password': it's empty", "https://example.com/services/T000/B000/abcdefgh12345678", "https://discord.com/api/webhooks/", "user[name]=kim&a[]=1", "'name': 'kim'",
     ] { assert cleaned(text)? == text }
 }
 
@@ -44,19 +46,42 @@ test "what proves by its form that it is a secret" {
     assert cleaned("5555-5555-5555-4444,378282246310005")? == "[hidden],[hidden]"
     assert cleaned("30569309025904")? == "[hidden]"
     assert cleaned("sent ${jwt()}, refused")? == "sent [hidden], refused"
-    for form in ["ghp_", "github_pat_", "glpat-", "sk_live_", "rk_live_", "whsec_", "npm_", "xoxb-", "sk-ant-", "sk-proj-", "hma_", "hmc_", "AIza"] { assert cleaned("key '${token(form)}' is over")? == "key '[hidden]' is over" }
+    for form in ["ghp_", "github_pat_", "glpat-", "sk_live_", "rk_live_", "rk_test_", "xapp-", "whsec_", "npm_", "xoxb-", "sk-ant-", "sk-proj-", "hma_", "hmc_", "AIza"] { assert cleaned("key '${token(form)}' is over")? == "key '[hidden]' is over" }
     assert cleaned("Authorization: Bearer ${token("")}")? == "Authorization: Bearer [hidden]" && cleaned("BASIC ${std.enc.base64_str(std.bytes.of_str("kim:pw"), .Standard)}")? == "BASIC [hidden]"
     assert cleaned("postgres://app:s3cret@db.internal:5432/shop?a=1")? == "postgres://app:[hidden]@db.internal:5432/shop?a=1"
     assert cleaned("GET /reset?user=7&token=abc-1&next=/a password=1")? == "GET /reset?user=7&token=[hidden]&next=/a password=1"
     assert cleaned("password=a%20b&user=kim")? == "password=[hidden]&user=kim"
     assert cleaned("-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\nand")? == "-----BEGIN RSA PRIVATE KEY-----[hidden]-----END RSA PRIVATE KEY-----\nand"
     assert cleaned("-----BEGIN PRIVATE KEY-----\nMIIB")? == "-----BEGIN PRIVATE KEY-----[hidden]"
+    assert cleaned("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQ\n-----END PGP")? == "-----BEGIN PGP PRIVATE KEY BLOCK-----[hidden]-----END PGP"
+    assert cleaned("a=1&user[password]=x1&user%5Bpassword%5D=x2&token[]=x3&b=2")? == "a=1&user[password]=[hidden]&user%5Bpassword%5D=[hidden]&token[]=[hidden]&b=2"
+    assert cleaned("next=%2Fa%3Dkey%3D${token("ghp_")}")? == "next=%2Fa%3Dkey%3D[hidden]"
+    for hook in ["https://hooks.slack.com/services/", "https://discord.com/api/webhooks/"] {
+        assert cleaned("POST ${hook}T0001/B0001/abcdefgh1234 failed")? == "POST ${hook}[hidden] failed"
+        assert hidden("{\"url\":\"${hook.replace("/", "\\/")}T0001\\/B0001\\/abcdefgh1234\"}")? == "{\"url\":\"$hook[hidden]\"}"
+    }
 }
 
 test "JSON inside of a text, also when it is cut off" {
     assert cleaned(r#"{"user":"kim","password" : "a\"b","cvv":123,"n":4}"#)? == r#"{"user":"kim","password" : "[hidden]","cvv":[hidden],"n":4}"#
     assert cleaned(r#"{"user":"kim","password":"hunt"#)? == r#"{"user":"kim","password":"[hidden]"#
     assert cleaned(r#"{"token":null,"token":""}"#)? == r#"{"token":null,"token":""}"#
+}
+
+test "as Python and Ruby write it" {
+    assert cleaned("{'user': 'kim', 'password': 'a\\'b', 'cvv': 123, \"token\": 'x'}")? == "{'user': 'kim', 'password': '[hidden]', 'cvv': [hidden], \"token\": '[hidden]'}"
+    assert cleaned("{\"user\"=>\"kim\", \"password\"=>\"x\"}")? == "{\"user\"=>\"kim\", \"password\"=>\"[hidden]\"}"
+}
+
+test "nothing that is sent keeps the server busy" {
+    provide { std.sys.Host } {
+        for part in ["ghp_", "eyJ-", "${std.enc.base64_str(std.bytes.of_str("{\"alg\":1}"), .UrlNoPad)}-", "sk-ant-", "Bearer ", "basic ", "a://", "a://a:", "\"password\":", "'token'=>", "?token", "&a[", "-----BEGIN ", "4111 ", "/webhooks/", "a@b.c "] {
+            let body = std.bytes.of_str("{\"message\":${std.json.encode(part.repeat(1_000_000 / part.len()))}}")
+            let timer = std.time.Timer.start()
+            let _ = scrub(body, Hide {})?
+            assert timer.elapsed_ms() < 5_000
+        }
+    }
 }
 
 test "an & that is written as a number does not hide a secret from us" { assert hidden(r#"{"url":"\/a?b=1\u0026token=abc"}"#)? == r#"{"url":"/a?b=1&token=[hidden]"}"# }

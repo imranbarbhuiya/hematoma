@@ -2,7 +2,7 @@ namespace hematoma.core
 
 fn resolve(fix: Fix, now: i64, issue: i64 = 1) -> str needs { sql.Db } fails { sql.Error } { if sql.tx_write({ mut tx: sql.Tx => resolve_issue(tx, issue, fix, now)? })? is .Some(done) { done.note() } else { "" } }
 
-fn announce(mut w: Writer, release: str, now: i64) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => w.see_release(tx, 1, release, "production", now)? })? }
+fn announce(mut w: Writer, release: str, now: i64) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => w.see_release(tx, 1, release, "production", true, now)? })? }
 
 fn read(id: i64) -> Watched needs { sql.Db } fails { sql.Error } {
     let .Some(found) = read_issue(id, 0)? else { fail sql.Error.Internal }

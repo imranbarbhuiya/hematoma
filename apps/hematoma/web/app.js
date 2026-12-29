@@ -255,7 +255,7 @@ const MINUTE_CHOICES = [['For a day', 1440], ['For a week', 10_080], ['For a mon
 const COUNT_CHOICES = [10, 100, 1000]
 
 /** The buttons that change its state. Afterwards it is in another list. */
-function stateButtons(issue, releases, again) {
+function stateButtons(issue, newest, again) {
   const change = (what, body) => run(async () => {
     await post(`issues/${issue.id}/${what}`, body)
     leave(issue.id)
@@ -264,7 +264,6 @@ function stateButtons(issue, releases, again) {
   if (issue.resolved || issue.ignored) return [h('button', { id: 'resolve', onclick: () => change('reopen') }, 'Reopen')]
   const resolve = h('button', { class: 'main half', id: 'resolve', onclick: (event) => { event.target.disabled = true; change('resolve') } }, 'Resolve')
   const more = h('button', { class: 'main half more', 'aria-label': 'Resolve in another way' })
-  const newest = releases[0]?.name
   return [
     newest ? unfolding(more, 'Resolve', [
       [`In ${newest}, the newest release`, () => change('resolve', { in: newest })],
@@ -279,6 +278,8 @@ function stateButtons(issue, releases, again) {
 
 /** An issue on GitHub is called owner/name#12, anything else by its host. */
 function shortLink(link) {
+  // Not every address that the server takes is one for this browser.
+  if (!URL.canParse(link)) return link
   const { hostname, pathname } = new URL(link)
   const [, repo, id] = /^\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)$/.exec(pathname) ?? []
   return hostname === 'github.com' && repo ? `${repo}#${id}` : hostname
@@ -389,7 +390,7 @@ async function showIssue(id, errorId, part = '') {
     h('a', { class: 'button close', href: '#/' }, 'All issues'),
     h('header', { class: 'head' },
       h('div', {}, h('h1', {}, issue.title), issue.message ? h('p', { class: 'said' }, issue.message) : null, issue.place ? h('p', { class: 'soft' }, issue.place) : null),
-      h('div', { class: 'actions' }, stateButtons(issue, releases, again), openIn(async () => issuePrompt(id, await text()), said, project?.repo))),
+      h('div', { class: 'actions' }, stateButtons(issue, watched.newest_release, again), openIn(async () => issuePrompt(id, await text()), said, project?.repo))),
     said,
     now ? h('p', { class: issue.resolved || issue.ignored ? 'state' : 'state back' }, now) : '',
     h('dl', { class: 'facts' },
@@ -398,6 +399,8 @@ async function showIssue(id, errorId, part = '') {
       people.length || issue.assignee ? fact('Assigned to', assignee) : null,
       fact('Link', h('span', { class: 'linked' }, issue.link ? outward(issue.link, shortLink(issue.link)) : '', h('button', { class: 'link', onclick: openLinking }, issue.link ? 'Change' : project?.repo ? 'Add a GitHub issue' : 'Add')))),
     linking,
+    issue.link_by_agent && project?.github && project.github_sync && issue.link.toLowerCase().startsWith(`https://github.com/${project.repo}/issues/`.toLowerCase())
+      ? h('p', { class: 'soft small' }, 'An agent chose this link, so resolving here leaves the issue on GitHub open. ', h('button', { class: 'link', onclick: () => tell(said, async () => { await post(`issues/${id}/link`, { url: issue.link }); await again() }) }, 'Close it there too')) : '',
     issue.skipped ? h('p', { class: 'soft small' }, `${issue.skipped === issue.count ? 'They' : `${number.format(issue.skipped)} of them`} were only counted, because too many came within an hour.`) : '',
     days(hours, issue.last_seen),
     h('nav', { class: 'tabs parts', 'aria-label': 'About this issue' }, tab('Error', address(id), !part), tab(timeline.length ? `History (${timeline.length})` : 'History', partAddress(id, 'history'), part === 'history'),
@@ -928,7 +931,7 @@ async function showAlerts() {
     h('h1', {}, 'Alerts'),
     h('p', { class: 'lead' }, 'Get a message when an issue is new, comes back after you resolved it, or suddenly has far more errors than usual. Many at once are gathered into one message.'),
     h('form', { class: 'row', onsubmit: add }, url, which, h('button', { class: 'main' }, 'Add alert')), wrong,
-    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.', state.me.all ? ' An alert for all projects also says when something is wrong with this server, such as a full disk.' : ''),
+    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.', state.me.owner ? ' An alert for all projects also says when something is wrong with this server, such as a full disk.' : ''),
     h('ul', { class: 'alerts' }, alerts.map(alertRow)))
   // Shows whether the message arrived.
   clearTimeout(state.look)
@@ -981,7 +984,7 @@ function personRow(person) {
   return h('li', {}, h('div', {}, h('strong', {}, person.name, person.id === state.me.id ? ' (you)' : ''), h('p', { class: 'soft small' }, `${accessOf(person)}, ${when}.`)),
     person.id === state.me.id ? '' : [h('button', { onclick: change }, 'Change'),
       h('button', { onclick: () => run(again) }, 'New link'),
-      removal('Remove', `${person.name} and their agents are signed out at once. Alerts they added stay, and so does what they wrote.`, async () => { await remove(`members/${person.id}`); await showPeople() })], extra)
+      removal('Remove', `${person.name} and their agents are signed out at once, and their alerts end. What they wrote stays.`, async () => { await remove(`members/${person.id}`); await showPeople() })], extra)
 }
 
 async function showPeople(news = '') {

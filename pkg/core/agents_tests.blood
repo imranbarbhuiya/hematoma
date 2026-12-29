@@ -28,9 +28,9 @@ test "a code works once and for an hour" {
 test "a project of the same name is not made twice" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?
-        let (old, new) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "other", "me/shop", 9)? })?
+        let (old, new) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "other", "me/shop", Caller.master(), 9)? })?
         assert !new && old.id == 1 && old.key == "shop" && old.repo == "me/shop"
-        let (again, _) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "other", "me/else", 9)? })?
+        let (again, _) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "other", "me/else", Caller.master(), 9)? })?
         assert again.repo == "me/shop" && list_projects(0)?.len() == 2
         assert sql.tx_write({ mut tx: sql.Tx => set_upload_key(tx, 1, "k1", true)? })? == .Some("k1")
         assert sql.tx_write({ mut tx: sql.Tx => set_upload_key(tx, 1, "k2", true)? })? == .Some("k1")

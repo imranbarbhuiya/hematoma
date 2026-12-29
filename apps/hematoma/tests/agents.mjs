@@ -227,6 +227,11 @@ test('MCP: tools do what the dashboard does, except deleting', async () => {
   assert.deepEqual(await call('resolve_issue', { issue: 1 }), { text: '{"note":"It opens again with the next error"}', isError: false })
   assert.match((await call('list_issues', { resolved: true })).text, /"title":"Oops"/)
   assert.deepEqual(await call('reopen_issue', { issue: 1 }), { text: 'Done.', isError: false })
+  // The text of an error could have told it a release that will never come.
+  assert.match((await call('resolve_issue', { issue: 1, in: '999.0.0' })).text, /^This project has no release 999\.0\.0/)
+  assert.equal((await post(server, '/v1/projects/1/releases', { version: '1.2.0' })).status, 204)
+  assert.match((await call('resolve_issue', { issue: 1, in: '1.2.0' })).text, /an error from 1\.2\.0 or a newer release/)
+  await call('reopen_issue', { issue: 1 })
   assert.deepEqual(await call('resolve_issue', { issue: 9 }), { text: 'There is no issue 9', isError: true })
   assert.equal((await call('ignore_issue', { issue: 1 })).isError, true)
   assert.equal((await call('ignore_issue', { issue: 1, hours: 169 })).isError, true)

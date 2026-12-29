@@ -134,7 +134,7 @@ Whoever has `HEMATOMA_PASSWORD` is an owner. Under **People** they invite others
 
 - **An owner** sees everything, invites and removes people, deletes, and changes settings.
 - **Everybody else** sees all projects or only the ones you give them. They resolve, ignore, merge, assign and comment issues, and connect agents of their own.
-- **An agent** belongs to who connected it, sees the same projects, and stops when they are removed.
+- **An agent** belongs to who connected it, sees the same projects, and stops when they are removed. So do their alerts.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/history-dark.png">

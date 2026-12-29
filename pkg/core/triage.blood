@@ -125,10 +125,7 @@ pub fn resolve_issue(tx: sql.Tx, issue: i64, fix: Fix, now: i64) -> Option<Resol
     let .Some(home) = home_of(tx, issue)? else { return .None }
     let id = home.id
     let project = home.project
-    let last = tx.scalar_opt<i64>(sql"SELECT release FROM seen WHERE release != 0 AND issue IN (SELECT id FROM issues WHERE home = $id) ORDER BY last_seen DESC, release DESC LIMIT 1")?
-    // A repository can have several apps in one project. The next release is the next one of the same app.
-    let package: Option<str> = if read_label(tx, last ?? 0)? is .Some(label) { .Some(package_of(label.name)) } else { .None }
-    let newest = newest_release(tx, project, package)?
+    let newest = newest_for(tx, id, project)?
     let fixed = BY_ANY
     let label: Option<Label> = .None
     match fix {
@@ -141,7 +138,7 @@ pub fn resolve_issue(tx: sql.Tx, issue: i64, fix: Fix, now: i64) -> Option<Resol
             let wanted = short(name)
             let found = tx.scalar_opt<i64>(sql"SELECT id FROM labels WHERE project = $project AND kind = $RELEASE AND name = $wanted")?
             // It may not be out yet.
-            label = read_label(tx, found ?? add_label(tx, project, RELEASE, wanted, now)?)?
+            label = read_label(tx, found ?? add_label(tx, project, RELEASE, wanted, now, PROMISED)?)?
             fixed = FROM_IT
         },
         .Known => if newest is .Some(release) {
@@ -238,7 +235,7 @@ pub fn merge_issues(tx: sql.Tx, issues: [i64]) -> Merged needs { sql.Db } fails 
         latest = std.num.max(latest, tx.scalar<i64>(sql"SELECT last_seen FROM issues WHERE id = $home")?)
         if tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $home AND resolved IS NULL AND ignored IS NULL")?.is_some() { open = true }
         if home == first { continue }
-        let _ = tx.exec(sql"UPDATE issues SET link = CASE WHEN link = '' THEN (SELECT o.link FROM issues o WHERE o.id = $home) ELSE link END, assignee = COALESCE(assignee, (SELECT o.assignee FROM issues o WHERE o.id = $home)) WHERE id = $first")?
+        let _ = tx.exec(sql"UPDATE issues SET link_by_agent = CASE WHEN link = '' THEN (SELECT o.link_by_agent FROM issues o WHERE o.id = $home) ELSE link_by_agent END, link = CASE WHEN link = '' THEN (SELECT o.link FROM issues o WHERE o.id = $home) ELSE link END, assignee = COALESCE(assignee, (SELECT o.assignee FROM issues o WHERE o.id = $home)) WHERE id = $first")?
         let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $home")?
         let _ = tx.exec(sql"UPDATE issues SET home = $first WHERE home = $home")?
         // Who was to hear of it hears of the other, once.

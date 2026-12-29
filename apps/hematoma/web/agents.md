@@ -184,7 +184,7 @@ Say what you changed and in which files, that the test error arrived, that they 
 | `GET /v1/errors/ID/text` | One error as text |
 | `GET /v1/errors/ID` | One error as it was sent |
 | `GET /v1/search?for=` | The errors of a person, by exact id or email address |
-| `POST /v1/issues/ID/resolve` `{in}`, `/reopen` | After a fix, or if it wasn't one. `in` is a release, `next` or `now` |
+| `POST /v1/issues/ID/resolve` `{in}`, `/reopen` | After a fix, or if it wasn't one. `in` is a release that is known here, `next` or `now` |
 | `POST /v1/issues/ID/ignore` `{minutes, count}` | Hides it for a time, or until so many more errors |
 | `POST /v1/issues/ID/comments` `{text}`, `/assign` `{to}`, `/link` `{url}` | A comment, who takes care of it, and where the work goes on |
 | `POST /v1/projects/ID/releases` `{version, environment}` | Tells the server about a release |

@@ -55,6 +55,10 @@ test "made-up releases come to an end, and the errors get in" {
         assert save(mut w, from(500, "1.0.3"))? == .Again && count("labels")?.to_u64() == MOST_LABELS
         let _ = save(mut w, from(501, "2.0"), HOUR)?
         assert count("labels")?.to_u64() == MOST_LABELS + 1
+        // Strangers can't use up the room of a deploy.
+        for n in 0..MOST_LABELS { let _ = save(mut w, from(600 + n, "9.0.$n"), HOUR)? }
+        announce(mut w, "2.1", HOUR)?
+        assert knows_release(1, "2.1")? && !knows_release(1, "9.0.99")?
     }
 }
 
@@ -64,12 +68,47 @@ test "a transaction that failed takes its new names out of memory too" {
         let w = Writer.new()
         w.begin()
         let failed = try sql.tx_write({ mut tx: sql.Tx =>
-            let _ = w.see_release(tx, 1, "1.0.0", "", 0)?
+            let _ = w.see_release(tx, 1, "1.0.0", "", true, 0)?
             fail sql.Error.Internal
         })
         assert failed.is_err() && w.labels.len() == 1
         w.undo()
         let _ = save(mut w, from(1, "1.0.0"))?
         assert list_labels(1, 0)?.releases.len() == 1
+    }
+}
+
+fn newest() -> str needs { sql.Db } fails { sql.Error } { read(1)?.newest_release ?? "" }
+
+test "a stranger's release does not count where deploys tell theirs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "1.0.0"), 1)?
+        assert newest()? == "1.0.0"
+        announce(mut w, "1.1.0", 2)?
+        for n in 0u64..30 { let _ = save(mut w, from(2 + n, "999.0.$n", "production", "RangeError"), 3)? }
+        assert newest()? == "1.1.0"
+        assert resolve(.Known, 4)?.contains("from 1.1.0 or a newer") && save(mut w, from(40, "1.0.0"), 5)? == .Again
+        assert save(mut w, from(41, "1.1.0"), 6)? == .CameBack
+        // Unless the deploys stopped telling long ago.
+        let _ = save(mut w, from(42, "1.2.0"), 2 + STOPPED_TELLING)?
+        assert newest()? == "1.1.0"
+        let _ = save(mut w, from(43, "1000.0.0"), 3 + STOPPED_TELLING)?
+        assert newest()? == "1000.0.0"
+    }
+}
+
+test "a release that was only promised is not the newest one until it is there" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "abc"), 1)?
+        assert resolve(.In("def"), 2)?.contains("from def") && newest()? == "abc"
+        assert !knows_release(1, "def")? && knows_release(1, "def", true)? && !knows_release(1, "xyz", true)?
+        // It is newer than one that came after the promise.
+        let _ = save(mut w, from(2, "bcd", "production", "RangeError"), 3)?
+        let _ = save(mut w, from(3, "def", "production", "RangeError"), 4)?
+        assert newest()? == "def" && knows_release(1, "def")?
     }
 }

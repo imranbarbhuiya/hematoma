@@ -14,7 +14,7 @@ fn save(mut w: Writer, body: str, now: i64 = 1_000, project: i64 = 1) -> Saved n
 
 fn start() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, WrongFormat } {
     initialize()?
-    for name in ["shop", "billing"] { let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, name, name, "", 0)? })? }
+    for name in ["shop", "billing"] { let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, name, name, "", Caller.master(), 0)? })? }
 }
 
 fn count(what: str) -> i64 needs { sql.Db } fails { sql.Error } {

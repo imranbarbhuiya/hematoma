@@ -1,6 +1,6 @@
 namespace hematoma.core
 
-const SHOWN: Issue = Issue { id: 3, project: 1, title: "TypeError", message: "x is null", place: "total in cart.ts", level: "error", first_seen: 0, last_seen: 86_400_000, count: 2, skipped: 0, resolved: .None, fixed: 0, fixed_in: .None, came_back: .None, ignored: .None, ignored_until: .None, ignored_count: .None, spiked: .None, merged: 0, assignee: .None, assigned_to: .None, link: "" }
+const SHOWN: Issue = Issue { id: 3, project: 1, title: "TypeError", message: "x is null", place: "total in cart.ts", level: "error", first_seen: 0, last_seen: 86_400_000, count: 2, skipped: 0, resolved: .None, fixed: 0, fixed_in: .None, came_back: .None, ignored: .None, ignored_until: .None, ignored_count: .None, spiked: .None, merged: 0, assignee: .None, assigned_to: .None, link: "", link_by_agent: 0 }
 const INFO: ErrorInfo = ErrorInfo { id: 9, issue: 3, project: 1, at: 86_400_000, newer: .None, older: .Some(4) }
 
 fn shown(error: str) -> str { error_text(SHOWN, [], "shop", .Some(INFO), std.bytes.of_str(error)) }

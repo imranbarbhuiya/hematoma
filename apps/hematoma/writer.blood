@@ -6,14 +6,15 @@ enum Change {
     /// `id` is what the sender gets back.
     Save { arrivals: Vec<hematoma.core.Arrival>, id: str }
     AddProject { name: str, key: str, repo: str, base: str }
-    SetRepo { project: i64, repo: str, keep: bool }
+    SetRepo { project: i64, repo: str }
     Resolve { issue: i64, fix: hematoma.core.Fix }
     Reopen(i64)
     /// Until a time, or until this many more errors, or for good if both are 0.
     Ignore { issue: i64, until: i64, more: i64 }
     Merge(Vec<i64>)
     Split(i64)
-    SeeRelease { project: i64, release: str, environment: str, answer: http.Response }
+    /// `told` if whoever says so has more than the public key of the project.
+    SeeRelease { project: i64, release: str, environment: str, told: bool, answer: http.Response }
     DeleteIssue(i64)
     DeleteProject(i64)
     AddAlert { project: i64, url: str, home: str }
@@ -229,7 +230,7 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
             http.Response.json(200, Taken { id: id.clone() })
         },
         .AddProject { name, key, repo, base } => {
-            let (project, new) = hematoma.core.add_project(tx, name, key, repo, now)?
+            let (project, new) = hematoma.core.add_project(tx, name, key, repo, by, now)?
             if !new && !hematoma.core.sees(by.member, project.id)? { return refused(409, "There is a project of this name, which you don't see. Ask an owner for access") }
             if new {
                 hematoma.core.see_own_project(tx, by.member, project.id)?
@@ -237,8 +238,9 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
             }
             http.Response.json(if new { 201 } else { 200 }, project_json(project, base))
         },
-        .SetRepo { project, repo, keep } => {
-            if !hematoma.core.set_repo(tx, project, repo, keep)? { return if keep { refused(409, "There is no such project, or it has a repository, which only the user can change") } else { missing() } }
+        .SetRepo { project, repo } => {
+            let .Some(why) = hematoma.core.set_repo(tx, project, repo, by)? else { return missing() }
+            if !why.is_empty() { return refused(409, why) }
             by.log(tx, .Project(project), "project", if repo.is_empty() { "removed the repository of the project" } else { "set the repository to $repo" }, "", now)?
             http.Response.no_content()
         },
@@ -306,11 +308,11 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
         },
         .DeleteComment(id) => done(hematoma.core.delete_comment(tx, by, id)?),
         .Link { issue, link, made } => {
-            if !hematoma.core.link_issue(tx, issue, link)? { return missing() }
+            if !hematoma.core.link_issue(tx, issue, link, by.agent != 0 && !made)? { return missing() }
             by.log(tx, .Issue(issue), "linked", if link.is_empty() { "removed the link" } else if made { "made $link" } else { "linked this to $link" }, "", now)?
             http.Response.json(200, LinkJson { link: link.clone() })
         },
-        .SeeRelease { project, release, environment, answer } => if writer.see_release(tx, project, release, environment, now)? { answer.clone() } else { missing() },
+        .SeeRelease { project, release, environment, told, answer } => if writer.see_release(tx, project, release, environment, told, now)? { answer.clone() } else { missing() },
         .DeleteIssue(id) => {
             by.log(tx, .Issue(id), "deleted", "deleted the issue $id", "", now)?
             done(writer.delete_issue(tx, id)?)

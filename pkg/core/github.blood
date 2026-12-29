@@ -23,8 +23,9 @@ pub fn github_issue(link: str) -> Option<GithubIssue> {
 }
 
 /// Remembers to open or close it there, if it has a counterpart in the repository of its project, and a token for that.
+/// Not if an agent chose the counterpart: the text of an error could have told it which.
 fn ask_github(tx: sql.Tx, issue: i64, open: bool, now: i64) needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = tx.query_opt<LinkRow>(sql"SELECT i.link, p.repo FROM issues i JOIN projects p ON p.id = i.project WHERE i.id = $issue AND i.link != '' AND p.github IS NOT NULL AND p.github_sync = 1")? else { return }
+    let .Some(row) = tx.query_opt<LinkRow>(sql"SELECT i.link, p.repo FROM issues i JOIN projects p ON p.id = i.project WHERE i.id = $issue AND i.link != '' AND i.link_by_agent = 0 AND p.github IS NOT NULL AND p.github_sync = 1")? else { return }
     let .Some(there) = github_issue(row.link) else { return }
     if !std.text.eq_ignore_ascii_case(there.repo, row.repo) { return }
     let opens: i64 = if open { 1 } else { 0 }

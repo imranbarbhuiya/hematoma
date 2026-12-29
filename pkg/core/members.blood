@@ -119,9 +119,9 @@ pub struct Person {
     name: str
 }
 
-/// Whom an issue of this project can be assigned to. With 0 everybody.
-pub fn who_sees(project: i64) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, name FROM members WHERE $project = 0 OR id IN (SELECT member FROM grants WHERE project IN (0, $project)) ORDER BY lower(name)".query_as<Person>()?
+/// Whom an issue of this project can be assigned to. With 0 everybody who sees a project that `scope` sees too.
+pub fn who_sees(project: i64, scope: i64) -> Vec<Person> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name FROM members WHERE ($project = 0 AND ($scope = 0 OR 0 IN (SELECT project FROM grants WHERE member = $scope))) OR id IN (SELECT member FROM grants WHERE project IN (0, $project) OR ($project = 0 AND project IN (SELECT project FROM grants WHERE member = $scope))) ORDER BY lower(name)".query_as<Person>()?
 }
 
 /// Why this can't be a name, or "". An agent has to tell a name from "me" and "nobody".
@@ -203,23 +203,30 @@ fn grant(tx: sql.Tx, member: i64, access: Access) needs { sql.Db } fails { sql.E
     }
 }
 
-/// The name of the member, if there is one with this id.
+/// Their alerts for what they no longer see end with it. The name of the member, if there is one with this id.
 pub fn change_member(tx: sql.Tx, member: i64, owner: bool, access: Access) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let rank: i64 = if owner { 1 } else { 0 }
     let .Some(name) = tx.scalar_opt<str>(sql"UPDATE members SET owner = $rank WHERE id = $member RETURNING name")? else { return .None }
     grant(tx, member, if owner { .All } else { access })?
+    // Or somebody would go on reading by their alerts what they may not see any more.
+    let _ = tx.exec(sql"DELETE FROM alerts WHERE member = $member AND 0 NOT IN (SELECT project FROM grants WHERE member = $member) AND project NOT IN (SELECT project FROM grants WHERE member = $member)")?
+    let _ = tx.exec(sql"DELETE FROM notices WHERE alert NOT IN (SELECT id FROM alerts)")?
+    // What only an owner's alerts may do.
+    if !owner { let _ = tx.exec(sql"UPDATE alerts SET by_agent = 1 WHERE member = $member")? }
     // Nobody works on what they can't see.
     let _ = tx.exec(sql"UPDATE issues SET assignee = NULL WHERE assignee = $member AND 0 NOT IN (SELECT project FROM grants WHERE member = $member) AND project NOT IN (SELECT project FROM grants WHERE member = $member)")?
     .Some(name)
 }
 
-/// With their agents. What they did stays in the history, under their name. The name, if there was one with this id.
+/// With their agents and their alerts. What they did stays in the history, under their name. The name, if there was one with this id.
 pub fn delete_member(tx: sql.Tx, member: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let .Some(name) = name_of_member(tx, member)? else { return .None }
     let _ = tx.exec(sql"DELETE FROM members WHERE id = $member")?
     let _ = tx.exec(sql"DELETE FROM grants WHERE member = $member")?
     let _ = tx.exec(sql"DELETE FROM agents WHERE member = $member")?
     let _ = tx.exec(sql"DELETE FROM codes WHERE member = $member")?
+    let _ = tx.exec(sql"DELETE FROM alerts WHERE member = $member")?
+    let _ = tx.exec(sql"DELETE FROM notices WHERE alert NOT IN (SELECT id FROM alerts)")?
     let _ = tx.exec(sql"UPDATE issues SET assignee = NULL WHERE assignee = $member")?
     .Some(name)
 }

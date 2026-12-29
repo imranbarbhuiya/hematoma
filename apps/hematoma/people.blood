@@ -132,7 +132,7 @@ fn person_meant(name: str, project: i64, caller: hematoma.core.Caller) -> Option
     let wanted = name.trim()
     if wanted.is_empty() || std.text.eq_ignore_ascii_case(wanted, "nobody") { return .Some(0) }
     if std.text.eq_ignore_ascii_case(wanted, "me") { return if caller.member == 0 { .None } else { .Some(caller.member) } }
-    for person in hematoma.core.who_sees(project)? { if std.text.eq_ignore_ascii_case(person.name, wanted) || "${person.id}" == wanted { return .Some(person.id) } }
+    for person in hematoma.core.who_sees(project, caller.member)? { if std.text.eq_ignore_ascii_case(person.name, wanted) || "${person.id}" == wanted { return .Some(person.id) } }
     .None
 }
 

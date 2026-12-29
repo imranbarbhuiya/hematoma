@@ -10,7 +10,7 @@ fn joins(code: str, password: str, now: i64) -> bool needs { sql.Db } fails { sq
 
 fn by(member: i64, name: str, agent: str = "") -> Caller { Caller { member, name: name.clone(), owner: false, agent: if agent.is_empty() { 0 } else { 9 }, agent_name: agent.clone() } }
 
-fn relink(link: str) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => link_issue(tx, 1, link)? })? }
+fn relink(link: str, by_agent: bool = false) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => link_issue(tx, 1, link, by_agent)? })? }
 
 test "an invitation works once, for a week, and a new one replaces it" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
@@ -47,7 +47,10 @@ test "members see their projects, and nothing of the others" {
         assert project_of_issue(2)? == .Some(2) && project_of_error(1)? == .Some(1) && project_of_error(9)?.is_none()
         for project in [0i64, 1, 2] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", by(kim, "Kim"), 0)? })? }
         assert list_alerts(0)?.len() == 3 && list_alerts(kim)?.len() == 1 && list_alerts(kim)?[0].who == "Kim" && list_alerts(kim)?[0].by_agent
-        assert who_sees(1)?.len() == 1 && who_sees(2)?.len() == 2
+        assert who_sees(1, 0)?.len() == 1 && who_sees(2, 0)?.len() == 2
+        // Kim doesn't learn that there is a Max.
+        let max = invite("Max", false, .Some([1]), "c")?
+        assert who_sees(0, 0)?.len() == 3 && who_sees(0, lee)?.len() == 3 && who_sees(0, kim)?.len() == 2 && who_sees(0, max)?.len() == 2 && who_sees(0, 77)?.len() == 1
     }
 }
 
@@ -119,7 +122,7 @@ test "a linked issue is closed and opened on GitHub too" {
         relink("https://github.com/me/shop/issues/7")?
         let _ = resolve(.Now, 2)?
         assert next_chore()?.is_none()
-        assert sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 1, "Me/shop")? && set_github(tx, 1, .Some("t"), true)? && !set_github(tx, 9, .None, true)? })?
+        assert sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 1, "Me/shop", Caller.master())? == .Some("") && set_github(tx, 1, .Some("t"), true)? && !set_github(tx, 9, .None, true)? })?
         assert (if github_access(1)? is .Some(a) { a.token == "t" && a.repo == "Me/shop" } else { false }) && github_access(2)?.is_none()
         let _ = resolve(.Now, 3)?
         let .Some(close) = next_chore()? else { fail sql.Error.Internal }
@@ -137,6 +140,51 @@ test "a linked issue is closed and opened on GitHub too" {
             let _ = resolve(.Now, 7)?
             assert next_chore()?.is_none()
         }
+        // The text of an error could have told an agent which one to close.
+        relink("https://github.com/me/shop/issues/8", true)?
+        let _ = resolve(.Now, 8)?
+        assert next_chore()?.is_none() && read(1)?.issue.link_by_agent == 1
+        relink("https://github.com/me/shop/issues/8")?
+        relink("https://github.com/me/shop/issues/8", true)?
+        let _ = resolve(.Now, 9)?
+        assert next_chore()?.is_some()
+    }
+}
+
+/// Why not, or "".
+fn rename(repo: str, by: Caller) -> str needs { sql.Db } fails { sql.Error } { sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 1, repo, by)? })? ?? "no project" }
+
+test "who gets the token of a project to work elsewhere is for an owner to say" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let owner = Caller { member: 1, name: "Lee", owner: true, agent: 0, agent_name: "" }
+        let agent = Caller { member: 1, name: "Lee", owner: true, agent: 3, agent_name: "cli" }
+        assert rename("me/shop", agent)?.is_empty() && rename("me/shop", agent)?.is_empty() && !rename("me/other", agent)?.is_empty() && rename("me/web", by(2, "Kim"))?.is_empty()
+        assert sql.tx_write({ mut tx: sql.Tx => set_github(tx, 1, .Some("t"), true)? })?
+        assert !rename("me/other", by(2, "Kim"))?.is_empty() && !rename("", by(2, "Kim"))?.is_empty() && rename("", owner)?.is_empty()
+        assert !rename("me/other", agent)?.is_empty() && github_access(1)?.is_none()
+        let (project, _) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "x", "me/other", agent, 0)? })?
+        assert project.repo.is_empty() && rename("me/shop", owner)?.is_empty() && github_access(1)?.is_some()
+        assert sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 9, "a/b", owner)?.is_none() })?
+    }
+}
+
+test "alerts end with the access of who added them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let kim = invite("Kim", true, .All, "a")?
+        let owner = Caller { member: kim, name: "Kim", owner: true, agent: 0, agent_name: "" }
+        for project in [0i64, 1, 2] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", owner, 0)? })? }
+        assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, 0, "http://a/c", "", Caller.master(), 0)? })?
+        let _ = save(mut w, sample(1), 1)?
+        assert count("notices")? == 3 && !list_alerts(0)?[0].by_agent
+        assert sql.tx_write({ mut tx: sql.Tx => change_member(tx, kim, false, .All)?.is_some() })?
+        assert list_alerts(0)?.len() == 4 && list_alerts(0)?[0].by_agent && !list_alerts(0)?[3].by_agent
+        assert sql.tx_write({ mut tx: sql.Tx => change_member(tx, kim, false, .Some([2]))?.is_some() })?
+        assert list_alerts(0)?.len() == 2 && list_alerts(0)?[0].project == 2 && count("notices")? == 1
+        assert sql.tx_write({ mut tx: sql.Tx => delete_member(tx, kim)?.is_some() })?
+        assert list_alerts(0)?.len() == 1 && list_alerts(0)?[0].member == 0 && count("notices")? == 1
     }
 }
 
