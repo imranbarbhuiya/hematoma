@@ -136,6 +136,11 @@ Whoever has `HEMATOMA_PASSWORD` is an owner. Under **People** they invite others
 - **Everybody else** sees all projects or only the ones you give them. They resolve, ignore, merge, assign and comment issues, and connect agents of their own.
 - **An agent** belongs to who connected it, sees the same projects, and stops when they are removed.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/history-dark.png">
+  <img src="docs/history-light.png" alt="The history of an issue: Claude Code for Lee Park wrote what it found and resolved it, and Hematoma opened it again when it came back">
+</picture>
+
 Each issue has a history with the comments and with what was done, by whom, such as "Claude Code for Kim resolved this in shop@2.4.0". The page **Log** has everything that people and agents did. Both stay as long as the issue or the server.
 
 ## Work on issues
