@@ -47,9 +47,16 @@ const HOOKS: [str; 7] = ["hooks.slack.com/services/", "hooks.slack.com/triggers/
 
 /// In small letters, without what separates its words.
 pub fn plain_name(name: str) -> str {
-    let out = ""
-    for c in std.text.ascii_lower_str(name).chars() { if c != '-' && c != '_' && c != '.' && c != ' ' { std.text.push_char(mut out, c) } }
-    out
+    let bytes: [u8] = name
+    for c in bytes {
+        if !std.text.is_ascii_upper(c) && c != '-' && c != '_' && c != '.' && c != ' ' { continue }
+        let out = std.bytes.Bytes.with_capacity(name.len())
+        for b in bytes {
+            if b != '-' && b != '_' && b != '.' && b != ' ' { out.push_byte(std.text.ascii_lower(b)) }
+        }
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+    name.clone()
 }
 
 @derive(Copy, Eq)
@@ -208,13 +215,18 @@ fn is_filtered(raw: [u8]) -> bool { is_at(raw, 0, "[filtered]") || is_at(raw, 0,
 fn text_end(body: [u8], at: u64) -> u64 fails { NotJson } {
     let i = at + 1
     while i < body.len() {
+        i = std.bytes.find_byte2(body, i, body.len(), '"', '\\')
+        if i == body.len() { break }
         if body[i] == '"' { return i }
-        i += if body[i] == '\\' { 2 } else { 1 }
+        i += 2
     }
     fail NotJson {}
 }
 
-fn text_in(body: [u8], at: u64, end: u64) -> str { std.json.Cursor.new(body[at..end + 1]).as_str() ?? std.text.from_utf8_lossy(body[at + 1..end]) }
+fn text_in(body: [u8], at: u64, end: u64) -> str {
+    if std.bytes.find_byte(body, at + 1, end, '\\') == end { return std.text.from_utf8_lossy(body[at + 1..end]) }
+    std.json.Cursor.new(body[at..end + 1]).as_str() ?? std.text.from_utf8_lossy(body[at + 1..end])
+}
 
 /// Nearly every text has nothing that looks like a secret, so this looks at each letter once before anything else does.
 /// The text is as JSON writes it.

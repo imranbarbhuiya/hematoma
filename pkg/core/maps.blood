@@ -223,6 +223,8 @@ struct Spot {
 
 /// Nothing if no frame has a map.
 pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64, purpose: MapUse = .Group) -> Option<Readable> needs { sql.Db } fails { sql.Error, Damaged } {
+    // A name made of ASCII letters and underscores can only be escaped with \u00xx.
+    if std.bytes.find(body, 0, body.len(), "debug_meta") == body.len() && std.bytes.find(body, 0, body.len(), "\\u00") == body.len() { return .None }
     let root = std.json.Cursor.new(body)
     let images = images_of(root)
     if images.is_empty() || sql"SELECT id FROM maps WHERE project = $project LIMIT 1".scalar_opt<i64>()?.is_none() { return .None }

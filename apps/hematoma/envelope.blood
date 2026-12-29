@@ -63,6 +63,6 @@ fn read_envelope(envelope: [u8]) -> Envelope fails { Refusal } {
 }
 
 fn line_end(bytes: [u8], from: u64) -> u64 {
-    for i in from..bytes.len() { if bytes[i] == '\n' { return i } }
-    bytes.len()
+    if from >= bytes.len() { return bytes.len() }
+    std.bytes.find_byte(bytes, from, bytes.len(), '\n')
 }
