@@ -992,7 +992,7 @@ Hematoma is an error tracker at ADDRESS. It keeps the errors of the user's apps 
 {{password}}
 You need a token. The prompt has a code for it, which begins with `hmc_`, works once, and ends after an hour. If it doesn't work any more, ask the user for a new one: they find it at ADDRESS under Agents.
 
-With the `hematoma` command, for macOS on Apple silicon and for Linux:
+With the `hematoma` command, for macOS on Apple silicon and for Linux. Skip the download if `hematoma --version` says 0.3.0 or later:
 
 ```sh
 mkdir -p ~/.local/bin
