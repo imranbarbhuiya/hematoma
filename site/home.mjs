@@ -1,7 +1,7 @@
 // The first page. Its text for agents is pages/index.md, and both have to say the same.
 import { logoOf } from './icons.mjs'
 
-const SPACE = [['Node', '30,000', 8997, 589], ['Python', '30,000', 7632, 417], ['Node', '3,000', 8918, 1057], ['Python', '3,000', 7617, 489]]
+const SPACE = [['Node', '30,000', 8990, 585], ['Python', '30,000', 7704, 418], ['Node', '3,000', 8861, 1062], ['Python', '3,000', 7699, 522]]
 const number = (n) => n.toLocaleString('en-US')
 
 export function home({ SITE, BASE, PROMPT, draw, code, tabs, icon, sheet, targets, VERSION }) {
@@ -62,7 +62,7 @@ ${draw.loop()}
 <div><dt>Your server</dt><dd>${logos(['Linux', 'macOS', 'Docker', 'Caddy', 'nginx'])}<p>One program, and a proxy with TLS in front of it. It copies itself once a day, to a folder or to S3, and tells you when something is wrong with it. ${link('/docs/install/', 'Install')}, ${link('/docs/backups/', 'Backups')}, ${link('/docs/monitoring/', 'Watch the server')}</p></dd></div></dl></section>
 
 <section class="space"><div><h2>Every error, in little space</h2><p>Hematoma samples nothing and throws nothing away, except for secrets, and when an app crashes in a loop. Each error is stored as its difference from the first of its kind.</p>
-<details><summary>How this was measured</summary><p>With 0.2 on an M2 Mac mini, with two made-up apps. With few errors of a kind there is less to save. For the rows of 3,000, take the first 3,000 lines of each file.</p>${code('bench/errors/make.sh 30000\nnode bench/run.mjs ./hematoma bench/errors/node.jsonl\nnode bench/run.mjs ./hematoma bench/errors/python.jsonl', 'sh')}</details></div>
+<details><summary>How this was measured</summary><p>Each number is the median of three runs on an M2 Mac mini with two made-up apps. With few errors of a kind there is less to save. For the rows of 3,000, take the first 3,000 lines of each file.</p>${code('bench/errors/make.sh 30000\nnode bench/run.mjs ./hematoma bench/errors/node.jsonl\nnode bench/run.mjs ./hematoma bench/errors/python.jsonl', 'sh')}</details></div>
 <table><caption>Bytes for each error <span><i></i>sent by the SDK</span> <span><i class="kept"></i>in the file</span></caption><thead><tr><th>Errors</th><th>Sent by the SDK, and in the file</th></tr></thead><tbody>${SPACE.map(([app, count, sent, kept]) => `<tr><th scope="row">${logoOf(app)}${app}<span>${count}</span></th><td><span class="bar" style="--w:${(sent / 90).toFixed(1)}"><i></i>${number(sent)}</span><span class="bar kept" style="--w:${(kept / 90).toFixed(1)}"><i></i>${number(kept)}</span></td></tr>`).join('')}</tbody></table></section>
 
 <section class="before"><h2>Good to know before you start</h2><ul>

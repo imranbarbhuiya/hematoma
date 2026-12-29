@@ -40,16 +40,16 @@ No tracing and no session replay, and it takes no crashes of native mobile apps.
 
 ## Space in the file
 
-Each error is stored as its difference from the first of its kind, so there is less to save with few errors of a kind. Measured with 0.2 on an M2 Mac mini, with two made-up apps:
+Each error is stored as its difference from the first of its kind, so there is less to save with few errors of a kind. Each number is the median of three runs on an M2 Mac mini with two made-up apps.
 
 | Errors | Sent by the SDK | In the file |
 |---|---|---|
-| Node, 3,000 | 8,918 B each | 1,057 B each |
-| Node, 30,000 | 8,997 B each | 589 B each |
-| Python, 3,000 | 7,617 B each | 489 B each |
-| Python, 30,000 | 7,632 B each | 417 B each |
+| Node, 3,000 | 8,861 B each | 1,062 B each |
+| Node, 30,000 | 8,990 B each | 585 B each |
+| Python, 3,000 | 7,699 B each | 522 B each |
+| Python, 30,000 | 7,704 B each | 418 B each |
 
-To measure it yourself, in the repository. For the rows of 3,000, take the first 3,000 lines of each file:
+Run these commands in the repository. For the rows of 3,000, take the first 3,000 lines of each file.
 
 ```sh
 bench/errors/make.sh 30000

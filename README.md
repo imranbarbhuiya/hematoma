@@ -248,24 +248,32 @@ The file doesn't get smaller by itself, but new errors use the space again, and 
 
 ## How small, and how fast
 
-Errors of one kind are nearly the same text, so each is stored as its difference from the first, and they are packed in groups. These are errors that the Sentry SDKs really send, from two small apps with 28 bugs between them, sent over HTTP on an M2 Mac mini:
+Errors of one kind are nearly the same text, so each is stored as its difference from the first, and they are packed in groups. Two small apps with 28 bugs between them sent these errors through the Sentry SDKs. We replayed them over HTTP with 64 senders on an M2 Mac mini.
 
 | Errors | Sent by the SDK | In the file | Smaller | Stored per second |
 |---|---:|---:|---:|---:|
-| Node, 3,000 | 8,918 B each | 1,057 B each | 8.4× | 3,687 |
-| Node, 30,000 | 8,997 B each | 589 B each | 15.3× | 3,504 |
-| Python, 3,000 | 7,617 B each | 489 B each | 15.6× | 4,839 |
-| Python, 30,000 | 7,632 B each | 417 B each | 18.3× | 3,766 |
+| Node, 3,000 | 8,861 B each | 1,062 B each | 8.3× | 6,742 |
+| Node, 30,000 | 8,990 B each | 585 B each | 15.4× | 6,903 |
+| Python, 3,000 | 7,699 B each | 522 B each | 14.8× | 8,017 |
+| Python, 30,000 | 7,704 B each | 418 B each | 18.4× | 7,207 |
 
-"In the file" is the whole file divided by the number of errors, indexes included. Every error is read back and compared byte for byte. With few errors of a kind there is less to save: 300 Node errors became 3.4 times smaller. The server used at most 45 MB of memory. Each row is the middle one of three runs. The apps and their visitors are made up, so expect other numbers from yours. To repeat it, with Node 24 and Python 3:
+"In the file" is the whole file after shutdown divided by the number of errors, indexes included. The benchmark restarts the server and compares every error byte for byte. The server answered only after flushing each transaction to disk. With 30,000 errors its resident memory after the last answer was 55 MiB for Node and 50 MiB for Python.
+
+Each number is the median of three runs. The apps and their visitors are made up, so expect other numbers from yours. To repeat it with Node 24 and Python 3, build the program below and run the following commands.
 
 ```sh
 bench/errors/make.sh 30000
-node bench/run.mjs ./hematoma bench/errors/node.jsonl
-node bench/run.mjs ./hematoma bench/errors/python.jsonl
+for sdk in node python; do
+  head -3000 bench/errors/$sdk.jsonl > bench/errors/$sdk-small.jsonl
+done
+for round in 1 2 3; do
+  for sdk in node-small python-small node python; do
+    node bench/run.mjs ./hematoma "bench/errors/$sdk.jsonl" 64
+  done
+done
 ```
 
-For the rows of 3,000, take the first 3,000 lines of each file.
+[More benchmarks](bench/README.md) measure latency under load, CPU, source maps, and the first page of a dashboard with a million errors.
 
 ## Build it
 
