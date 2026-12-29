@@ -9,7 +9,7 @@ Ask the user, unless they said so already:
 - **On this computer,** to try it, or for an app that runs only here.
 - **On a server** that they can reach with `ssh`. An app that others use needs this, because it has to reach Hematoma. Ask for the domain it should have, such as `errors.example.com`, and whether its DNS points there already.
 
-Look whether it is there first: `curl -sS http://127.0.0.1:7718/v1/me` on that computer answers with JSON that has a `version`. Then go on with step 4.
+Look whether it is there first: `curl -sS http://127.0.0.1:7718/agents.md` on that computer answers with a page that begins with "# Set up Hematoma". Then go on with step 4.
 
 ## 2. Make a password
 
@@ -58,9 +58,9 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/hematoma.plist
 
 If another program has port 7718, choose a free one with `--port`, or with `-p` for Docker, and use it from here on.
 
-Then look: `curl -sS http://127.0.0.1:7718/v1/me` answers.
+Then look: `curl -sS http://127.0.0.1:7718/agents.md` answers.
 
-**On a server** it also needs a proxy with TLS in front of it. If there is one already, add Hematoma to it, and change nothing else there. If there is none, Caddy is the least work. The README has the settings for Caddy and for nginx. Then `https://errors.example.com/v1/me` answers from outside.
+**On a server** it also needs a proxy with TLS in front of it. If there is one already, add Hematoma to it, and change nothing else there. If there is none, Caddy is the least work. The README has the settings for Caddy and for nginx. Then `https://errors.example.com/agents.md` answers from outside, and names that address.
 
 ## 4. Connect
 
