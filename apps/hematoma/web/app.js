@@ -156,7 +156,7 @@ function drawFilters() {
   }
   const { releases, environments } = state.labels
   const people = state.people.length ? [...(state.me.id ? [['me', 'Mine']] : []), ['nobody', 'Assigned to nobody'], ...state.people.filter((one) => one.id !== state.me.id).map((one) => [String(one.id), one.name])] : []
-  const made = [choice('environment', 'All environments', environments.map(({ name }) => [name, name])), choice('release', 'All releases', releases.map(({ name }) => [name, name])), choice('assignee', 'Any assignee', people)]
+  const made = [choice('environment', 'Environment', environments.map(({ name }) => [name, name])), choice('release', 'Release', releases.map(({ name }) => [name, name])), choice('assignee', 'Assignee', people)]
   if (!$('.filters').contains(document.activeElement) || document.activeElement.value === state[document.activeElement.id]) $('.filters').replaceChildren(...made.filter(Boolean))
 }
 
@@ -619,7 +619,7 @@ function openIn(take, said, repo = '') {
   }
   drawHalves()
   return unfolding(toggle, 'Open in', [...TARGETS.map((target) => [target.name, () => open(target), target.icon]),
-    ['Copy prompt', () => tell(said, async () => { await copyText(take()); said.replaceChildren('The prompt is copied.') })]], main)
+    ['Copy prompt', () => tell(said, async () => { await copyText(take()); said.replaceChildren('The prompt is copied.') }), COPY_ICON]], main)
 }
 
 /** Text with a code or a token in it, which is made only when somebody takes the text. */

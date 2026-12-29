@@ -174,7 +174,7 @@ function drawFilters() {
   }
   const { releases, environments } = state.labels
   const people = state.people.length ? [...(state.me.id ? [['me', 'Mine']] : []), ['nobody', 'Assigned to nobody'], ...state.people.filter((one) => one.id !== state.me.id).map((one) => [String(one.id), one.name])] : []
-  const made = [choice('environment', 'All environments', environments.map(({ name }) => [name, name])), choice('release', 'All releases', releases.map(({ name }) => [name, name])), choice('assignee', 'Any assignee', people)]
+  const made = [choice('environment', 'Environment', environments.map(({ name }) => [name, name])), choice('release', 'Release', releases.map(({ name }) => [name, name])), choice('assignee', 'Assignee', people)]
   if (!$('.filters').contains(document.activeElement) || document.activeElement.value === state[document.activeElement.id]) $('.filters').replaceChildren(...made.filter(Boolean))
 }
 
@@ -637,7 +637,7 @@ function openIn(take, said, repo = '') {
   }
   drawHalves()
   return unfolding(toggle, 'Open in', [...TARGETS.map((target) => [target.name, () => open(target), target.icon]),
-    ['Copy prompt', () => tell(said, async () => { await copyText(take()); said.replaceChildren('The prompt is copied.') })]], main)
+    ['Copy prompt', () => tell(said, async () => { await copyText(take()); said.replaceChildren('The prompt is copied.') }), COPY_ICON]], main)
 }
 
 /** Text with a code or a token in it, which is made only when somebody takes the text. */
@@ -1416,7 +1416,7 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin-top: 1.25rem; }
 .facts dt { color: var(--soft); font-size: .875rem; }
 .facts dd { font-weight: 600; overflow-wrap: anywhere; }
-.plain { background-color: transparent; background-position: right .5rem center, right .15rem center; border-color: transparent; padding: 0 1.2rem 0 0; margin: -1px -1px -1px -5px; font-weight: 600; max-width: 12rem; }
+.plain { background-color: transparent; background-position: right .5rem center, right .15rem center; border-color: transparent; padding: 0 1.2rem 0 0; margin: -1px; font-weight: 600; max-width: 12rem; }
 .linked { display: inline-flex; flex-wrap: wrap; gap: 0 .75rem; }
 .linked button { font-weight: 600; }
 .state { margin-top: .75rem; max-width: 38rem; }
