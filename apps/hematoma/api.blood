@@ -48,6 +48,7 @@ const IGNORE: u32 = 45
 const MERGE: u32 = 46
 const SPLIT: u32 = 47
 const ADD_RELEASE: u32 = 48
+const REMOVE_RELEASE: u32 = 69
 const HIDE: u32 = 49
 const MEMBERS: u32 = 50
 const ADD_MEMBER: u32 = 51
@@ -110,6 +111,7 @@ pub layer Routes(wires: view Wires): http.Exchange {
         b.add_with_plan(.Post, "/v1/merge", MERGE, small)?
         b.add_with_plan(.Get, "/v1/labels", LABELS, small)?
         b.add_with_plan(.Post, "/v1/projects/{id}/releases", ADD_RELEASE, small)?
+        b.add_with_plan(.Delete, "/v1/projects/{id}/releases", REMOVE_RELEASE, small)?
         b.add_with_plan(.Delete, "/v1/issues/{id}", DELETE_ISSUE, small)?
         b.add_with_plan(.Delete, "/v1/projects/{id}", DELETE_PROJECT, small)?
         b.add_with_plan(.Get, "/v1/alerts", ALERTS, small)?
@@ -350,8 +352,9 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
         ADD_RELEASE => {
             let release = field(req, "version").trim()
             if release.is_empty() || release.len() > 200 { return .Reply(refused(400, "A release needs a version of at most 200 characters")) }
-            return .Change(.SeeRelease { project: id, release, environment: field(req, "environment"), told: true, answer: http.Response.no_content() })
+            return .Change(.SeeRelease { project: id, release, environment: field(req, "environment"), from: .Caller, answer: http.Response.no_content() })
         },
+        REMOVE_RELEASE => return .Change(.WithdrawRelease { project: id, release: query(req, "version") }),
         DELETE_ISSUE => return .Change(.DeleteIssue(id)),
         ADD_UPLOAD_KEY => {
             let random = std.sys.Random.bytes(32) ?? return .Reply(busy())
@@ -468,8 +471,8 @@ fn may_delete_alert(id: i64, by: hematoma.core.Caller) -> bool needs { sql.Db } 
 fn refuse_release(name: str, issue: i64, by: hematoma.core.Caller) -> str needs { sql.Db } fails { sql.Error } {
     if by.agent == 0 || !(fix_named(name) is .In(_)) { return "" }
     let project = hematoma.core.project_of_issue(issue)? ?? return ""
-    if hematoma.core.knows_release(project, name.trim(), true)? { return "" }
-    "This project has no release ${hematoma.core.short(name.trim())}. Leave it out, and the issue opens again with an error from a release that should have the fix"
+    if hematoma.core.is_release(project, name.trim())? { return "" }
+    "No deploy of this project told a release ${hematoma.core.short(name.trim())}. Leave it out, and the issue opens again with an error from a release that should have the fix"
 }
 
 fn fix_named(name: str) -> hematoma.core.Fix {
@@ -647,7 +650,7 @@ fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) 
     // Sessions, traces and the like are not kept, and the SDK need not know.
     if arrivals.is_empty() {
         let taken = http.Response.json(200, Taken { id: "" })
-        return if release.is_empty() || hematoma.core.knows_release(project, release)? { .Reply(taken) } else { .Change(.SeeRelease { project, release, environment, told: false, answer: taken }) }
+        return if release.is_empty() || hematoma.core.knows_release(project, release)? { .Reply(taken) } else { .Change(.SeeRelease { project, release, environment, from: .Stranger, answer: taken }) }
     }
     .Change(.Save { id: std.enc.hex_str(arrivals[0].report.uuid), arrivals })
 }

@@ -34,7 +34,14 @@ fn github_loop(wires: Wires) needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys
             },
         }
         match move wires.github.recv_timeout(std.num.max(wait, 1).to_u64() * 1_000_000) {
-            .Ok(.Look) | .Err(.Timeout) => (),
+            // Nobody waits for the answer to one of these.
+            .Ok(.Look) | .Err(.Timeout) => loop {
+                match move wires.github.try_recv() {
+                    .Ok(.Look) => continue,
+                    .Ok(.Make { issue, title, body, access, by, job }) => make_issue(wires, issue, title, body, access, by, move job),
+                    .Err(_) => break,
+                }
+            },
             .Ok(.Make { issue, title, body, access, by, job }) => make_issue(wires, issue, title, body, access, by, move job),
             .Err(.Closed) => return,
         }

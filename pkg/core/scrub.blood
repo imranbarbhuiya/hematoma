@@ -43,7 +43,7 @@ const KEY_FORMS: [(str, u64); 22] = [
 const KEY_TRIED: u64 = 64
 
 /// Whoever knows such an address can write to the channel behind it.
-const HOOKS: [str; 4] = ["hooks.slack.com/services/", "discord.com/api/webhooks/", "discordapp.com/api/webhooks/", "discord.com/api/v10/webhooks/"]
+const HOOKS: [str; 7] = ["hooks.slack.com/services/", "hooks.slack.com/triggers/", "hooks.slack.com/workflows/", "discord.com/api/webhooks/", "discordapp.com/api/webhooks/", "discord.com/api/v9/webhooks/", "discord.com/api/v10/webhooks/"]
 
 /// In small letters, without what separates its words.
 pub fn plain_name(name: str) -> str {
@@ -236,9 +236,10 @@ fn may_hold_secret(raw: [u8]) -> bool {
             '?' | '&' => { asked = true },
             '=' => if asked || (i >= 1 && raw[i - 1] == '\'') { return true },
             ':' => if i >= 1 && raw[i - 1] == '\'' { return true },
+            '\'' => if i >= 2 && (raw[i - 1] == '>' || (raw[i - 1] == ' ' && raw[i - 2] == ':')) { return true },
             '/' => {
                 let end = if i >= 1 && raw[i - 1] == '\\' { i - 1 } else { i }
-                if end >= 8 && (is_at(raw, end - 8, "services") || is_at(raw, end - 8, "webhooks")) { return true }
+                if end >= 8 && (is_at(raw, end - 8, "services") || is_at(raw, end - 8, "webhooks") || is_at(raw, end - 8, "triggers") || is_at(raw, end - 8, "orkflows")) { return true }
             },
             ' ' => {
                 if i >= 5 && (raw[i - 1] == 'r' || raw[i - 1] == 'R' || raw[i - 1] == 'c' || raw[i - 1] == 'C') && (word_ends(raw, i, "bearer") || word_ends(raw, i, "basic")) { return true }
@@ -313,11 +314,12 @@ fn secret_at(text: [u8], at: u64, hide: Hide, mut tried: u64) -> Option<(u64, u6
     // Also after a letter that is written as a number, like %3D.
     let begins = at == 0 || !std.text.is_ascii_alnum(text[at - 1]) || (at >= 3 && text[at - 3] == '%')
     if std.text.is_ascii_digit(c) { return if begins { card_at(text, at) } else { .None } }
-    if c == ':' { return login_at(text, at) }
+    if c == ':' { return if is_at(text, at, "://") { login_at(text, at) } else { symbol_at(text, at + 1, hide) } }
     if c == '"' || (c == '\'' && begins) { return field_at(text, at, hide) }
     if c == '/' { return hook_at(text, at + 1) }
     if at == 0 || c == '?' || c == '&' { if parameter_at(text, if c == '?' || c == '&' { at + 1 } else { at }, hide) is .Some(found) { return .Some(found) } }
     if c == '-' { return private_key_at(text, at) }
+    if c == '{' || c == ',' { return symbol_at(text, after_spaces(text, at + 1), hide) }
     if !begins || !std.text.is_ascii_alnum(c) { return .None }
     match std.text.ascii_lower(c) {
         'b' => scheme_at(text, at),
@@ -373,12 +375,16 @@ fn is_card(digits: [u64]) -> bool {
 fn login_at(text: [u8], at: u64) -> Option<(u64, u64)> {
     if at == 0 || !is_at(text, at, "://") || !std.text.is_ascii_alnum(text[at - 1]) { return .None }
     let password: u64 = 0
+    let digits = true
     let i = at + 3
     while i < text.len() && i < at + 1_000 {
         let c = text[i]
         if c == '@' { return if password > 0 && i > password { .Some((password, i)) } else { .None } }
+        // After a port comes no password, and there are passwords with these in them.
+        if (c == '?' || c == '#') && digits { return .None }
+        if password > 0 && !std.text.is_ascii_digit(c) { digits = false }
         if c == ':' && password == 0 { password = i + 1 }
-        if c <= ' ' || c == '/' || c == '?' || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>' { return .None }
+        if c <= ' ' || c == '/' || c == '"' || c == '\'' || c == '<' || c == '>' { return .None }
         i += 1
     }
     .None
@@ -395,9 +401,32 @@ fn field_at(text: [u8], at: u64, hide: Hide) -> Option<(u64, u64)> {
     if end >= text.len() { return .None }
     let i = after_spaces(text, end + 1)
     if i >= text.len() || (text[i] != ':' && !is_at(text, i, "=>")) { return .None }
-    let secret = hide.secret(std.text.from_utf8_lossy(text[at + 1..end]))
+    value_at(text, if text[i] == ':' { i + 1 } else { i + 2 }, hide.secret(std.text.from_utf8_lossy(text[at + 1..end])))
+}
+
+/// `{password: "xyz"}` and `:password => "xyz"`, as Ruby and Node.js print it. Only in braces, because a sentence can say
+/// unexpected token: "x".
+fn symbol_at(text: [u8], at: u64, hide: Hide) -> Option<(u64, u64)> {
+    let from = if at < text.len() && text[at] == ':' { at + 1 } else { at }
+    let end = from
+    while end < text.len() && (std.text.is_ascii_alnum(text[end]) || text[end] == '_') {
+        if end - from > LONGEST_FIELD { return .None }
+        end += 1
+    }
+    if end == from { return .None }
+    let i = after_spaces(text, end)
+    let arrow = is_at(text, i, "=>")
+    let braces = at > 0 && text[at - 1] != ':' && i == end && is_at(text, i, ": ")
+    if !arrow && !braces { return .None }
+    value_at(text, i + 2, hide.secret(std.text.from_utf8_lossy(text[from..end])))
+}
+
+/// The value that begins there or after spaces, without its quotes.
+fn value_at(text: [u8], at: u64, secret: Secret) -> Option<(u64, u64)> {
     if secret == .No { return .None }
-    i = after_spaces(text, if text[i] == ':' { i + 1 } else { i + 2 })
+    let i = after_spaces(text, at)
+    // The bytes of Python.
+    if i + 1 < text.len() && text[i] == 'b' && (text[i + 1] == '"' || text[i + 1] == '\'') { i += 1 }
     if i >= text.len() { return .None }
     let from = i
     let quote = text[i]

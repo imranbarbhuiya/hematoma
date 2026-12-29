@@ -90,7 +90,7 @@ pub fn try_to_write() needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx: sql.Tx => { let _ = tx.exec(sql"UPDATE secret SET value = value WHERE id = 1")? } }?
 }
 
-pub fn open_issues() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM issues WHERE home = id AND resolved IS NULL AND ignored IS NULL".scalar<i64>()? }
+pub fn open_issues(now: i64) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM issues WHERE home = id AND resolved IS NULL AND (ignored IS NULL OR ignored_until <= $now)".scalar<i64>()? }
 
 pub fn unsent_alerts() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(DISTINCT alert) FROM notices".scalar<i64>()? }
 

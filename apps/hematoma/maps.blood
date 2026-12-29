@@ -47,7 +47,7 @@ fn upload_maps(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Cl
         // Of a release only its name counts.
         RELEASE => {
             let name = req.param(1) ?? field(req, "version")
-            .Change(.SeeRelease { project, release: name.clone(), environment: "", told: true, answer: http.Response.bytes(200, std.bytes.of_str("{\"version\":${std.json.encode(name)},\"projects\":[]}")).with_content_type("application/json") })
+            .Change(.SeeRelease { project, release: name.clone(), environment: "", from: .Build, answer: http.Response.bytes(200, std.bytes.of_str("{\"version\":${std.json.encode(name)},\"projects\":[]}")).with_content_type("application/json") })
         },
         UPLOAD_OPTIONS => .Reply(http.Response.json(200, UploadOptions {
             url: "${own_address(req)}/api/0/organizations/${req.param(0) ?? ""}/chunk-upload/",

@@ -13,8 +13,8 @@ enum Change {
     Ignore { issue: i64, until: i64, more: i64 }
     Merge(Vec<i64>)
     Split(i64)
-    /// `told` if whoever says so has more than the public key of the project.
-    SeeRelease { project: i64, release: str, environment: str, told: bool, answer: http.Response }
+    SeeRelease { project: i64, release: str, environment: str, from: Teller, answer: http.Response }
+    WithdrawRelease { project: i64, release: str }
     DeleteIssue(i64)
     DeleteProject(i64)
     AddAlert { project: i64, url: str, home: str }
@@ -44,6 +44,17 @@ enum Change {
     DeleteMember(i64)
     /// Somebody asked for a backup.
     BackUp
+}
+
+/// Who says that there is a release.
+@derive(Copy, Eq)
+enum Teller {
+    /// Has only the public key of the project.
+    Stranger
+    /// Has the key for uploads.
+    Build
+    /// Somebody with a name, or their agent.
+    Caller
 }
 
 /// A change, and who wants it. Errors and uploads come with a key, and are nobody's.
@@ -213,6 +224,7 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, acts: Vec<Act>) -> Vec
 /// Does one change, and writes down who did it.
 fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: Outcome, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
     let by = act.by
+    if !hematoma.core.is_current(tx, by)? { return refused(403, "This account or agent was removed or changed just now") }
     match act.change {
         .Save { arrivals, id } => {
             for arrival in arrivals {
@@ -309,11 +321,21 @@ fn perform(mut writer: hematoma.core.Writer, tx: sql.Tx, act: Act, mut outcome: 
         },
         .DeleteComment(id) => done(hematoma.core.delete_comment(tx, by, id)?),
         .Link { issue, link, made } => {
-            if !hematoma.core.link_issue(tx, issue, link, by.agent != 0 && !made)? { return missing() }
+            if !hematoma.core.link_issue(tx, issue, link, by.agent != 0 && !made, now)? { return missing() }
             by.log(tx, .Issue(issue), "linked", if link.is_empty() { "removed the link" } else if made { "made $link" } else { "linked this to $link" }, "", now)?
             http.Response.json(200, LinkJson { link: link.clone() })
         },
-        .SeeRelease { project, release, environment, told, answer } => if writer.see_release(tx, project, release, environment, told, now)? { answer.clone() } else { missing() },
+        .SeeRelease { project, release, environment, from, answer } => {
+            let news = from == .Caller && !hematoma.core.is_told(tx, project, release)?
+            if !writer.see_release(tx, project, release, environment, from != .Stranger, now)? { return missing() }
+            if news { by.log(tx, .Project(project), "release", "told the release $release", "", now)? }
+            answer.clone()
+        },
+        .WithdrawRelease { project, release } => {
+            if !hematoma.core.withdraw_release(tx, project, release)? { return missing() }
+            by.log(tx, .Project(project), "release", "removed the release $release", "", now)?
+            http.Response.no_content()
+        },
         .DeleteIssue(id) => {
             by.log(tx, .Issue(id), "deleted", "deleted the issue $id", "", now)?
             done(writer.delete_issue(tx, id)?)

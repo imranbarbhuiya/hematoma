@@ -49,7 +49,7 @@ fn look(wires: Wires, setup: Setup, now: i64) needs { sql.Db, Room } fails { sql
         wires.pulse.total.store(room.total, .Relaxed)
     }
     wires.pulse.size.store(Room.size(), .Relaxed)
-    wires.pulse.open.store(hematoma.core.open_issues()?, .Relaxed)
+    wires.pulse.open.store(hematoma.core.open_issues(now)?, .Relaxed)
     let found = troubles(wires, setup, now)?
     if wires.pulse.stuck.load(.Acquire) != 0 || !hematoma.core.differs(found)? { return }
     if sql.tx_write({ mut tx: sql.Tx => hematoma.core.keep_warnings(tx, found, now)? })? { let _ = wires.alerts.try_send(true) }

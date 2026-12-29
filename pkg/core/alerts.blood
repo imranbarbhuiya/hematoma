@@ -68,9 +68,11 @@ fn hint(url: str) -> str {
     "$host/…${path[path.floor_char_boundary(path.len() - 4)..]}"
 }
 
-/// `home` is where the dashboard is, for the links. Whether there is such a project.
+/// `home` is where the dashboard is, for the links. Whether there is such a project that they see: that may have changed
+/// since they asked.
 pub fn add_alert(tx: sql.Tx, project: i64, url: str, home: str, by: Caller, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if project != 0 && tx.scalar_opt<i64>(sql"SELECT id FROM projects WHERE id = $project")?.is_none() { return false }
+    if by.member != 0 && tx.scalar_opt<i64>(sql"SELECT 1 FROM grants WHERE member = ${by.member} AND project IN (0, $project) LIMIT 1")?.is_none() { return false }
     let agent: i64 = if by.is_trusted() { 0 } else { 1 }
     let _ = tx.exec(sql"INSERT INTO alerts(project, url, home, created, test, next, tries, by_agent, member) VALUES($project, $url, $home, $now, 1, 0, 0, $agent, ${by.member})")?
     true

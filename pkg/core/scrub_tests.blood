@@ -34,7 +34,7 @@ test "headers that are sent as pairs" {
 test "sentences stay as they are" {
     for text in [
         "Unexpected token: foo", "Invalid password for kim@example.com", "token expired", "the bearer of this letter arrived", "Bearer authentication-is-required-here", "basic understanding", "Basic auth failed",
-        "a=b", "x > y ? password : token", "see https://example.com/a?next=/login&page=2", "https://example.com:8080/a@b", "https://example.com:8443?email=a@b.example", "https://example.com:8443#a@b", "ghp_short", "eyJ is how they begin", "eyJhbGci.x.y", "git@github.com:a/b.git",
+        "a=b", "x > y ? password : token", "see https://example.com/a?next=/login&page=2", "https://example.com:8080/a@b", "https://example.com:8443?email=a@b.example", "https://example.com:8443#a@b", "unexpected token: \"x\"", "wrong password: 'x'", "Foo::token", "{name: \"kim\"}", "a, token of love", "ghp_short", "eyJ is how they begin", "eyJhbGci.x.y", "git@github.com:a/b.git",
         "\"password\" is required", "password=", "-----BEGIN CERTIFICATE-----", "task-basic", "sk_live_keys_are_read_from_the_vault", "2026-12-29 10:00:00.123456789", "4111 1111 1111 1112",
         "order 4111111111111111000", "id-4111111111111111", "a4111111111111111", "1.4111111111111111", "1735468800000000", "9007199254740991",
         "can't read 'password': it's empty", "https://example.com/services/T000/B000/abcdefgh12345678", "https://discord.com/api/webhooks/", "user[name]=kim&a[]=1", "'name': 'kim'",
@@ -49,6 +49,7 @@ test "what proves by its form that it is a secret" {
     for form in ["ghp_", "github_pat_", "glpat-", "sk_live_", "rk_live_", "rk_test_", "xapp-", "whsec_", "npm_", "xoxb-", "sk-ant-", "sk-proj-", "hma_", "hmc_", "AIza"] { assert cleaned("key '${token(form)}' is over")? == "key '[hidden]' is over" }
     assert cleaned("Authorization: Bearer ${token("")}")? == "Authorization: Bearer [hidden]" && cleaned("BASIC ${std.enc.base64_str(std.bytes.of_str("kim:pw"), .Standard)}")? == "BASIC [hidden]"
     assert cleaned("postgres://app:s3cret@db.internal:5432/shop?a=1")? == "postgres://app:[hidden]@db.internal:5432/shop?a=1"
+    assert cleaned("postgres://app:a?b#c@db/shop")? == "postgres://app:[hidden]@db/shop"
     assert cleaned("GET /reset?user=7&token=abc-1&next=/a password=1")? == "GET /reset?user=7&token=[hidden]&next=/a password=1"
     assert cleaned("password=a%20b&user=kim")? == "password=[hidden]&user=kim"
     assert cleaned("-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\nand")? == "-----BEGIN RSA PRIVATE KEY-----[hidden]-----END RSA PRIVATE KEY-----\nand"
@@ -56,7 +57,7 @@ test "what proves by its form that it is a secret" {
     assert cleaned("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQ\n-----END PGP")? == "-----BEGIN PGP PRIVATE KEY BLOCK-----[hidden]-----END PGP"
     assert cleaned("a=1&user[password]=x1&user%5Bpassword%5D=x2&token[]=x3&b=2")? == "a=1&user[password]=[hidden]&user%5Bpassword%5D=[hidden]&token[]=[hidden]&b=2"
     assert cleaned("next=%2Fa%3Dkey%3D${token("ghp_")}")? == "next=%2Fa%3Dkey%3D[hidden]"
-    for hook in ["https://hooks.slack.com/services/", "https://discord.com/api/webhooks/"] {
+    for hook in ["https://hooks.slack.com/services/", "https://hooks.slack.com/triggers/", "https://hooks.slack.com/workflows/", "https://discord.com/api/v10/webhooks/", "https://discord.com/api/webhooks/"] {
         assert cleaned("POST ${hook}T0001/B0001/abcdefgh1234 failed")? == "POST ${hook}[hidden] failed"
         assert hidden("{\"url\":\"${hook.replace("/", "\\/")}T0001\\/B0001\\/abcdefgh1234\"}")? == "{\"url\":\"$hook[hidden]\"}"
     }
@@ -71,11 +72,14 @@ test "JSON inside of a text, also when it is cut off" {
 test "as Python and Ruby write it" {
     assert cleaned("{'user': 'kim', 'password': 'a\\'b', 'cvv': 123, \"token\": 'x'}")? == "{'user': 'kim', 'password': '[hidden]', 'cvv': [hidden], \"token\": '[hidden]'}"
     assert cleaned("{\"user\"=>\"kim\", \"password\"=>\"x\"}")? == "{\"user\"=>\"kim\", \"password\"=>\"[hidden]\"}"
+    assert cleaned("{:user=>\"kim\", :password=>\"x\"}")? == "{:user=>\"kim\", :password=>\"[hidden]\"}"
+    assert cleaned("{user: \"kim\", password: \"x\", cvv: 123}")? == "{user: \"kim\", password: \"[hidden]\", cvv: [hidden]}"
+    assert cleaned("{ user: 'kim', apiKey: 'x' }")? == "{ user: 'kim', apiKey: '[hidden]' }" && cleaned("{'token': b'x'}")? == "{'token': b'[hidden]'}"
 }
 
 test "nothing that is sent keeps the server busy" {
     provide { std.sys.Host } {
-        for part in ["ghp_", "eyJ-", "${std.enc.base64_str(std.bytes.of_str("{\"alg\":1}"), .UrlNoPad)}-", "sk-ant-", "Bearer ", "basic ", "a://", "a://a:", "\"password\":", "'token'=>", "?token", "&a[", "-----BEGIN ", "4111 ", "/webhooks/", "a@b.c "] {
+        for part in ["ghp_", "eyJ-", "${std.enc.base64_str(std.bytes.of_str("{\"alg\":1}"), .UrlNoPad)}-", "sk-ant-", "Bearer ", "basic ", "a://", "a://a:", "\"password\":", "'token'=>", "?token", "&a[", "-----BEGIN ", "4111 ", "/webhooks/", "a@b.c ", ":a", "{a", ",password: ", "{                ", ":token=>"] {
             let body = std.bytes.of_str("{\"message\":${std.json.encode(part.repeat(1_000_000 / part.len()))}}")
             let timer = std.time.Timer.start()
             let _ = scrub(body, Hide {})?

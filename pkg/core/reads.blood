@@ -156,7 +156,7 @@ pub fn read_issue(id: i64, since: i64, now: i64 = 0) -> Option<Watched> needs { 
     let home = issue.id
     let parts = if issue.merged == 0 { [] } else { sql"SELECT id, title, message, place, count FROM issues WHERE home = $home AND id != $home ORDER BY id".query_as<Part>()? }
     let project = issue.project
-    let latest = sql.tx_with(.ReadOnly) { mut tx: sql.Tx => newest_for(tx, home, project)? }?
+    let latest = sql.tx_with(.ReadOnly) { mut tx: sql.Tx => newest_for(tx, home, project, now)? }?
     .Some(Watched { newest_release: if latest is .Some(l) { .Some(l.name.clone()) } else { .None }, hours: hours_of(home, since)?, newest: newest_error(home)?, parts, releases: seen_releases(home)?, environments: seen_environments(home)?, timeline: timeline(home)?, issue })
 }
 
@@ -241,7 +241,7 @@ pub fn find_errors(what: str, before: i64, scope: i64) -> HitPage needs { sql.Db
 /// Whether it is new.
 pub fn add_project(tx: sql.Tx, name: str, key: str, repo: str, by: Caller, now: i64) -> (Project, bool) needs { sql.Db } fails { sql.Error } {
     let new = tx.exec(sql"INSERT INTO projects(name, key, repo, created) SELECT $name, $key, $repo, $now WHERE NOT EXISTS (SELECT 1 FROM projects WHERE name = $name)")? == 1
-    if !new && !repo.is_empty() {
+    if !new && !repo.is_empty() && (by.member == 0 || tx.scalar_opt<i64>(sql"SELECT 1 FROM grants g JOIN projects p ON g.project IN (0, p.id) WHERE g.member = ${by.member} AND p.name = $name LIMIT 1")?.is_some()) {
         let trusted: i64 = if by.is_trusted() { 1 } else { 0 }
         let _ = tx.exec(sql"UPDATE projects SET repo = $repo WHERE name = $name AND repo = '' AND ($trusted = 1 OR github IS NULL)")?
     }

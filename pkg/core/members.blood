@@ -134,6 +134,14 @@ pub fn refuse_name(name: str) -> str {
     ""
 }
 
+/// Whether they may still do what they could when they asked. Meanwhile somebody may have removed them, or their agent.
+pub fn is_current(tx: sql.Tx, by: Caller) -> bool needs { sql.Db } fails { sql.Error } {
+    if by.agent != 0 && tx.scalar_opt<i64>(sql"SELECT id FROM agents WHERE id = ${by.agent}")?.is_none() { return false }
+    if by.member == 0 { return true }
+    let least: i64 = if by.owner { 1 } else { 0 }
+    tx.scalar_opt<i64>(sql"SELECT id FROM members WHERE id = ${by.member} AND owner >= $least")?.is_some()
+}
+
 // Changes. These run inside the writer's transaction.
 
 /// Which projects somebody sees.

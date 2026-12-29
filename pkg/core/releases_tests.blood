@@ -78,7 +78,7 @@ test "a transaction that failed takes its new names out of memory too" {
     }
 }
 
-fn newest() -> str needs { sql.Db } fails { sql.Error } { read(1)?.newest_release ?? "" }
+fn newest(now: i64 = 0) -> str needs { sql.Db } fails { sql.Error } { if read_issue(1, 0, now)? is .Some(found) { found.newest_release ?? "" } else { "" } }
 
 test "a stranger's release does not count where deploys tell theirs" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
@@ -91,11 +91,15 @@ test "a stranger's release does not count where deploys tell theirs" {
         assert newest()? == "1.1.0"
         assert resolve(.Known, 4)?.contains("from 1.1.0 or a newer") && save(mut w, from(40, "1.0.0"), 5)? == .Again
         assert save(mut w, from(41, "1.1.0"), 6)? == .CameBack
-        // Unless the deploys stopped telling long ago.
-        let _ = save(mut w, from(42, "1.2.0"), 2 + STOPPED_TELLING)?
-        assert newest()? == "1.1.0"
-        let _ = save(mut w, from(43, "1000.0.0"), 3 + STOPPED_TELLING)?
-        assert newest()? == "1000.0.0"
+        // Neither can an agent name it.
+        assert !is_release(1, "999.0.1")? && is_release(1, "1.1.0")?
+        // Unless the deploys stopped telling long ago. What was made up before that counts for nothing.
+        announce(mut w, "1.1.0", 9)?
+        let _ = save(mut w, from(42, "1.2.0"), 10)?
+        assert newest(9 + STOPPED_TELLING)? == "1.1.0" && newest(10 + STOPPED_TELLING)? == "1.2.0"
+        // Telling the same one again is telling.
+        announce(mut w, "1.1.0", 20)?
+        assert newest(10 + STOPPED_TELLING)? == "1.1.0"
     }
 }
 
@@ -105,10 +109,50 @@ test "a release that was only promised is not the newest one until it is there" 
         let w = Writer.new()
         let _ = save(mut w, from(1, "abc"), 1)?
         assert resolve(.In("def"), 2)?.contains("from def") && newest()? == "abc"
-        assert !knows_release(1, "def")? && knows_release(1, "def", true)? && !knows_release(1, "xyz", true)?
+        assert !knows_release(1, "def")? && is_release(1, "def")? && !is_release(1, "xyz")?
         // It is newer than one that came after the promise.
         let _ = save(mut w, from(2, "bcd", "production", "RangeError"), 3)?
         let _ = save(mut w, from(3, "def", "production", "RangeError"), 4)?
         assert newest()? == "def" && knows_release(1, "def")?
+    }
+}
+
+test "a fix in a release that is not real does not stay closed for good" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "1.0.1"), 1)?
+        let _ = save(mut w, from(2, "1.0.2"), 2)?
+        announce(mut w, "1.0.2", 2)?
+        announce(mut w, "99.0.0", 3)?
+        assert resolve(.Known, 4)?.contains("from 99.0.0")
+        // An old copy, one that was there, and a very old one that shows up only now.
+        for (n, old) in [(3u64, "1.0.1"), (4, "1.0.2"), (5, "0.9.0")] { assert save(mut w, from(n, old), 5)? == .Again }
+        // But this is what came next.
+        assert save(mut w, from(6, "1.0.3"), 6)? == .CameBack
+        // An owner can say that it was a mistake.
+        assert resolve(.Known, 7)?.contains("from 99.0.0")
+        assert sql.tx_write({ mut tx: sql.Tx => withdraw_release(tx, 1, "99.0.0")? && !withdraw_release(tx, 1, "99.0.0")? && !withdraw_release(tx, 1, "98")? })?
+        assert newest()? == "1.0.2" && !is_release(1, "99.0.0")? && list_labels(1, 0)?.releases.len() == 4
+        assert save(mut w, from(7, "1.0.1"), 8)? == .CameBack
+        // An error doesn't bring it back, a deploy does.
+        let _ = save(mut w, from(8, "99.0.0"), 9)?
+        assert newest()? == "1.0.2"
+        announce(mut w, "99.0.0", 10)?
+        assert newest()? == "99.0.0"
+    }
+}
+
+test "each app of a project has a newest release, and one that is made up is none" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        let _ = save(mut w, from(1, "api@1.4.0"), 1)?
+        announce(mut w, "api@1.5.0", 2)?
+        for n in 0u64..30 { announce(mut w, "ui@1.0.$n", 3)? }
+        let _ = save(mut w, from(2, "api@999.0.0", "production", "RangeError"), 4)?
+        assert newest()? == "api@1.5.0"
+        let _ = save(mut w, from(3, "evil@1.0.0"), 5)?
+        assert newest()? == "api@1.5.0"
     }
 }

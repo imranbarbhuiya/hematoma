@@ -10,7 +10,7 @@ fn joins(code: str, password: str, now: i64) -> bool needs { sql.Db } fails { sq
 
 fn by(member: i64, name: str, agent: str = "") -> Caller { Caller { member, name: name.clone(), owner: false, agent: if agent.is_empty() { 0 } else { 9 }, agent_name: agent.clone() } }
 
-fn relink(link: str, by_agent: bool = false) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => link_issue(tx, 1, link, by_agent)? })? }
+fn relink(link: str, by_agent: bool = false) needs { sql.Db } fails { sql.Error } { assert sql.tx_write({ mut tx: sql.Tx => link_issue(tx, 1, link, by_agent, 50)? })? }
 
 test "an invitation works once, for a week, and a new one replaces it" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
@@ -45,7 +45,7 @@ test "members see their projects, and nothing of the others" {
         assert list_issues(.{ scope: kim })?.issues[0].project == 2 && find_errors("1", 0, kim)?.errors.is_empty()
         assert sees(kim, 2)? && !sees(kim, 1)? && !sees(kim, 0)? && sees(lee, 0)? && sees(lee, 5)? && sees(0, 0)? && !sees(77, 1)?
         assert project_of_issue(2)? == .Some(2) && project_of_error(1)? == .Some(1) && project_of_error(9)?.is_none()
-        for project in [0i64, 1, 2] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", by(kim, "Kim"), 0)? })? }
+        for (project, who) in [(0i64, Caller.master()), (1, Caller.master()), (2, by(kim, "Kim"))] { assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, project, "http://a/b", "", who, 0)? })? }
         assert list_alerts(0)?.len() == 3 && list_alerts(kim)?.len() == 1 && list_alerts(kim)?[0].who == "Kim" && list_alerts(kim)?[0].by_agent
         assert who_sees(1, 0)?.len() == 1 && who_sees(2, 0)?.len() == 2
         // Kim doesn't learn that there is a Max.
@@ -156,12 +156,40 @@ test "a linked issue is closed and opened on GitHub too" {
         relink("https://github.com/me/shop/issues/8")?
         relink("https://github.com/me/shop/issues/8", true)?
         let _ = resolve(.Now, 9)?
-        assert next_chore()?.is_some()
+        let .Some(wanted) = next_chore()? else { fail sql.Error.Internal }
+        // To say the same link once more changes nothing.
+        relink("https://github.com/me/shop/issues/8", true)?
+        assert (if next_chore()? is .Some(chore) { chore.issue == wanted.issue && chore.open == 0 } else { false })
+        // A person who confirms the link of an agent wants what was done already to be done there too.
+        relink("https://github.com/me/shop/issues/11", true)?
+        assert next_chore()?.is_none()
+        relink("https://github.com/me/shop/issues/11")?
+        assert (if next_chore()? is .Some(chore) { chore.open == 0 && chore.link.ends_with("/11") } else { false })
     }
 }
 
 /// Why not, or "".
 fn rename(repo: str, by: Caller) -> str needs { sql.Db } fails { sql.Error } { sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 1, repo, by)? })? ?? "no project" }
+
+test "GitHub hears the state of merged and split issues" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        assert sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 1, "me/shop", Caller.master())? == .Some("") && set_github(tx, 1, .Some("t"), true)? })?
+        for (n, kind) in [(1u64, "TypeError"), (2, "RangeError")] { let _ = save(mut w, sample(n, kind), 1)? }
+        assert sql.tx_write({ mut tx: sql.Tx => link_issue(tx, 2, "https://github.com/me/shop/issues/5", false, 0)? })?
+        // The close of the second one is still waiting when it is merged into the first.
+        let _ = resolve(.Now, 2)?
+        let _ = resolve(.Now, 2, 2)?
+        assert merge([1, 2], 3)? == 1 && (if next_chore()? is .Some(chore) { chore.issue == 1 && chore.open == 0 && chore.link.ends_with("/5") } else { false })
+        // The link goes back to where it came from, with what is waiting.
+        split(2)?
+        assert read(1)?.issue.link.is_empty() && read(2)?.issue.link.ends_with("/5")
+        assert (if next_chore()? is .Some(chore) { chore.issue == 2 && chore.open == 0 } else { false })
+        let _ = sql.tx_write({ mut tx: sql.Tx => reopen_issue(tx, 1, 4)? })?
+        assert (if next_chore()? is .Some(chore) { chore.issue == 2 } else { false })
+    }
+}
 
 test "who gets the token of a project to work elsewhere is for an owner to say" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
@@ -173,8 +201,23 @@ test "who gets the token of a project to work elsewhere is for an owner to say" 
         assert !rename("me/other", by(2, "Kim"))?.is_empty() && !rename("", by(2, "Kim"))?.is_empty() && rename("", owner)?.is_empty()
         assert !rename("me/other", agent)?.is_empty() && github_access(1)?.is_none()
         let (project, _) = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "shop", "x", "me/other", agent, 0)? })?
+        // Nor do they give one to a project that they don't see.
+        let _ = sql.tx_write({ mut tx: sql.Tx => add_project(tx, "billing", "x", "evil/repo", by(2, "Kim"), 0)? })?
+        assert list_projects(0)?[0].repo.is_empty()
         assert project.repo.is_empty() && rename("me/shop", owner)?.is_empty() && github_access(1)?.is_some()
         assert sql.tx_write({ mut tx: sql.Tx => set_repo(tx, 9, "a/b", owner)?.is_none() })?
+    }
+}
+
+test "who was removed a moment ago changes nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let kim = invite("Kim", false, .Some([1]), "a")?
+        assert sql.tx_write({ mut tx: sql.Tx => is_current(tx, by(kim, "Kim"))? && !is_current(tx, by(kim, "Kim", "cli"))? && is_current(tx, Caller.master())? })?
+        assert !sql.tx_write({ mut tx: sql.Tx => is_current(tx, Caller { member: kim, name: "Kim", owner: true, agent: 0, agent_name: "" })? })?
+        assert sql.tx_write({ mut tx: sql.Tx => add_alert(tx, 1, "http://a/b", "", by(kim, "Kim"), 0)? && !add_alert(tx, 2, "http://a/b", "", by(kim, "Kim"), 0)? && !add_alert(tx, 0, "http://a/b", "", by(kim, "Kim"), 0)? })?
+        assert sql.tx_write({ mut tx: sql.Tx => delete_member(tx, kim)?.is_some() && !is_current(tx, by(kim, "Kim"))? && !add_alert(tx, 1, "http://a/b", "", by(kim, "Kim"), 0)? })?
+        assert list_alerts(0)?.is_empty()
     }
 }
 

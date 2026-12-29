@@ -116,11 +116,18 @@ fn forget_history(tx: sql.Tx, issue: i64) needs { sql.Db } fails { sql.Error } {
 // Links to where the work goes on
 
 /// "" removes it. Whether there is such an issue.
-pub fn link_issue(tx: sql.Tx, issue: i64, link: str, by_agent: bool) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn link_issue(tx: sql.Tx, issue: i64, link: str, by_agent: bool, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let .Some(home) = home_of(tx, issue)? else { return false }
     let id = home.id
     let agent: i64 = if by_agent { 1 } else { 0 }
-    let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $id")?
-    // An agent that says once more what a person said takes nothing back.
-    tx.exec(sql"UPDATE issues SET link_by_agent = CASE WHEN $agent = 1 AND link = $link THEN link_by_agent ELSE $agent END, link = $link WHERE id = $id")? == 1
+    if link_of(tx, id)? != link {
+        let _ = tx.exec(sql"DELETE FROM chores WHERE issue = $id")?
+        return tx.exec(sql"UPDATE issues SET link_by_agent = $agent, link = $link WHERE id = $id")? == 1
+    }
+    // An agent that says once more what a person said takes nothing back. A person who confirms what an agent said wants
+    // it to follow from now on.
+    if by_agent { return true }
+    let confirmed = tx.exec(sql"UPDATE issues SET link_by_agent = 0 WHERE id = $id AND link_by_agent = 1")? == 1
+    if confirmed && tx.scalar_opt<i64>(sql"SELECT 1 FROM issues WHERE id = $id AND resolved IS NOT NULL")?.is_some() { ask_github(tx, id, false, now)? }
+    true
 }

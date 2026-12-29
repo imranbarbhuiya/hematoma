@@ -223,6 +223,11 @@ test "an open issue does not vanish into a resolved one" {
         let _ = save(mut w, sample(2, "RangeError"), 2)?
         let _ = resolve(.Now, 3)?
         assert merge([1, 2])? == 1 && read(1)?.issue.resolved.is_none()
+        // One whose time to be ignored is over is open too.
+        let _ = save(mut w, sample(3, "KeyError"), 4)?
+        let _ = resolve(.Now, 5)?
+        assert ignore(10, 0, 5, 3)? && open_issues(9)? == 0 && open_issues(10)? == 1
+        assert merge([1, 3], 10)? == 1 && read(1)?.issue.resolved.is_none()
     }
 }
 
