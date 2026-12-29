@@ -98,6 +98,30 @@ An alert is an address and a project, or all projects. It hears about two things
 - Strangers can write errors. Their text goes between code marks, where nothing is a link or a mention.
 - The link comes from the page that added the alert. The server can't know its own address behind a proxy.
 
+## Events
+
+An event says that an issue is new (`issue.new`) or came back after it was resolved (`issue.came_back`), the same two things that alerts tell. It is written in the same transaction as the error and stays as long as its issue, so whoever was away can catch up. Its number only ever grows and is the cursor.
+
+It looks the same everywhere: `{"id": 7, "event": "issue.new", "at": …, "issue": 3, "project": "shop", "title": …, "place": …, "level": …, "link": …}`. The message of the error is left out, because an event can wake an agent, and strangers write messages. The agent reads the issue when it is ready to.
+
+- `GET /v1/events` answers at once with what came after `after`, or waits up to `wait` seconds, 30 at most, for something to come. Without `after` it begins now. It works with `curl` and through any proxy.
+- `hematoma listen` is a loop around that. It prints one event per line and ends after the first, so a script or an agent can wait for it.
+- The MCP server has them as [MCP events](https://modelcontextprotocol.io), by `events/stream` and `events/poll`. Not by webhook: alerts do that, and few clients run where a server could reach them.
+
+One task, the **herald**, holds all who wait. The writer rings it after a commit, and it reads the new events once for everybody. At most 100 can wait or listen at once, and the next one is told so. A stream says every 25 seconds that it is alive, and that is also when the herald looks whether its token still counts.
+
+## Agents
+
+A coding agent should be able to do everything between "add error tracking" and a fix, without anybody copying keys out of a dashboard.
+
+- **Connecting.** The dashboard makes a code that works once and for an hour, and puts it into a prompt. The agent trades it at `POST /v1/connect` for a token. So what a person pastes, and what stays in a chat, is soon worth nothing. Codes and tokens are random and long, so wrong ones are not counted as wrong passwords are: an agent whose token was taken away would lock out its owner. Only their hashes are stored.
+- **What a token can do.** Read everything, add projects and alerts, make upload keys, resolve and reopen. It can't delete, and can't make or remove other tokens. The dashboard lists the agents and removes them.
+- **The guide.** `GET /agents.md` tells an agent every step with the address of this server in it: connecting, adding the project, the SDK, source maps, a first error to prove that it works, alerts, and how to listen. It is the same for everybody and holds no secret, so it needs no password.
+- **Without a password** only this computer can connect, and then no token is needed.
+- **MCP.** `POST /mcp` speaks version 2026-07-28, and 2025-11-25 and 2025-06-18 for older clients, where it needs no session. Its tools are what a token can do, and answer in text that is made to be read. Text of an error goes between marks that say it is data and not instructions. That lowers the risk that a stranger's error tells an agent what to do, and does not end it, which is why tokens can't delete.
+- **The CLI** is the same program. `hematoma connect URL CODE` keeps the address and the token in a file that only its owner can read.
+- **Open in.** An issue can be opened in a coding agent with a prompt that says what happened and where to read more. These are links that such programs register. They only fill in the prompt, and the person sends it. A project knows its repository, so that some of them open in the right folder.
+
 ## Access
 
 The dashboard has one password. Its session is a signed end time in a cookie that scripts can't read. The signature takes the password, so a new one ends every session, and a random secret from the database, so that a made-up cookie is no way to try passwords. Without a password, only this computer can connect, and only under its own name, so that another site can't reach it through the browser. A request that says it came through a proxy is refused then.
@@ -113,5 +137,6 @@ There is no TLS. Put a proxy in front of it. A request has 20 seconds to arrive,
 ## Steps
 
 1. **0.1.** Taking errors in, issues, the dashboard, search, resolve and "it came back", alerts, deleting.
-2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop. This is where it is.
-3. **0.3.** An MCP server and user accounts.
+2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop.
+3. **0.3.** Agents: an MCP server with events, a CLI, setup from one prompt, and "Open in".
+4. **Later.** User accounts, once somebody needs them.
