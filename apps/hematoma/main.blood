@@ -157,6 +157,9 @@ fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks,
     provide { sql.sqlite.Open(options.data, .{ readers: READERS + 2 }) } {
         // A saved error survives a power cut.
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        // A busy issue dirties the same pages in every group. Fold them into
+        // the main file less often, still flushing the log on every commit.
+        sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 4096")?
         if std.os.target() is .MacOs { sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")? }
         hematoma.core.initialize()?
         let random = std.sys.Random.bytes(32) ?? fail Stop { why: "This computer gives no random numbers" }
