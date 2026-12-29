@@ -747,6 +747,19 @@ function repository(project) {
   return h('form', { onsubmit: save }, h('label', { for: id }, 'Its repository on GitHub, so that “Open in” starts in the right folder:'), h('div', { class: 'row' }, field, h('button', {}, 'Save')), said)
 }
 
+/** An owner can take one back that was told by mistake, or fixes would wait for it. */
+function releaseList(project) {
+  const holder = h('div', { class: 'maps' })
+  const row = ({ name, first_seen: first, last_seen: last }) => h('li', {}, h('div', {}, h('strong', {}, name), h('p', { class: 'soft small' }, `First seen ${ago(first)}, last ${ago(last)}.`)),
+    removal('Remove', `For a release that doesn’t exist. Issues that were fixed in ${name} open with their next error. Its errors stay.`, async () => { await remove(`projects/${project.id}/releases?version=${encodeURIComponent(name)}`); await draw() }))
+  const draw = async () => {
+    const { releases } = await api(`labels?project=${project.id}`)
+    holder.replaceChildren(h('p', {}, 'What Hematoma knows from deploys, uploads and errors. The newest one decides which errors open a resolved issue again.'),
+      releases.length ? h('ul', { class: 'alerts' }, releases.slice(0, 20).map(row)) : h('p', { class: 'soft small' }, 'No release is known yet.'))
+  }
+  return h('details', { class: 'frame', ontoggle: (event) => event.target.open && run(draw) }, h('summary', {}, 'Releases'), holder)
+}
+
 /** What is taken out of errors before they are stored. */
 function hiding(project) {
   const id = `hide-${project.id}`
@@ -802,7 +815,7 @@ function setup(project) {
     line(`curl ${location.origin}/v1/errors -H 'Authorization: Bearer ${project.key}' \\\n  -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com"}'`),
     repository(project),
     sourceMaps(project),
-    owner ? [hiding(project), github(project)] : null,
+    owner ? [releaseList(project), hiding(project), github(project)] : null,
     owner ? removal('Delete project', `This deletes ${project.name} and all of its errors for good. Its key stops working.`, async () => {
       await remove(`projects/${project.id}`)
       if (state.project === project.id) state.project = 0
@@ -966,7 +979,7 @@ async function showAlerts() {
     h('h1', {}, 'Alerts'),
     h('p', { class: 'lead' }, 'Get a message when an issue is new, comes back after you resolved it, or suddenly has far more errors than usual. Many at once are gathered into one message.'),
     h('form', { class: 'row', onsubmit: add }, url, which, h('button', { class: 'main' }, 'Add alert')), wrong,
-    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.', state.me.owner ? ' An alert for all projects also says when something is wrong with this server, such as a full disk.' : ''),
+    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.', state.me.owner ? ' One for all projects that you add here also says when something is wrong with this server, such as a full disk.' : ''),
     h('ul', { class: 'alerts' }, alerts.map(alertRow)))
   // Shows whether the message arrived.
   clearTimeout(state.look)
@@ -1626,7 +1639,7 @@ hematoma release VERSION --project NAME
 curl -sS ADDRESS/v1/projects/ID/releases AUTH -d '{"version":"VERSION","environment":"production"}'
 ```
 
- Leave tracing, profiling, session replay and logs off, because Hematoma keeps errors only.
+Leave tracing, profiling, session replay and logs off, because Hematoma keeps errors only.
 
 If the pages of the app send a `Content-Security-Policy`, add ADDRESS to its `connect-src`, or the browser blocks the errors.
 

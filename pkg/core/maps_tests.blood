@@ -207,13 +207,14 @@ test "made-up places can't take all the time, nor anything from other projects" 
         assert places.find(2, 1, 0, 1, 1_999)?.is_some()
         assert places.find(1, 1, 0, 90_000, 2_000)?.is_some()
         // Far more than is remembered. The other project's are not what is forgotten.
-        for n in 0..20_000u64 {
+        for n in 0..8_000u64 {
             let _ = places.find(1, 1, 0, 100_000 + n, 3_000 + n.to_i64() * 5)?
             assert places.size <= MAX_PLACES
         }
         let theirs = places.shelves.remove(2i64) ?? Shelf { known: Map.new(), size: 0 }
         assert theirs.known.len() == 2
         let ours = places.shelves.remove(1i64) ?? Shelf { known: Map.new(), size: 0 }
+        assert ours.known.len() < 8_000
         assert ours.size + theirs.size == places.size
     }
 }

@@ -462,7 +462,6 @@ fn state_named(name: str) -> Option<hematoma.core.State> {
     }
 }
 
-/// "now" and "next" are words. Whoever has a release of that name can press the button for it.
 const NOT_YOUR_ALERT: str = "Only an owner or who added this alert can remove it"
 
 fn may_delete_alert(id: i64, by: hematoma.core.Caller) -> bool needs { sql.Db } fails { sql.Error } { by.owner || (if hematoma.core.alert_of(id)? is .Some(alert) { alert.member == by.member } else { true }) }
@@ -475,6 +474,7 @@ fn refuse_release(name: str, issue: i64, by: hematoma.core.Caller) -> str needs 
     "No deploy of this project told a release ${hematoma.core.short(name.trim())}. Leave it out, and the issue opens again with an error from a release that should have the fix"
 }
 
+/// "now" and "next" are words. Whoever has a release of that name can press the button for it.
 fn fix_named(name: str) -> hematoma.core.Fix {
     match name.trim() {
         "" => .Known,

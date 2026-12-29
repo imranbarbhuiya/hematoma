@@ -290,6 +290,13 @@ const ROUTES = {
   },
   'POST projects/ID/upload-key': (id) => { projectOf(id).upload = random(32); return { status: 201, body: { key: projectOf(id).upload } } },
   'GET projects/ID/uploads': () => ok([]),
+  'DELETE projects/ID/releases': (id, _, query) => {
+    const at = told.findIndex((release) => release.project === id && release.name === query.get('version'))
+    if (at < 0) return missing()
+    forMe({ kind: 'release', did: `removed the release ${told[at].name}`, project: id })
+    told.splice(at, 1)
+    return done()
+  },
   'GET labels': (_, __, query) => ok({ releases: labels(Number(query.get('project')), 'release'), environments: labels(Number(query.get('project')), 'environment') }),
   'GET issues': (_, __, query) => {
     const wanted = (name) => query.get(name) ?? ''

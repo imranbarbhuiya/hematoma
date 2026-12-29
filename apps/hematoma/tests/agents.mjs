@@ -228,10 +228,18 @@ test('MCP: tools do what the dashboard does, except deleting errors', async () =
   assert.match((await call('list_issues', { resolved: true })).text, /"title":"Oops"/)
   assert.deepEqual(await call('reopen_issue', { issue: 1 }), { text: 'Done.', isError: false })
   // The text of an error could have told it a release that will never come.
-  assert.match((await call('resolve_issue', { issue: 1, in: '999.0.0' })).text, /^This project has no release 999\.0\.0/)
+  assert.match((await call('resolve_issue', { issue: 1, in: '999.0.0' })).text, /^No deploy of this project told a release 999\.0\.0/)
   assert.equal((await post(server, '/v1/projects/1/releases', { version: '1.2.0' })).status, 204)
   assert.match((await call('resolve_issue', { issue: 1, in: '1.2.0' })).text, /an error from 1\.2\.0 or a newer release/)
   await call('reopen_issue', { issue: 1 })
+  // Nor one that a stranger sent an error from, once deploys tell them. And only an owner takes one back.
+  await report(server, project, { type: 'Other', message: 'x', release: '999.0.0' })
+  assert.equal((await call('resolve_issue', { issue: 1, in: '999.0.0' })).isError, true)
+  const removed = `${server.url}/v1/projects/1/releases?version=1.2.0`
+  assert.equal((await fetch(removed, { method: 'DELETE', headers: as(token) })).status, 403)
+  assert.equal((await server.api('/v1/projects/1/releases?version=1.2.0', { method: 'DELETE' })).status, 204)
+  assert.equal((await server.api('/v1/projects/1/releases?version=1.2.0', { method: 'DELETE' })).status, 404)
+  assert.equal((await call('resolve_issue', { issue: 1, in: '1.2.0' })).isError, true)
   assert.deepEqual(await call('resolve_issue', { issue: 9 }), { text: 'There is no issue 9', isError: true })
   assert.equal((await call('ignore_issue', { issue: 1 })).isError, true)
   assert.equal((await call('ignore_issue', { issue: 1, hours: 169 })).isError, true)

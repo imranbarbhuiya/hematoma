@@ -76,7 +76,7 @@ hematoma release VERSION --project NAME
 curl -sS ADDRESS/v1/projects/ID/releases AUTH -d '{"version":"VERSION","environment":"production"}'
 ```
 
- Leave tracing, profiling, session replay and logs off, because Hematoma keeps errors only.
+Leave tracing, profiling, session replay and logs off, because Hematoma keeps errors only.
 
 If the pages of the app send a `Content-Security-Policy`, add ADDRESS to its `connect-src`, or the browser blocks the errors.
 

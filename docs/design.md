@@ -37,7 +37,7 @@ Errors are one issue when these match:
 
 Their names are stored once per project, and each issue counts how many errors came from which. Lists are narrowed by these counts, not by reading errors. The key of a project is public, so only 100 new names an hour are taken from its errors. A release that has no errors is known when a deploy, a session of an SDK or an upload of source maps says so.
 
-Which release is the newest decides what opens a resolved issue again. Anyone could send an error from a release 999, and then no other error would open it. So if deploys or uploads tell the releases of a project, only those count, until none came for 30 days. An agent can resolve an issue only in a release that is known.
+Which release is the newest decides what opens a resolved issue again. Anyone could send an error from a release 999, and then no other error would open it. So if deploys or uploads tell the releases of a project, only those count, until none came for 30 days. An agent can resolve an issue only in one of those. A release can still be told by mistake, and the next real one would look old beside it. So a release that came after the fix, and is newer than all others that were there, opens the issue whatever it is called. And an owner can remove a release under **Projects**.
 
 ## Secrets
 
@@ -46,7 +46,7 @@ Before anything reads or stores an error, the server replaces what can be told t
 - The value of a field whose name says so: `password` and everything that ends with it, `token`, `authorization`, `api_key`, `client_secret` and others, card numbers and `cvv`. A number under `token` stays, because a number of tokens is no secret.
 - The header `Cookie` as a whole. Of cookies that an SDK sends one by one only those of a session. The others are settings, which help to find a cause.
 - Text whose form proves it: keys of GitHub, Stripe, Slack, npm and others by how they begin, webhook addresses of Slack and Discord, private keys, `Bearer` tokens, passwords in addresses, and card numbers with a right check digit.
-- The same names in text: in JSON, in what Python and Ruby print, in addresses and in forms.
+- The same names in text: in JSON, in what Python, Ruby and Node.js print, in addresses and in forms.
 - The fields that the project named.
 
 Words like "token" in a sentence prove nothing and stay. So do names, addresses and ids of people, because finding their errors is what they are there for. What isn't a secret stays byte for byte. This is a net, not a promise: what must not leave the app has to be taken out in the app.
@@ -152,7 +152,7 @@ A coding agent should be able to do everything between "add error tracking" and 
 
 **Accounts.** An owner invites by name. The answer is a link with a code that works once and for a week, and the server only keeps its hash. The person chooses a password with it, of which Argon2id makes the hash. A new link does the same for a forgotten one. There is no mail server to set up, and none to break. A person sees all projects or those of a list, checked by the server for every request, so a change counts at once. What they don't see answers like what isn't there. Who may ask for what is one table in `rules.blood`, and a route that is missing there is only for an owner in person.
 
-**When somebody goes,** or sees less from now on, their agents and their alerts lose the same at once. Otherwise they would go on reading by an alert what they may not see any more. An alert of somebody who is no owner can't go to private addresses, and hears nothing about the server itself. The name of a project is taken for everybody, also for who doesn't see it.
+**When somebody goes,** or sees less from now on, their agents and their alerts lose the same at once. Otherwise they would go on reading by an alert what they may not see any more. What they asked for is checked once more when it is written, so nothing slips in while they are being removed. An alert of somebody who is no owner can't go to private addresses, and hears nothing about the server itself. The name of a project is taken for everybody, also for who doesn't see it.
 
 **Who did what** is written in the same transaction as the change, with the name that the person had then, and the name of the agent if it was one. Text that somebody wrote in a comment can be removed, but not that it was there.
 

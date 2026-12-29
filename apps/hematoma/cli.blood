@@ -503,7 +503,12 @@ fn print_table(rows: Vec<Vec<str>>, nothing: str) needs { std.sys.Stdio } fails 
     }
     let widths = std.text.column_widths(rows)
     let out = ""
-    for row in rows { std.text.push_row(mut out, row, widths) }
+    for row in rows {
+        let line = ""
+        std.text.push_row(mut line, row, widths)
+        // The last column can be empty.
+        out.push("${line.trim_end()}\n")
+    }
     std.sys.Stdio.write_out(out)?
 }
 

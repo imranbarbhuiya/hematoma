@@ -38,6 +38,8 @@ hematoma release shop@2.9.0 --project shop
 
 Use the same name as in the SDK. Once a deploy or an upload tells releases, only those count as the newest one, because anybody can send an error with a made-up release. Each issue shows under **Releases** which releases and environments had it.
 
+If a deploy told a wrong name, an owner removes it in the dashboard: **Projects**, then **Releases**, then **Remove**.
+
 ## Ignore
 
 An issue that nobody can fix now leaves the list, and nobody is told about it. Its errors are still counted. Choose a time, a number of errors, or neither:
