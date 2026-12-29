@@ -19,6 +19,16 @@ test "reads what the list and the search need" {
     assert report.uuid[0] == 0x0f
 }
 
+test "the first spelling of a field wins even when escaped, null or the wrong shape" {
+    let body = r#"{"except\u0069on":null,"exception":[{"type":"Wrong"}],"type":"First","t\u0079pe":"Wrong","mess\u0061ge":"ok","message":"other","user":{"id":42},"user":"other","group":{},"group":"other"}"#
+    let report = read_report(body)?
+    assert report.title == "First" && report.message == "ok"
+    assert report.people == ["42"] && report.people == people(std.json.Cursor.new(body))
+    assert same(body, r#"{"type":"First","message":"ok"}"#)?
+    assert (try read_report(r#"{"message":"ok","message":[1,]}"#)).is_err()
+    assert (try read_report(r#"{"message":"ok","unused":{"x":}}"#)).is_err()
+}
+
 test "moved code and other values stay one issue" {
     assert same(node_error("5", "x is null"), node_error("90", "y is null"))?
     assert !same(node_error("5", "x"), node_error("5", "x").replace("total", "refund"))?
