@@ -6,6 +6,7 @@ struct Wires {
     writes: std.sync.Channel<Write>
     /// Bytes of errors and uploads that wait for the disk.
     held: std.sync.Atomic<u64>
+    entrances: std.sync.Atomic<u64>
     dictionaries: std.sync.Mutex<hematoma.core.Dictionaries>
     /// A message may be due.
     alerts: std.sync.Channel<bool>
@@ -26,6 +27,7 @@ fn Wires.new(now: i64) -> Wires {
     Wires {
         writes: std.sync.Channel.new<Write>(WAITING),
         held: std.sync.Atomic.new<u64>(0),
+        entrances: std.sync.Atomic.new<u64>(0),
         dictionaries: std.sync.Mutex.new(hematoma.core.Dictionaries.new()),
         alerts: std.sync.Channel.new<bool>(1),
         uploads: std.sync.Channel.new<bool>(1),

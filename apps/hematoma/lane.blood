@@ -74,10 +74,11 @@ fn busy() -> http.Response { refused(503, "The server is busy").with_header("Ret
 
 fn work_loop(line: std.sync.Channel<Asked>, wires: Wires, access: Access, door: std.sync.Mutex<Door>, setup: Setup) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let places = hematoma.core.Places.new()
+    let last: Option<LastProject> = .None
     while true {
         let asked = line.recv() catch { std.sync.ChannelClosed {} => return }
         let Asked { route, req, job } = move asked
-        let next = answer(access, door, mut places, wires, setup, route, req) catch {
+        let next = answer(access, door, mut places, mut last, wires, setup, route, req) catch {
             hematoma.core.Damaged {} => .Reply(refused(500, "The stored error is damaged")),
             e => {
                 std.sys.Stdio.eprintln("Could not read the database: $e")
