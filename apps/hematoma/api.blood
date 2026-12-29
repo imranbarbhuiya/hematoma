@@ -195,7 +195,7 @@ enum Next {
 fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.Places, wires: Wires, setup: Setup, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, hematoma.core.Damaged }
 {
     match route {
-        ENVELOPE | STORE | REPORT => take_errors(mut places, route, req)?,
+        ENVELOPE | STORE | REPORT => take_errors(mut places, wires, route, req)?,
         PREFLIGHT => .Reply(http.Response.no_content()),
         ORGANIZATION | RELEASE | UPLOAD_OPTIONS | CHUNK | ASSEMBLE => upload_maps(route, req)?,
         PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8")),
@@ -622,7 +622,7 @@ fn missing() -> http.Response { refused(404, "There is no such thing") }
 @derive(std.Json)
 struct Taken { id: str }
 
-fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+fn take_errors(mut places: hematoma.core.Places, wires: Wires, route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     let .Some(entrance) = hematoma.core.entrance_of(project_key(req))? else { return .Reply(refused(401, "The project's key is missing or wrong")) }
     let project = entrance.project
     if route != REPORT && req.param(0) != .Some("$project") { return .Reply(refused(401, "The key belongs to another project")) }
@@ -643,7 +643,9 @@ fn take_errors(mut places: hematoma.core.Places, route: u32, req: http.Request) 
             let readable = with_maps(mut places, project, error, .Group)
             let report = hematoma.core.read_report(if readable is .Some(r) { r.body } else { error })?
             if report.uuid.is_empty() { report.uuid = std.sys.Random.bytes(16) ?? return .Reply(busy()) }
-            arrivals.push(hematoma.core.Arrival { project, report, body: error, maps: if readable is .Some(r) { r.maps } else { [] } })
+            let arrival = hematoma.core.Arrival { project, report, body: error, maps: if readable is .Some(r) { r.maps } else { [] } }
+            arrival.compress(wires.dictionaries)
+            arrivals.push(move arrival)
         }
     } catch {
         std.json.Bad { .. } | hematoma.core.NotJson {} => return .Reply(refused(400, "An error must be one JSON object")),

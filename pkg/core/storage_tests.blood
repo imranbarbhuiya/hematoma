@@ -66,6 +66,98 @@ test "a writer that starts again goes on with the same packs" {
     }
 }
 
+fn worker_error(books: std.sync.Mutex<Dictionaries>, body: str, project: i64 = 1) -> Arrival fails { std.json.Bad } {
+    let a = Arrival { project, report: read_report(body)?, body: std.bytes.of_str(body) }
+    a.compress(books)
+    a
+}
+
+test "workers see committed dictionaries after opening a chapter and after a restart" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let books = std.sync.Mutex.new(Dictionaries.new())
+        defer { books.into_inner().release() }
+        let w = Writer.new()
+        let _ = save(mut w, sample(1))?
+        assert worker_error(books, sample(2))?.compressed.is_empty()
+        w.publish(books)
+        assert worker_error(books, sample(2), 2)?.compressed.is_empty()
+        assert worker_error(books, sample(2, "Other"))?.compressed.is_empty()
+        assert worker_error(books, sample(2).replace("breadcrumb", "x".repeat(900)))?.compressed.is_empty()
+        let a = worker_error(books, sample(2))?
+        assert a.first_error == 1 && !a.compressed.is_empty()
+        assert a.held() == a.body.len() + a.compressed.len()
+        // A different valid encoding makes the worker's work distinguishable from the writer's.
+        let first = std.compress.zstd.Dict.raw_content(std.bytes.of_str(sample(1)))
+        a.compressed = std.compress.zstd.compress_with_dict_options(a.body, first, .{ checksum: false })
+        let again = Writer.new()
+        assert sql.tx_write({ mut tx: sql.Tx => again.save(tx, a, 2_000)? })? == .Again
+        assert sql"SELECT body FROM loose WHERE error = 2".query_one<Body>()?.body == a.compressed
+        assert std.text.from_utf8(read_error(2)? ?? [])? == sample(2)
+        let fresh = std.sync.Mutex.new(Dictionaries.new())
+        defer { fresh.into_inner().release() }
+        again.publish(fresh)
+        assert worker_error(fresh, sample(3))?.first_error == 1
+    }
+}
+
+test "a worker's dictionary can be stale after rollback, retry and chapter rotation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let books = std.sync.Mutex.new(Dictionaries.new())
+        defer { books.into_inner().release() }
+        let day = 24 * HOUR
+        let w = Writer.new(4 * day)
+        let _ = save(mut w, sample(1), 0)?
+        w.publish(books)
+        let a = worker_error(books, sample(2))?
+        assert a.first_error == 1
+        // The chapter reached its age limit while the error waited for the writer.
+        a.compressed = [0]
+        w.begin()
+        let failed = try sql.tx_write({ mut tx: sql.Tx =>
+            let _ = w.save(tx, a, day)?
+            fail sql.Error.Internal
+        })
+        assert failed.is_err() && count("errors")? == 1
+        w.undo()
+        assert worker_error(books, sample(3))?.first_error == 1
+        w.begin()
+        assert sql.tx_write({ mut tx: sql.Tx => w.save(tx, a, day)? })? == .Again
+        w.publish(books)
+        assert std.text.from_utf8(read_error(2)? ?? [])? == sample(2)
+        assert worker_error(books, sample(3))?.first_error == 2
+    }
+}
+
+test "a deleted dictionary never comes back when a chapter number is reused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let books = std.sync.Mutex.new(Dictionaries.new())
+        defer { books.into_inner().release() }
+        let w = Writer.new()
+        let _ = save(mut w, sample(1))?
+        w.publish(books)
+        let a = worker_error(books, sample(2))?
+        assert a.first_error == 1
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_issue(tx, 1)? })?
+        w.publish(books)
+        assert worker_error(books, sample(3))?.compressed.is_empty()
+        let _ = sweep(mut w)?
+        a.compressed = [0]
+        assert sql.tx_write({ mut tx: sql.Tx => w.save(tx, a, 2_000)? })? == .New
+        w.publish(books)
+        assert sql"SELECT id FROM chapters".scalar<i64>()? == 1
+        assert std.text.from_utf8(read_error(2)? ?? [])? == sample(2)
+        let next = worker_error(books, sample(3))?
+        assert next.first_error == 2
+        assert sql.tx_write({ mut tx: sql.Tx => w.delete_project(tx, 1)?.is_some() })?
+        w.publish(books)
+        assert worker_error(books, sample(4))?.compressed.is_empty()
+        assert sql.tx_write({ mut tx: sql.Tx => w.save(tx, next, 3_000)? })? == .Unwanted
+    }
+}
+
 test "an error that is sent twice is stored once" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         start()?

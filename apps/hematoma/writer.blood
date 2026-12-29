@@ -78,7 +78,7 @@ fn size_of(change: Change) -> u64 {
     match change {
         .Save { arrivals, .. } => {
             let size: u64 = 0
-            for arrival in arrivals { size += arrival.body.len() }
+            for arrival in arrivals { size += arrival.held() }
             size
         },
         .AddChunk { body, .. } => body.len(),
@@ -108,19 +108,21 @@ fn write_loop(wires: Wires, keep: i64, limit: i64) needs { sql.Db, std.sys.Clock
             writer.begin_sweep()
             next_sweep = now_ms() + SWEEP_EVERY_MS
         }
-        if writer.is_sweeping() { sweep(mut writer) }
+        if writer.is_sweeping() { sweep(mut writer, wires) }
     }
 }
 
-fn sweep(mut writer: hematoma.core.Writer) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+fn sweep(mut writer: hematoma.core.Writer, wires: Wires) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let now = now_ms()
     sql.tx_write { mut tx: sql.Tx => writer.sweep_once(tx, now)? } catch {
         e => {
             std.sys.Stdio.eprintln("Could not delete old errors: $e")
             writer.forget()
             writer.stop_sweep()
+            return
         },
     }
+    writer.publish(wires.dictionaries)
 }
 
 fn write_group(mut writer: hematoma.core.Writer, wires: Wires, move first: Write) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
@@ -210,6 +212,7 @@ fn commit(mut writer: hematoma.core.Writer, wires: Wires, mut acts: Vec<Act>, mo
         answers
     }?
     ok = true
+    writer.publish(wires.dictionaries)
     wires.pulse.stuck.store(0, .Release)
     wires.pulse.commit_us.store((std.sys.Clock.now() - began) / 1_000, .Relaxed)
     let _ = wires.pulse.commits.fetch_add(1, .Relaxed)
