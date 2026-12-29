@@ -168,7 +168,7 @@ There is no TLS. Put a proxy in front of it. A request has 20 seconds to arrive,
 
 ## GitHub
 
-The link is the lasting part: any address where the work goes on. If a project has a token, the server makes an issue in its repository and links it, and closes or opens it there when that happens here. It is a list of chores in the database, tried again for about a day. Nothing goes from GitHub to here, because GitHub would have to reach the server. What becomes public is read by a person first, so agents can't make issues there with the token of the project, nor close one that they only linked. While there is a token, only an owner can change the repository, because the token works on whatever is named there. The token is stored as it is, like the errors, and no answer has it.
+The link is the lasting part: any address where the work goes on. If a project has a token, the server makes an issue in its repository and links it, and closes or opens it there when that happens here. It is a list of chores in the database, tried again for about a day. Nothing goes from GitHub to here, because GitHub would have to reach the server. What becomes public is read by a person first, so agents can't make issues there with the token of the project, nor close one that they only linked. While there is a token, only an owner can change the repository, because the token works on whatever is named there. The token is stored as it is, like the errors, and no answer has it. A new one is tried first, by asking for an issue without a title: GitHub refuses that text only if the token may make issues there, and nothing is made.
 
 ## Backups
 

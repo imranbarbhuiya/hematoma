@@ -74,6 +74,11 @@ pub struct GithubAccess {
     token: str
 }
 
+/// The repository of a project, "" without one.
+pub fn repo_of(project: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT repo FROM projects WHERE id = $project".scalar_opt<str>()? ?? ""
+}
+
 /// What it takes to make an issue there. None without a repository or a token.
 pub fn github_access(project: i64) -> Option<GithubAccess> needs { sql.Db } fails { sql.Error } {
     sql"SELECT repo, github AS token FROM projects WHERE id = $project AND repo != '' AND github IS NOT NULL".query_opt<GithubAccess>()?

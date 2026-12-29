@@ -65,6 +65,8 @@ async function fakeGithub() {
   const github = createServer(async (request, response) => {
     let body = ''
     for await (const part of request) body += part
+    // How a token is tried.
+    if (body === '{}') return response.writeHead(422, { 'content-type': 'application/json' }).end('{}')
     asked.push(request.method + ' ' + request.url)
     response.writeHead(request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' }).end(JSON.stringify({ html_url: 'https://github.com/example/shop/issues/21' }))
   }).listen(0, '127.0.0.1')

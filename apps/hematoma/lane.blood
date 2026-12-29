@@ -99,6 +99,12 @@ fn work_loop(line: std.sync.Channel<Asked>, wires: Wires, access: Access, door: 
                 }
                 continue
             },
+            .CheckGithub { access: way, act } => {
+                if move wires.github.try_send(.Check { access: way, act, job }) is .Err(back) {
+                    match move back { .Full(errand) | .Closed(errand) => abandon(move errand) }
+                }
+                continue
+            },
             .Change(change) => Act { by: hematoma.core.Caller.master(), change },
             .Act { call, by, change } => {
                 job.call = move call

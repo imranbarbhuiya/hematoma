@@ -79,6 +79,6 @@ Give a project its repository under **Projects**. Then an issue has **Add a GitH
 - **Without a token,** GitHub opens in your browser. Paste the address of the new issue back into Hematoma to link it.
 - **With a token,** one press makes and links it. Resolving here closes it there, and it opens there when it comes back here. You can turn that off.
 
-For the token, make a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) for this one repository, with the permission **Issues: read and write**. Only an owner can set it, and it is never shown again.
+For the token, make a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) for this one repository, with the permission **Issues: read and write**. Hematoma asks GitHub whether it works before it saves it. Only an owner can set it, and it is never shown again.
 
 Any issue can also be linked to another address, such as a pull request. Agents can do that too. An issue on GitHub that an agent linked is closed there only once a person says so.

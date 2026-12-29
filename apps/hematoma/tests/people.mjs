@@ -235,12 +235,18 @@ test('issues of a person are found by their name', async () => {
 
 test('issues are made on GitHub, and closed and opened there too', async () => {
   const asked = []
+  const checked = []
+  const answers = { pat_401: 401, pat_403: 403, pat_404: 404, pat_500: 500 }
   let status = 201
   const github = createServer(async (req, res) => {
     let body = ''
     for await (const part of req) body += part
     // As for a repository that was renamed.
     if (req.url === '/repos/me/shop/issues/9') return res.writeHead(301, { location: `http://${req.headers.host}/repositories/1/issues/9` }).end('{}')
+    if (body === '{}') {
+      checked.push({ method: req.method, path: req.url, token: req.headers.authorization })
+      return res.writeHead(answers[req.headers.authorization.slice(7)] ?? 422, { 'content-type': 'application/json' }).end(JSON.stringify({ message: 'secret detail' }))
+    }
     asked.push({ method: req.method, path: req.url, token: req.headers.authorization, body: JSON.parse(body) })
     res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(status === 201 ? { html_url: 'https://github.com/me/shop/issues/7' } : { message: 'secret detail' }))
   }).listen(0, '127.0.0.1')
@@ -255,7 +261,17 @@ test('issues are made on GitHub, and closed and opened there too', async () => {
   await post(server, `/v1/projects/${shop.id}/repo`, { repo: 'me/shop' })
   assert.equal((await post(server, `/v1/projects/${shop.id}/github`, { token: 'a b' })).status, 400)
   assert.equal((await post(server, `/v1/projects/${shop.id}/github`, { token: 'github_pat_1' })).status, 204)
+  assert.deepEqual(checked, [{ method: 'POST', path: '/repos/me/shop/issues', token: 'Bearer github_pat_1' }])
+  // A token that does not work is not saved, and the one before stays.
+  for (const [token, status, why] of [['pat_401', 400, /the token is wrong or over/], ['pat_403', 400, /needs Issues: read and write/], ['pat_404', 400, /does not find the repository/], ['pat_500', 502, /can't check the token now, .* it answered 500/]]) {
+    const refused = await post(server, `/v1/projects/${shop.id}/github`, { token, sync: false })
+    assert.equal(refused.status, status)
+    const { error } = await refused.json()
+    assert.match(error, why)
+    assert.ok(!error.includes('secret detail') && !error.includes(token))
+  }
   const [seen] = await json(await server.api('/v1/projects'))
+  assert.equal(seen.github_sync, true)
   assert.ok(seen.github === true && !JSON.stringify(seen).includes('github_pat_1'))
   status = 404
   const failed = await make()
@@ -293,8 +309,15 @@ test('issues are made on GitHub, and closed and opened there too', async () => {
   await post(server, '/v1/issues/1/resolve', { in: 'now' })
   await until(() => asked.length, (n) => n === 6)
   assert.deepEqual(asked.at(-1), { method: 'PATCH', path: '/repositories/1/issues/9', token: 'Bearer github_pat_1', body: { state: 'closed', state_reason: 'completed' } })
-  await server.stop()
+  // Taking the token away asks nobody.
   github.close()
+  github.closeAllConnections()
+  const before = checked.length
+  assert.equal((await post(server, `/v1/projects/${shop.id}/github`, { token: 'github_pat_2' })).status, 502)
+  assert.equal((await post(server, `/v1/projects/${shop.id}/github`, { token: '' })).status, 204)
+  assert.equal((await json(await server.api('/v1/projects')))[0].github, false)
+  assert.equal(checked.length, before)
+  await server.stop()
 })
 
 test('guessing passwords of people is stopped too', async () => {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- **A token for GitHub is checked before it is saved.** If it is wrong, over, for another repository, or may not write issues, the dashboard says which.
+- **Remove** is beside each release in the dashboard, no longer below it.
+
 ## 0.4.0
 
 - **Accounts.** Whoever has the password of the server invites people by a link, and everybody chooses a password of their own. A person sees all projects or some, and so do their agents. Issues can be assigned.

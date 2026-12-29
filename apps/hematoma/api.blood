@@ -187,6 +187,8 @@ enum Next {
     Act { call: str, by: hematoma.core.Caller, change: Change }
     /// Goes to the task that talks to GitHub.
     Github { issue: i64, title: str, body: str, access: hematoma.core.GithubAccess, by: hematoma.core.Caller }
+    /// The same, and it writes `act` if the token is good.
+    CheckGithub { access: hematoma.core.GithubAccess, act: Act }
     Wait(Listener)
 }
 
@@ -258,7 +260,12 @@ fn manage(access: Access, door: std.sync.Mutex<Door>, wires: Wires, setup: Setup
             let body = std.json.Cursor.new(req.body_bytes())
             let token: Option<str> = if (body.opt_field("token") ?? .None).is_some() { .Some(field(req, "token").trim().clone()) } else { .None }
             if token is .Some(t) { for c in t.chars() { if c <= 32 || c > 126 { return .Reply(refused(400, "That is not a token")) } } }
-            return .Change(.SetGithub { project: id, token, sync: body.bool_or("sync", true) ?? true })
+            let change: Change = .SetGithub { project: id, token: token.clone(), sync: body.bool_or("sync", true) ?? true }
+            if token is .Some(new) && !new.is_empty() {
+                let repo = hematoma.core.repo_of(id)?
+                if !repo.is_empty() { return .CheckGithub { access: hematoma.core.GithubAccess { repo, token: new.clone() }, act: Act { by: caller.clone(), change } } }
+            }
+            return .Change(change)
         },
         ISSUES => {
             let project = project_asked(req, scope)? catch { Unfit { why } => return .Reply(refused(400, why)), _ => ? }
