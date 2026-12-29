@@ -392,3 +392,26 @@ test "a batch still reports a spike on the hundredth error" {
         }?
     }
 }
+
+test "rollback returns an unfinished pack to the loose rows, in order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        start()?
+        let w = Writer.new()
+        for n in 1..PACK { let _ = save(mut w, sample(n))? }
+        let batch = Batch { now: 1_000, offload: true }
+        w.begin()
+        let rolled = try sql.tx_write({ mut tx: sql.Tx =>
+            let _ = together(mut w, tx, mut batch, sample(PACK))?
+            assert batch.block.is_some()
+            assert tx.scalar<i64>(sql"SELECT COUNT(*) FROM loose")? == 0
+            // It is an error to finish before handing off the block.
+            batch.finish(tx)?
+        })
+        assert rolled.is_err()
+        w.undo()
+        assert count("loose")? == PACK.to_i64() - 1 && count("packs")? == 0
+        assert save(mut w, sample(PACK))? == .Again
+        assert count("loose")? == 0 && count("packs")? == 1
+        for n in 1..PACK + 1 { assert std.text.from_utf8(read_error(n.to_i64())? ?? [])? == sample(n) }
+    }
+}

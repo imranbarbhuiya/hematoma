@@ -193,6 +193,7 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64, setup: Setup) need
     std.sys.Stdio.eprintln("Hematoma is on http://${std.sys.Ipv4Addr.from_bits(address).text()}:${access.port}")
     if access.password.is_empty() { std.sys.Stdio.eprintln("There is no password. Set HEMATOMA_PASSWORD before you put a proxy in front of it") }
     scope {
+        let packer = fork { pack_loop(wires) }
         let writer = fork { write_loop(wires, keep, limit) }
         let courier = fork { courier_loop(wires.alerts) }
         let maps = fork { maps_loop(wires.uploads, keep) }
@@ -211,6 +212,8 @@ fn serve(access: Access, address: u32, keep: i64, limit: i64, setup: Setup) need
             for worker in move workers { worker.join_ok() }
             wires.writes.close()
             writer.join_ok()
+            wires.blocks.close()
+            packer.join_ok()
             wires.herald.close()
             speaker.join_ok()
             wires.alerts.close()
