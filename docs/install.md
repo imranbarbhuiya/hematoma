@@ -65,7 +65,7 @@ Then look: `curl -sS http://127.0.0.1:7718/agents.md` answers.
 
 ## 4. Connect
 
-The `hematoma` command is the same program as the server. On the computer where the project is, get it as in step 3 if it isn't there, and trade the password for a token of your own:
+The `hematoma` command is the same program as the server. On the computer where the project is, get it as in step 3 if it isn't there, and trade the password for a token of your own. The file with the password is `hematoma.env` from step 2, or `~/.local/share/hematoma/env` on a Mac without Docker:
 
 ```sh
 set -a; . ./hematoma.env; set +a
