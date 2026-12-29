@@ -152,7 +152,9 @@ fn commit_one(mut writer: hematoma.core.Writer, wires: Wires, act: Act) -> Optio
     match try commit(mut writer, wires, [act.clone()]) {
         .Ok(all) => all.get_cloned(0),
         .Err(e) => {
-            std.sys.Stdio.eprintln("Could not write to the database: $e")
+            // On a full disk all of them fail, and the log may be on the same disk.
+            let now = now_ms()
+            if now - wires.pulse.failed_at.swap(now, .Relaxed) > 10_000 { std.sys.Stdio.eprintln("Could not write to the database: $e") }
             .None
         },
     }

@@ -58,6 +58,8 @@ struct Pulse {
     refused: std.sync.Atomic<u64>
     /// When that last happened.
     refused_at: std.sync.Atomic<i64>
+    /// When a change last failed in the database.
+    failed_at: std.sync.Atomic<i64>
     /// Since when nothing can be written, or 0.
     stuck: std.sync.Atomic<i64>
     /// How long the last commit took.
@@ -82,7 +84,7 @@ struct Pulse {
 fn Pulse.new(now: i64) -> Pulse {
     Pulse {
         started: now,
-        saved: std.sync.Atomic.new<u64>(0), counted: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<u64>(0), refused_at: std.sync.Atomic.new<i64>(0),
+        saved: std.sync.Atomic.new<u64>(0), counted: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<u64>(0), refused_at: std.sync.Atomic.new<i64>(0), failed_at: std.sync.Atomic.new<i64>(0),
         stuck: std.sync.Atomic.new<i64>(0), commit_us: std.sync.Atomic.new<u64>(0), commits: std.sync.Atomic.new<u64>(0),
         answers_1: std.sync.Atomic.new<u64>(0),
         answers_2: std.sync.Atomic.new<u64>(0),

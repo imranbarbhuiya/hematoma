@@ -106,5 +106,5 @@ test "a disk is low below 1 GiB, or below 5 % if that is less" {
     let gib: u64 = 1_073_741_824
     assert is_low(DiskRoom { free: gib - 1, total: 100 * gib }) && !is_low(DiskRoom { free: gib, total: 100 * gib })
     assert !is_low(DiskRoom { free: gib / 2, total: 10 * gib }) && is_low(DiskRoom { free: gib / 2 - 1, total: 10 * gib })
-    assert gigabytes(gib * 3 / 2) == "1.5 GB" && micro(1_002_003) == "1.002003" && micro(42) == "0.000042"
+    assert readable_size(gib * 3 / 2) == "1.5 GB" && readable_size(gib - 1) == "1023 MB" && micro(1_002_003) == "1.002003" && micro(42) == "0.000042"
 }

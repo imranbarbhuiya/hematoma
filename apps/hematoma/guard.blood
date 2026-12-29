@@ -59,9 +59,13 @@ const HOUR_MS: i64 = 3_600_000
 
 fn troubles(wires: Wires, setup: Setup, now: i64) -> Vec<hematoma.core.Trouble> needs { sql.Db, Room } fails { sql.Error } {
     let found: Vec<hematoma.core.Trouble> = []
-    if Room.room() is .Some(room) && is_low(room) { found.push(hematoma.core.Trouble { kind: "disk", text: "The disk of the database is nearly full. ${gigabytes(room.free)} of ${gigabytes(room.total)} are left" }) }
+    if Room.room() is .Some(room) && is_low(room) { found.push(hematoma.core.Trouble { kind: "disk", text: "The disk of the database is nearly full. ${readable_size(room.free)} of ${readable_size(room.total)} are left" }) }
     let refused_at = wires.pulse.refused_at.load(.Relaxed)
-    if refused_at != 0 && now - refused_at < HOUR_MS { found.push(hematoma.core.Trouble { kind: "refused", text: "Errors were turned away, because more came than could be written. The SDKs don't send them again" }) }
+    if refused_at != 0 && now - refused_at < HOUR_MS {
+        let failed_at = wires.pulse.failed_at.load(.Relaxed)
+        let why = if failed_at != 0 && now - failed_at < HOUR_MS { "the database could not be written" } else { "more came than could be written" }
+        found.push(hematoma.core.Trouble { kind: "refused", text: "Errors were turned away, because $why. The SDKs don't send them again" })
+    }
     for project in hematoma.core.list_projects(0)? {
         let at = std.sync.Mutex.with(wires.limited, |mut all: Map<i64, i64>| -> i64 { all.get_cloned(project.id) ?? 0 })
         if at != 0 && now - at < HOUR_MS { found.push(hematoma.core.Trouble { kind: "limit", about: project.id, text: "${project.name} sends so many errors of one kind that some are only counted" }) }
@@ -75,7 +79,8 @@ fn troubles(wires: Wires, setup: Setup, now: i64) -> Vec<hematoma.core.Trouble> 
     found
 }
 
-fn gigabytes(bytes: u64) -> str {
+fn readable_size(bytes: u64) -> str {
+    if bytes < 1_073_741_824 { return "${bytes / 1_048_576} MB" }
     let tenths = bytes * 10 / 1_073_741_824
     "${tenths / 10}.${tenths % 10} GB"
 }

@@ -27,7 +27,12 @@ const moment = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeSty
 const day = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
 const time = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' })
 
-const state = { me: {}, projects: [], added: null, first: null, issues: [], more: false, hits: null, project: 0, resolved: false, words: '', issue: 0 }
+const state = {
+  me: {}, accounts: false, projects: [], people: [], labels: { releases: [], environments: [] }, labelled: 0, warnings: [], added: null, first: null,
+  issues: [], more: false, hits: null, project: 0, show: 'open', words: '', environment: '', release: '', assignee: '', issue: 0,
+  /** The issues that are ticked, or null while none can be. */
+  chosen: null,
+}
 const $ = (selector) => document.querySelector(selector)
 
 /** h('p', { class: 'x', onclick }, 'text', node, null) */
@@ -50,9 +55,12 @@ const exact = (_, value, context) => (Number.isInteger(value) && !Number.isSafeI
 
 async function api(path, options) {
   const response = await fetch(`/v1/${path}`, options).catch(() => { throw new Error('The server can’t be reached. Is it running?') })
-  if (response.status === 401 && path !== 'login') throw new LoggedOut()
-  if (response.status === 204) return null
+  if (response.status === 401 && !['login', 'invited', 'join'].includes(path)) {
+    state.accounts = (await response.json().catch(() => ({}))).accounts === true
+    throw new LoggedOut()
+  }
   const text = await response.text()
+  if (response.ok && !text) return null
   if (response.ok && response.headers.get('Content-Type')?.startsWith('text/plain')) return text
   let answer
   // A proxy has pages of its own for when the server is away.
@@ -91,6 +99,9 @@ function ago(at) {
   return 'now'
 }
 
+/** The same inside a sentence. */
+const since = (at) => (Date.now() - at < 60_000 ? 'just now' : ago(at))
+
 function age(at) {
   const passed = Date.now() - at
   return passed < HOUR ? 'fresh' : passed < DAY ? 'day' : passed < 7 * DAY ? 'week' : passed < 30 * DAY ? 'month' : 'old'
@@ -109,31 +120,95 @@ function bruise(issue) {
 
 const address = (issue, error) => `#/issues/${issue}${error ? `/errors/${error}` : ''}`
 
+const HOURS_OF_A_SPIKE = 6 * HOUR
+const newsOf = (issue) => (issue.spiked > Date.now() - HOURS_OF_A_SPIKE ? 'Far more than usual. ' : issue.came_back ? 'It came back. ' : '')
+const initials = (name) => name.split(/\s+/).slice(0, 2).map((word) => [...word][0] ?? '').join('').toUpperCase()
+
 function issueRow(issue) {
-  return h('li', {}, h('a', { class: 'issue', href: address(issue.id), 'aria-current': issue.id === state.issue && 'true' },
-    bruise(issue),
-    h('span', {}, h('strong', {}, issue.title), h('span', { class: 'message soft small' }, issue.came_back ? h('span', { class: 'back' }, 'It came back. ') : null, issue.message || issue.place)),
-    h('span', { class: 'count' }, compact.format(issue.count), h('small', {}, ago(issue.last_seen)))))
+  const parts = [
+    h('span', {}, h('strong', {}, issue.title), h('span', { class: 'message soft small' }, h('span', { class: 'back' }, newsOf(issue)), issue.message || issue.place)),
+    issue.assigned_to ? h('span', { class: 'initials', title: `Assigned to ${issue.assigned_to}` }, initials(issue.assigned_to)) : h('span'),
+    h('span', { class: 'count' }, compact.format(issue.count), h('small', {}, ago(issue.last_seen)))]
+  if (!state.chosen) return h('li', {}, h('a', { class: 'issue', href: address(issue.id), 'aria-current': issue.id === state.issue && 'true' }, bruise(issue), ...parts))
+  const tick = h('input', { type: 'checkbox', id: `tick-${issue.id}`, checked: state.chosen.has(issue.id), onchange: () => {
+    if (tick.checked) state.chosen.add(issue.id)
+    else state.chosen.delete(issue.id)
+    drawChosen()
+  } })
+  return h('li', {}, h('label', { class: 'issue' }, tick, ...parts))
 }
 
+const NONE = { open: 'No open issues.', resolved: 'Nothing is resolved yet.', ignored: 'Nothing is ignored.' }
+const isNarrowed = () => state.environment || state.release || state.assignee
+
+/** The rows change every few seconds. Whoever is on one with the keyboard stays there. */
 function drawList() {
   const { hits, issues } = state
-  const tab = (label, resolved) => h('a', { href: '#/', 'aria-current': state.resolved === resolved && 'true', onclick: () => { state.resolved = resolved; state.kept = false; refresh() } }, label)
-  $('.list').replaceChildren(
-    h('div', { class: 'tabs' }, tab('Open', false), tab('Resolved', true)),
+  for (const tab of document.querySelectorAll('.tabs [data-show]')) tab.setAttribute('aria-current', tab.dataset.show === state.show)
+  const held = $('.rows').contains(document.activeElement) && document.activeElement
+  $('.rows').replaceChildren(
     ...(hits?.errors.length ? [h('section', { class: 'hits' }, h('p', { class: 'small' }, `Errors of “${state.words}”`),
       hits.errors.map((hit) => h('a', { href: address(hit.issue, hit.id) }, h('span', {}, hit.message || hit.title), h('span', { class: 'soft small' }, ago(hit.at)))),
       hits.more ? h('p', { class: 'soft small' }, `These are the latest ${hits.errors.length}.`) : null)] : []),
     h('ul', {}, issues.map(issueRow)),
-    issues.length ? '' : h('p', { class: 'note soft' }, state.words ? `No issue has “${state.words}” in it.` : state.resolved ? 'Nothing is resolved yet.' : 'No open issues.'),
+    issues.length ? '' : h('p', { class: 'note soft' }, state.words ? `No issue has “${state.words}” in it.` : isNarrowed() ? 'No issue is like that.' : NONE[state.show]),
     state.more ? h('p', { class: 'note' }, h('button', { onclick: loadMore }, 'Show older issues')) : '')
+  if (held) (held.id ? document.getElementById(held.id) : held.hash && [...$('.rows').querySelectorAll('a')].find((row) => row.hash === held.hash))?.focus({ preventScroll: true })
 }
 
-const listQuery = (more = {}) => new URLSearchParams({ project: state.project, resolved: state.resolved, words: state.words, ...more })
+function drawTabs() {
+  const tab = (label, show) => h('a', { href: '#/', 'data-show': show, onclick: () => { Object.assign(state, { show, kept: false }); run(refresh) } }, label)
+  $('.tabs').replaceChildren(tab('Open', 'open'), tab('Resolved', 'resolved'), tab('Ignored', 'ignored'),
+    h('button', { class: 'link small', 'aria-pressed': String(!!state.chosen), onclick: () => { state.chosen = state.chosen ? null : new Set(); drawTabs(); drawList(); drawChosen() } }, state.chosen ? 'Cancel' : 'Select'))
+}
+
+/** Only what there is to choose from. Somebody with one app and no releases sees none of it. */
+function drawFilters() {
+  const choice = (name, all, options) => {
+    if (!options.length && !state[name]) return null
+    if (state[name] && !options.some(([value]) => value === state[name])) options.push([state[name], state[name]])
+    const select = h('select', { id: name, 'aria-label': name, class: state[name] ? 'on' : '', onchange: () => { state[name] = select.value; state.kept = false; drawFilters(); $(`#${name}`)?.focus(); run(refresh) } },
+      h('option', { value: '' }, all), options.map(([value, label]) => h('option', { value }, label)))
+    select.value = state[name]
+    return select
+  }
+  const { releases, environments } = state.labels
+  const people = state.people.length ? [...(state.me.id ? [['me', 'Mine']] : []), ['nobody', 'Assigned to nobody'], ...state.people.filter((one) => one.id !== state.me.id).map((one) => [String(one.id), one.name])] : []
+  const made = [choice('environment', 'All environments', environments.map(({ name }) => [name, name])), choice('release', 'All releases', releases.map(({ name }) => [name, name])), choice('assignee', 'Any assignee', people)]
+  if (!$('.filters').contains(document.activeElement) || document.activeElement.value === state[document.activeElement.id]) $('.filters').replaceChildren(...made.filter(Boolean))
+}
+
+/** What can be done with the issues that are ticked. */
+function drawChosen() {
+  const count = state.chosen?.size ?? 0
+  const many = `${number.format(count)} ${count === 1 ? 'issue' : 'issues'}`
+  const done = async (task) => {
+    await task([...state.chosen])
+    state.chosen = null
+    drawTabs()
+    drawChosen()
+    await refresh()
+  }
+  const act = (label, least, task) => h('button', { disabled: count < least, onclick: (event) => { event.target.disabled = true; run(() => done(task)) } }, label)
+  $('.chosen').hidden = !state.chosen
+  $('.chosen').replaceChildren(h('p', { class: 'small', role: 'status' }, count ? many : 'Tick the issues that belong together.'),
+    act('Merge', 2, async (issues) => { location.hash = address((await post('merge', { issues })).id) }),
+    act(state.show === 'open' ? 'Resolve' : 'Reopen', 1, async (issues) => { for (const id of issues) await post(`issues/${id}/${state.show === 'open' ? 'resolve' : 'reopen'}`) }))
+}
+
+const listQuery = (more = {}) => new URLSearchParams({ project: state.project, state: state.show, words: state.words, environment: state.environment, release: state.release, assignee: state.assignee, ...more })
+
+/** Releases and environments of the project that is chosen. */
+async function loadLabels() {
+  state.labelled = Date.now()
+  ;[state.labels, state.people] = await Promise.all([api(`labels?project=${state.project}`), api('people?project=0')])
+  drawFilters()
+}
 
 let latest = 0
 async function refresh() {
   const turn = ++latest
+  if (Date.now() - state.labelled > 60_000) await loadLabels()
   const [page, hits] = await Promise.all([api(`issues?${listQuery()}`), state.words ? api(`search?${new URLSearchParams({ for: state.words })}`) : null])
   // A slower answer to an earlier question must not win.
   if (turn !== latest) return
@@ -142,7 +217,7 @@ async function refresh() {
   const end = page.issues.at(-1)
   const rest = page.more && state.kept ? state.issues.filter((issue) => !seen.has(issue.id) && issue.last_seen <= end.last_seen) : []
   Object.assign(state, { hits, issues: [...page.issues, ...rest], more: rest.length ? state.more : page.more })
-  drawList()
+  if ($('.rows')) drawList()
 }
 
 async function loadMore() {
@@ -186,44 +261,169 @@ async function deleteIssue(id) {
   location.hash = '#/'
 }
 
-async function showIssue(id, errorId) {
-  const { issue, hours, newest } = await api(`issues/${id}`)
+/** What has to happen for it to be open again. */
+function stateOf(issue) {
+  if (issue.resolved) return `Resolved ${since(issue.resolved)}. ${issue.fixed === 0 ? 'The next error opens it again.' : `An error from ${issue.fixed === 1 ? `${issue.fixed_in} or a newer release` : `a release after ${issue.fixed_in}`} opens it again.`}`
+  if (issue.ignored) return `Ignored ${issue.ignored_count ? `until it has ${number.format(issue.ignored_count)} errors` : issue.ignored_until ? `until ${moment.format(issue.ignored_until)}` : 'until somebody opens it again'}.`
+  if (issue.spiked > Date.now() - HOURS_OF_A_SPIKE) return `It has had far more errors than usual since ${time.format(issue.spiked)}.`
+  return issue.came_back ? `It came back ${since(issue.came_back)}, after it was resolved.` : ''
+}
+
+const MINUTE_CHOICES = [['For a day', 1440], ['For a week', 10_080], ['For a month', 43_200]]
+const COUNT_CHOICES = [10, 100, 1000]
+
+/** The buttons that change its state. Afterwards it is in another list. */
+function stateButtons(issue, releases, again) {
+  const change = (what, body) => run(async () => {
+    await post(`issues/${issue.id}/${what}`, body)
+    leave(issue.id)
+    await Promise.all([refresh(), again()])
+  })
+  if (issue.resolved || issue.ignored) return [h('button', { id: 'resolve', onclick: () => change('reopen') }, 'Reopen')]
+  const resolve = h('button', { class: 'main half', id: 'resolve', onclick: (event) => { event.target.disabled = true; change('resolve') } }, 'Resolve')
+  const more = h('button', { class: 'main half more', 'aria-label': 'Resolve in another way' })
+  const newest = releases[0]?.name
+  return [
+    newest ? unfolding(more, 'Resolve', [
+      [`In ${newest}, the newest release`, () => change('resolve', { in: newest })],
+      ['In the next release', () => change('resolve', { in: 'next' })],
+      ['For every release, until the next error', () => change('resolve', { in: 'now' })]], resolve) : h('button', { class: 'main', id: 'resolve', onclick: (event) => { event.target.disabled = true; change('resolve') } }, 'Resolve'),
+    unfolding(h('button', { class: 'more' }, 'Ignore'), 'Ignore', [
+      ...MINUTE_CHOICES.map(([label, minutes]) => [label, () => change('ignore', { minutes })]),
+      ...COUNT_CHOICES.map((count) => [`Until ${number.format(count)} more errors`, () => change('ignore', { count })]),
+      ['Until I open it again', () => change('ignore')]]),
+  ]
+}
+
+/** An issue on GitHub is called owner/name#12, anything else by its host. */
+function shortLink(link) {
+  const { hostname, pathname } = new URL(link)
+  const [, repo, id] = /^\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)$/.exec(pathname) ?? []
+  return hostname === 'github.com' && repo ? `${repo}#${id}` : hostname
+}
+
+const outward = (href, label, kind) => h('a', { href, class: kind, target: '_blank', rel: 'noopener noreferrer' }, label)
+
+/** Makes an issue on GitHub or links one. What is written there can be public, so a person reads it first. */
+function linkForm(issue, project, seen, done) {
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const title = h('input', { id: 'github-title', maxlength: 256, value: [issue.title, issue.message.split('\n')[0]].filter(Boolean).join(': ').slice(0, 200) })
+  const body = h('textarea', { id: 'github-body', rows: 7, maxlength: 60_000 })
+  body.value = [issue.place ? `It happens in \`${issue.place.replaceAll('`', '')}\`.` : null, `${number.format(issue.count)} ${issue.count === 1 ? 'error' : 'errors'} since ${moment.format(issue.first_seen)}.`, seen ? `Release: ${seen}.` : null, '', `${location.origin}/${address(issue.id)}`].filter((line) => typeof line === 'string').join('\n').trim()
+  const url = h('input', { type: 'url', id: 'link-url', maxlength: 500, value: issue.link, placeholder: 'https://', autocomplete: 'off' })
+  const link = (event) => { event.preventDefault(); return tell(said, async () => { await post(`issues/${issue.id}/link`, { url: url.value }); await done() }) }
+  const make = (event) => {
+    event.preventDefault()
+    if (!project.github) return window.open(`https://github.com/${project.repo}/issues/new?${new URLSearchParams({ title: title.value, body: body.value })}`, '_blank', 'noopener')
+    event.submitter.disabled = true
+    return tell(said, async () => {
+      try { await post(`issues/${issue.id}/github`, { title: title.value, body: body.value }) } finally { event.submitter.disabled = false }
+      await done()
+    })
+  }
+  return h('div', { class: 'linking' },
+    project?.repo && !issue.link ? h('form', { onsubmit: make }, h('h2', {}, `New issue in ${project.repo}`),
+      h('label', { for: 'github-title' }, 'Title'), title, h('label', { for: 'github-body' }, 'Text'), body,
+      h('div', { class: 'actions' }, h('button', { class: 'main' }, project.github ? 'Create on GitHub' : 'Go on at GitHub'), project.github ? '' : h('p', { class: 'soft small' }, 'Paste the address of the new issue below afterwards.'))) : '',
+    h('form', { onsubmit: link }, h('label', { for: 'link-url' }, project?.repo && !issue.link ? 'Or link one that is there already' : 'Address of the issue, pull request or page where the work goes on'), h('div', { class: 'row' }, url, h('button', {}, 'Save link'))), said)
+}
+
+function actor({ member, who, agent }) {
+  const person = member < 0 ? 'Hematoma' : who || 'The owner'
+  return agent ? [h('strong', {}, agent), ` for ${who || 'the owner'}`] : [h('strong', {}, person)]
+}
+
+/** Everything that was done about an issue, the comments among it. */
+function historyOf(id, { issue, timeline, parts }, again) {
+  const text = h('textarea', { id: 'comment', rows: 3, maxlength: 10_000, required: true, 'aria-label': 'Comment', placeholder: 'What did you find out?' })
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const send = (event) => {
+    event.preventDefault()
+    return tell(said, async () => { await post(`issues/${id}/comments`, { text: text.value }); await again() })
+  }
+  const canRemove = (entry) => state.me.owner || entry.member === state.me.id
+  const step = (entry) => {
+    const head = h('p', {}, actor(entry), entry.kind === 'comment' ? '' : ` ${entry.did}`, ' ', h('time', { class: 'soft small', title: moment.format(entry.at) }, since(entry.at)))
+    return entry.kind === 'comment'
+      ? h('li', { class: 'comment' }, head, canRemove(entry) ? removal('Remove', 'The text is deleted for good.', async () => { await remove(`comments/${entry.id}`); await again() }) : '', h('p', { class: 'text' }, entry.text))
+      : h('li', {}, head)
+  }
+  const split = (part) => h('li', {}, h('div', {}, h('strong', {}, part.title), h('p', { class: 'soft small' }, `${part.message || part.place} `, `${number.format(part.count)} ${part.count === 1 ? 'error' : 'errors'}`)),
+    h('button', { onclick: (event) => { event.target.disabled = true; run(async () => { await post(`issues/${part.id}/split`); await Promise.all([refresh(), again()]) }) } }, 'Split off'))
+  return [
+    h('form', { class: 'writing', onsubmit: send }, text, h('div', { class: 'actions' }, h('button', {}, 'Comment'), said)),
+    h('ol', { class: 'timeline' }, timeline.toReversed().map(step), h('li', {}, h('p', {}, h('strong', {}, 'Hematoma'), ' saw the first error ', h('time', { class: 'soft small', title: moment.format(issue.first_seen) }, since(issue.first_seen))))),
+    ...(parts.length ? [h('h2', {}, 'Merged into this'), h('ul', { class: 'alerts' }, parts.map(split))] : []),
+  ]
+}
+
+/** Where its errors came from. The bars compare them. */
+function sourcesOf({ releases, environments }) {
+  const table = (title, rows) => {
+    const most = Math.max(...rows.map((row) => row.count))
+    return rows.length ? [h('h2', {}, title), h('ul', { class: 'sources' }, rows.map((row) => {
+      const bar = h('i', { 'aria-hidden': 'true' })
+      bar.style.width = `${Math.max(1, (row.count / most) * 100)}%`
+      return h('li', {}, h('strong', {}, row.name), h('span', {}, number.format(row.count)), h('span', { class: 'soft small', title: moment.format(row.last_seen) }, `last ${ago(row.last_seen)}`), bar)
+    }))] : []
+  }
+  const all = [...table('Releases', releases), ...table('Environments', environments)]
+  return all.length ? all : [h('p', { class: 'soft cause' }, 'Its errors say no release and no environment. An SDK sends them when you set release and environment in its options.')]
+}
+
+const partAddress = (id, part) => `${address(id)}/${part}`
+
+async function showIssue(id, errorId, part = '') {
+  const [watched, people] = await Promise.all([api(`issues/${id}`), state.people])
+  const { issue, hours, newest, releases, environments, timeline, parts } = watched
+  // An issue that was merged lives on in another one.
+  if (issue.id !== id) return location.replace(`#/issues/${issue.id}${part ? `/${part}` : ''}`)
   // Whatever is wrong with one error, its issue can still be read, resolved and deleted.
   const shown = errorId || newest
-  const { info, error, readable = error } = !shown ? { info: { at: issue.last_seen } } : await api(`errors/${shown}`).catch((problem) => {
+  const { info, error, readable = error } = !shown || part ? { info: { at: issue.last_seen } } : await api(`errors/${shown}`).catch((problem) => {
     if (problem instanceof LoggedOut) throw problem
     return { info: { at: issue.last_seen }, error: { message: problem.message } }
   })
   if (info.issue !== undefined && info.issue !== id) throw new Error('This error belongs to another issue.')
   if (state.issue !== id) return
-  const setResolved = async (event) => {
-    event.target.disabled = true
-    await post(`issues/${id}/${issue.resolved ? 'reopen' : 'resolve'}`)
-    leave(id)
-    await Promise.all([refresh(), showIssue(id, errorId)])
-  }
+  const again = () => showIssue(id, errorId, part)
   const step = (label, to) => (to ? h('a', { class: 'button', href: address(id, to) }, label) : h('button', { disabled: true }, label))
   const project = state.projects.find((one) => one.id === issue.project)
   const text = () => api(shown ? `errors/${shown}/text?marks=no` : `issues/${id}/text?marks=no`)
   const said = h('p', { class: 'soft small', role: 'status' })
+  const now = stateOf(issue)
+  const linking = h('div')
+  const openLinking = () => {
+    linking.replaceChildren(...(linking.firstChild ? [] : [linkForm(issue, project, releases[0]?.name, again)]))
+    linking.querySelector('input')?.focus()
+  }
+  const assignee = h('select', { 'aria-label': 'Assigned to', class: 'plain', onchange: () => tell(said, async () => { await post(`issues/${id}/assign`, { to: assignee.value }); await Promise.all([refresh(), again()]) }) },
+    h('option', { value: '' }, 'Nobody'), people.map((one) => h('option', { value: one.id }, one.id === state.me.id ? `${one.name} (you)` : one.name)))
+  if (issue.assignee && !people.some((one) => one.id === issue.assignee)) assignee.append(h('option', { value: issue.assignee }, issue.assigned_to))
+  assignee.value = issue.assignee || ''
+  const tab = (label, to, open) => h('a', { href: to, 'aria-current': open && 'true' }, label)
   document.title = `${issue.title}, Hematoma`
   $('.detail').replaceChildren(
     h('a', { class: 'button close', href: '#/' }, 'All issues'),
     h('header', { class: 'head' },
       h('div', {}, h('h1', {}, issue.title), issue.message ? h('p', { class: 'said' }, issue.message) : null, issue.place ? h('p', { class: 'soft' }, issue.place) : null),
-      h('div', { class: 'actions' }, openIn(async () => issuePrompt(id, await text()), said, project?.repo),
-        h('button', { class: issue.resolved ? '' : 'main', id: 'resolve', onclick: setResolved }, issue.resolved ? 'Reopen' : 'Resolve'))),
+      h('div', { class: 'actions' }, stateButtons(issue, releases, again), openIn(async () => issuePrompt(id, await text()), said, project?.repo))),
     said,
-    issue.came_back ? h('p', { class: 'back' }, `It came back ${ago(issue.came_back)}, after it was resolved.`) : '',
+    now ? h('p', { class: issue.resolved || issue.ignored ? 'state' : 'state back' }, now) : '',
     h('dl', { class: 'facts' },
       fact('Errors', number.format(issue.count)), fact('First', ago(issue.first_seen), moment.format(issue.first_seen)), fact('Last', ago(issue.last_seen), moment.format(issue.last_seen)),
-      state.projects.length > 1 ? fact('Project', project?.name ?? '') : null),
+      state.projects.length > 1 ? fact('Project', project?.name ?? '') : null,
+      people.length || issue.assignee ? fact('Assigned to', assignee) : null,
+      fact('Link', h('span', { class: 'linked' }, issue.link ? outward(issue.link, shortLink(issue.link)) : '', h('button', { class: 'link', onclick: openLinking }, issue.link ? 'Change' : project?.repo ? 'Add a GitHub issue' : 'Add')))),
+    linking,
     issue.skipped ? h('p', { class: 'soft small' }, `${issue.skipped === issue.count ? 'They' : `${number.format(issue.skipped)} of them`} were only counted, because too many came within an hour.`) : '',
     days(hours, issue.last_seen),
-    ...(shown ? [h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
+    h('nav', { class: 'tabs parts', 'aria-label': 'About this issue' }, tab('Error', address(id), !part), tab(timeline.length ? `History (${timeline.length})` : 'History', partAddress(id, 'history'), part === 'history'),
+      tab(releases.length ? `Releases (${releases.length})` : 'Releases', partAddress(id, 'releases'), part === 'releases')),
+    ...(part === 'history' ? historyOf(id, watched, again) : part === 'releases' ? sourcesOf({ releases, environments }) : shown ? [h('nav', { class: 'step', 'aria-label': 'Errors of this issue' }, h('p', {}, h('strong', {}, info.newer ? moment.format(info.at) : `Newest error, ${moment.format(info.at)}`)),
       step('Older', info.older), step('Newer', info.newer), copyButton('Copy as text', text, said)),
     ...drawError(readable, error)] : []),
-    removal('Delete issue', 'This deletes the issue and all of its errors for good. The next one like them starts a new issue.', () => deleteIssue(id)))
+    state.me.owner ? removal('Delete issue', 'This deletes the issue and all of its errors for good. The next one like them starts a new issue.', () => deleteIssue(id)) : '')
 }
 
 // One error. Its shape is up to whoever sent it: nothing here may expect a part to be there, to be text, or to be short.
@@ -356,29 +556,10 @@ function rememberTarget(target) {
   try { localStorage.setItem('hematoma.open', target.name) } catch { return }
 }
 
-/** One half opens the program that was used last, the other half lists all of them. */
-function openIn(take, said, repo = '') {
-  const open = (target) => tell(said, async () => {
-    const prompt = await take()
-    // A browser doesn't say when no program knows the link.
-    said.replaceChildren('Nothing opened? The app may not be installed. ', copyButton('Copy prompt', () => prompt, said, 'link'))
-    rememberTarget(target)
-    drawHalves()
-    h('a', { href: target.link(encodeURIComponent(prompt), encodeURIComponent(repo)) }).click()
-  })
-  const main = h('button', { class: 'half', onclick: () => open(lastTarget()) })
-  const toggle = h('button', { class: 'half more', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => (menu.hidden ? unfold(0) : fold()) })
-  const drawHalves = () => {
-    const last = lastTarget()
-    main.hidden = !last
-    main.textContent = last ? `Open in ${last.name}` : ''
-    toggle.textContent = last ? '' : 'Open in'
-    toggle.setAttribute('aria-label', last ? 'Open in another app' : 'Open in')
-  }
-  const item = (label, act) => h('button', { role: 'menuitem', tabindex: -1, onclick: () => { fold(); toggle.focus(); act() } }, label)
-  const items = [...TARGETS.map((target) => item(target.name, () => open(target))),
-    item('Copy prompt', () => tell(said, async () => { await copyText(take()); said.replaceChildren('The prompt is copied.') }))]
-  const menu = h('div', { class: 'menu', role: 'menu', 'aria-label': 'Open in', hidden: true }, items)
+/** A button with a menu under it, and beside it the button for the usual choice, if there is one. */
+function unfolding(toggle, label, choices, main) {
+  const items = choices.map(([text, act]) => h('button', { role: 'menuitem', tabindex: -1, onclick: () => { fold(); toggle.focus(); act() } }, text))
+  const menu = h('div', { class: 'menu', role: 'menu', 'aria-label': label, hidden: true }, items)
   const outside = (event) => { if (!holder.contains(event.target)) fold() }
   const unfold = (index) => {
     menu.hidden = false
@@ -408,9 +589,35 @@ function openIn(take, said, repo = '') {
     event.preventDefault()
     items.at(next).focus()
   }
+  toggle.setAttribute('aria-haspopup', 'menu')
+  toggle.setAttribute('aria-expanded', 'false')
+  toggle.addEventListener('click', () => (menu.hidden ? unfold(0) : fold()))
   const holder = h('div', { class: 'split', onkeydown: keys, onfocusout: (event) => event.relatedTarget && outside({ target: event.relatedTarget }) }, main, toggle, menu)
-  drawHalves()
   return holder
+}
+
+/** One half opens the program that was used last, the other half lists all of them. */
+function openIn(take, said, repo = '') {
+  const open = (target) => tell(said, async () => {
+    const prompt = await take()
+    // A browser doesn't say when no program knows the link.
+    said.replaceChildren('Nothing opened? The app may not be installed. ', copyButton('Copy prompt', () => prompt, said, 'link'))
+    rememberTarget(target)
+    drawHalves()
+    h('a', { href: target.link(encodeURIComponent(prompt), encodeURIComponent(repo)) }).click()
+  })
+  const main = h('button', { class: 'half', onclick: () => open(lastTarget()) })
+  const toggle = h('button', { class: 'half more' })
+  const drawHalves = () => {
+    const last = lastTarget()
+    main.hidden = !last
+    main.textContent = last ? `Open in ${last.name}` : ''
+    toggle.textContent = last ? '' : 'Open in'
+    toggle.setAttribute('aria-label', last ? 'Open in another app' : 'Open in')
+  }
+  drawHalves()
+  return unfolding(toggle, 'Open in', [...TARGETS.map((target) => [target.name, () => open(target)]),
+    ['Copy prompt', () => tell(said, async () => { await copyText(take()); said.replaceChildren('The prompt is copied.') })]], main)
 }
 
 /** Text with a code or a token in it, which is made only when somebody takes the text. */
@@ -520,7 +727,54 @@ function repository(project) {
   return h('form', { onsubmit: save }, h('label', { for: id }, 'Its repository on GitHub, so that “Open in” starts in the right folder:'), h('div', { class: 'row' }, field, h('button', {}, 'Save')), said)
 }
 
+/** What is taken out of errors before they are stored. */
+function hiding(project) {
+  const id = `hide-${project.id}`
+  const usual = h('input', { type: 'checkbox', checked: project.hide_usual })
+  const names = h('textarea', { id, rows: 3, spellcheck: 'false', placeholder: 'iban\ndate_of_birth' })
+  names.value = project.hide.join('\n')
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const save = (event) => {
+    event.preventDefault()
+    return tell(said, async () => {
+      const wanted = names.value.split('\n').map((name) => name.trim()).filter(Boolean)
+      await post(`projects/${project.id}/hide`, { names: wanted, usual: usual.checked })
+      Object.assign(project, { hide: wanted, hide_usual: usual.checked })
+      said.replaceChildren('Saved. It counts for errors from now on.')
+    })
+  }
+  return h('details', { class: 'frame' }, h('summary', {}, 'Hidden data'), h('form', { class: 'maps', onsubmit: save },
+    h('label', { class: 'tick' }, usual, h('span', {}, 'Hide passwords, tokens, keys, session cookies and card numbers')),
+    h('label', { for: id }, 'Also hide the values of these fields, one in a line:'), names, h('button', {}, 'Save'), said))
+}
+
+/** With a token an issue on GitHub is one click, and both are closed together. */
+function github(project) {
+  const id = `github-${project.id}`
+  const token = h('input', { id, type: 'password', autocomplete: 'off', maxlength: 300, placeholder: project.github ? 'A token is set. Paste another to replace it' : 'github_pat_…' })
+  const sync = h('input', { type: 'checkbox', checked: project.github_sync })
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const send = (body, words) => tell(said, async () => {
+    await post(`projects/${project.id}/github`, { sync: sync.checked, ...body })
+    await loadProjects()
+    const now = state.projects.find((one) => one.id === project.id)
+    const fresh = github(now)
+    fresh.open = true
+    holder.replaceWith(fresh)
+    fresh.querySelector('[role=status]').textContent = words
+  })
+  const save = (event) => { event.preventDefault(); return send(token.value ? { token: token.value } : {}, 'Saved.') }
+  const holder = h('details', { class: 'frame' }, h('summary', {}, 'GitHub issues'), project.repo ? h('form', { class: 'maps', onsubmit: save },
+    h('p', {}, `An issue here can become one in ${project.repo}. Without a token, GitHub opens with the text filled in. With one, it takes a single click.`),
+    h('label', { for: id }, 'A fine-grained token of GitHub that may read and write the issues of this repository:'), token,
+    h('label', { class: 'tick' }, sync, h('span', {}, 'Close the issue on GitHub when it is resolved here, and open it when the error comes back')),
+    h('div', { class: 'actions' }, h('button', {}, 'Save'), project.github ? h('button', { type: 'button', class: 'quiet', onclick: () => send({ token: '' }, 'The token is removed.') }, 'Remove the token') : ''), said)
+    : h('p', { class: 'maps' }, 'Say above which repository the project has first.'))
+  return holder
+}
+
 function setup(project) {
+  const { owner } = state.me
   const dsn = `${location.protocol}//${project.key}@${location.host}/${project.id}`
   return h('section', { class: 'setup' }, h('h2', {}, project.name),
     h('p', {}, 'If the app has a Sentry SDK, give it this DSN. Nothing else changes.'), line(dsn),
@@ -528,14 +782,15 @@ function setup(project) {
     line(`curl ${location.origin}/v1/errors -H 'Authorization: Bearer ${project.key}' \\\n  -d '{"type":"Oops","message":"It broke","stack":"","user":"kim@example.com"}'`),
     repository(project),
     sourceMaps(project),
-    removal('Delete project', `This deletes ${project.name} and all of its errors for good. Its key stops working.`, async () => {
+    owner ? [hiding(project), github(project)] : null,
+    owner ? removal('Delete project', `This deletes ${project.name} and all of its errors for good. Its key stops working.`, async () => {
       await remove(`projects/${project.id}`)
       if (state.project === project.id) state.project = 0
       if (state.added?.id === project.id) state.added = null
       await loadProjects()
       await refresh()
       showProjects()
-    }))
+    }) : null)
 }
 
 /** What came while the page was open: a new project, and then its first error. */
@@ -565,7 +820,7 @@ async function watch() {
   const { added: waiting, first } = state
   if (waiting && !first) {
     // An agent may have resolved its test error already.
-    const pages = await Promise.all([false, true].map((resolved) => api(`issues?${new URLSearchParams({ project: waiting.id, resolved })}`)))
+    const pages = await Promise.all(['open', 'resolved'].map((show) => api(`issues?${new URLSearchParams({ project: waiting.id, state: show })}`)))
     const issue = pages.flatMap((page) => page.issues)[0]
     if (issue && state.added === waiting && !state.first) {
       state.first = issue
@@ -615,7 +870,7 @@ function showProjects(typed = '') {
 
 function agentRow(agent) {
   const used = agent.used ? `last used ${ago(agent.used)}` : 'never used'
-  return h('li', {}, h('div', {}, h('strong', {}, agent.name), h('p', { class: 'soft small' }, `Token ending in ${agent.end}, made ${ago(agent.created)}, ${used}.`)),
+  return h('li', {}, h('div', {}, h('strong', {}, agent.name), h('p', { class: 'soft small' }, `${agent.who ? `For ${agent.who}. ` : ''}Token ending in ${agent.end}, made ${ago(agent.created)}, ${used}.`)),
     removal('Remove', 'Its token stops working. What it added stays, so look at Alerts and the upload keys if you don’t trust it.', async () => { await remove(`agents/${agent.id}`); await drawAgents(true) }))
 }
 
@@ -647,7 +902,7 @@ async function showAgents() {
   $('.detail').replaceChildren(
     h('a', { class: 'button close', href: '#/' }, 'All issues'),
     h('h1', {}, 'Agents'),
-    h('p', { class: 'lead' }, `A coding agent can add projects, read errors and resolve issues. It can’t delete anything. ${password ? 'Paste this into yours, in the folder of another project or on another computer.' : 'Paste this into yours, in the folder of another project.'}`),
+    h('p', { class: 'lead' }, `A coding agent can add projects, read errors, and resolve, ignore, assign and comment issues. It can’t delete anything, sees only the projects you see, and the history says that it acted for you. ${password ? 'Paste this into yours, in the folder of another project or on another computer.' : 'Paste this into yours, in the folder of another project.'}`),
     agentPrompt(),
     news(),
     h('h2', {}, 'Connected'),
@@ -667,9 +922,9 @@ function alertRow(alert) {
   const about = alert.project ? state.projects.find((project) => project.id === alert.project)?.name : 'All projects'
   const how = alert.error ? h('p', { class: 'wrong' }, `The last message did not arrive: ${alert.error}. It is tried again.`)
     : h('p', { class: 'soft small' }, alert.waiting ? 'A message is on its way.' : alert.sent ? `Last message ${ago(alert.sent)}.` : '')
-  return h('li', {}, h('div', {}, h('strong', {}, alert.to), h('p', {}, about, alert.by_agent ? h('span', { class: 'soft' }, ', added by an agent') : ''), how),
+  return h('li', {}, h('div', {}, h('strong', {}, alert.to), h('p', {}, about, h('span', { class: 'soft' }, alert.who ? `, added by ${alert.by_agent ? 'an agent of ' : ''}${alert.who}` : alert.by_agent ? ', added by an agent' : '')), how),
     h('button', { onclick: async (event) => { event.target.disabled = true; await post(`alerts/${alert.id}/test`); await showAlerts() } }, 'Send a test'),
-    removal('Delete alert', 'No more messages go there.', async () => { await remove(`alerts/${alert.id}`); await showAlerts() }))
+    state.me.owner || alert.member === state.me.id ? removal('Delete alert', 'No more messages go there.', async () => { await remove(`alerts/${alert.id}`); await showAlerts() }) : '')
 }
 
 async function showAlerts() {
@@ -677,7 +932,7 @@ async function showAlerts() {
   if (!location.hash.startsWith('#/alerts')) return
   document.title = 'Alerts, Hematoma'
   const url = h('input', { type: 'url', name: 'url', required: true, maxlength: 2000, placeholder: 'https://discord.com/api/webhooks/…', 'aria-label': 'Webhook address', autocomplete: 'off' })
-  const which = h('select', { name: 'project', 'aria-label': 'Project' }, h('option', { value: 0 }, 'All projects'), state.projects.map((project) => h('option', { value: project.id }, project.name)))
+  const which = h('select', { name: 'project', 'aria-label': 'Project' }, state.me.all ? h('option', { value: 0 }, 'All projects') : '', state.projects.map((project) => h('option', { value: project.id }, project.name)))
   const wrong = h('p', { class: 'wrong', role: 'alert' })
   const add = async (event) => {
     event.preventDefault()
@@ -689,15 +944,182 @@ async function showAlerts() {
   $('.detail').replaceChildren(
     h('a', { class: 'button close', href: '#/' }, 'All issues'),
     h('h1', {}, 'Alerts'),
-    h('p', { class: 'lead' }, 'Get a message when an issue is new, or comes back after you resolved it. Many at once are gathered into one message.'),
+    h('p', { class: 'lead' }, 'Get a message when an issue is new, comes back after you resolved it, or suddenly has far more errors than usual. Many at once are gathered into one message.'),
     h('form', { class: 'row', onsubmit: add }, url, which, h('button', { class: 'main' }, 'Add alert')), wrong,
-    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.'),
+    h('p', { class: 'soft small' }, 'Paste a webhook address of Slack or Discord, or any address that takes JSON.', state.me.all ? ' An alert for all projects also says when something is wrong with this server, such as a full disk.' : ''),
     h('ul', { class: 'alerts' }, alerts.map(alertRow)))
   // Shows whether the message arrived.
   clearTimeout(state.look)
   if (alerts.some((alert) => alert.waiting && !alert.error)) {
     state.look = setTimeout(() => { if (location.hash.startsWith('#/alerts') && !$('.ask') && !url.value) run(showAlerts) }, 1000)
   }
+}
+
+// People
+
+const accessOf = (person) => (person.owner ? 'Owner, sees all projects' : person.all ? 'Sees all projects' : person.projects.length ? `Sees ${person.projects.map((id) => state.projects.find((project) => project.id === id)?.name).filter(Boolean).join(', ')}` : 'Sees no project yet')
+
+/** Who they are and which projects they see, for a new person or one that is there. */
+function accessFields(person) {
+  const name = `access-${person?.id ?? 0}`
+  const owner = h('input', { type: 'checkbox', checked: person?.owner })
+  const radio = (value, checked) => h('input', { type: 'radio', name, value, checked })
+  const all = radio('all', !person || person.all || person.owner)
+  const some = radio('some', person && !person.all && !person.owner)
+  const boxes = state.projects.map((project) => [project, h('input', { type: 'checkbox', checked: person?.projects.includes(project.id) })])
+  const which = h('div', { class: 'which' }, boxes.map(([project, box]) => h('label', { class: 'tick' }, box, h('span', {}, project.name))))
+  const draw = () => {
+    if (owner.checked) all.checked = true
+    some.disabled = owner.checked
+    which.hidden = !some.checked
+  }
+  const node = h('fieldset', { onchange: draw }, h('legend', { class: 'small soft' }, 'What they see'),
+    h('label', { class: 'tick' }, all, h('span', {}, 'All projects, also new ones')), h('label', { class: 'tick' }, some, h('span', {}, 'Only some')), which,
+    h('label', { class: 'tick' }, owner, h('span', {}, 'They are an owner: they can invite and remove people, delete, and change settings')))
+  draw()
+  return { node, take: () => ({ owner: owner.checked, all: all.checked, projects: some.checked ? boxes.filter(([, box]) => box.checked).map(([project]) => project.id) : [] }) }
+}
+
+function invitationNode(name, { link, ends }) {
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const whole = location.origin + link
+  return h('div', { class: 'news', role: 'status' }, h('p', {}, h('strong', {}, `Send this link to ${name}.`), ` They choose a password of their own with it. It works once, until ${day.format(ends)}.`), h('div', { class: 'command' }, line(whole), copyButton('Copy link', () => whole, said, 'main')), said)
+}
+
+function personRow(person) {
+  const extra = h('div', { class: 'extra' })
+  const when = person.joined ? (person.used ? `last seen ${ago(person.used)}` : `joined, invited ${ago(person.created)}`) : person.invited_until > Date.now() ? `invited, the link works until ${day.format(person.invited_until)}` : 'invited, but the link is over'
+  const change = () => {
+    if (extra.firstChild) return extra.replaceChildren()
+    const { node, take } = accessFields(person)
+    const said = h('p', { class: 'soft small', role: 'status' })
+    extra.replaceChildren(h('form', { class: 'maps', onsubmit: (event) => { event.preventDefault(); return tell(said, async () => { await post(`members/${person.id}`, take()); await showPeople() }) } }, node, h('button', {}, 'Save'), said))
+  }
+  const again = async () => extra.replaceChildren(invitationNode(person.name, await post(`members/${person.id}/invite`)))
+  return h('li', {}, h('div', {}, h('strong', {}, person.name, person.id === state.me.id ? ' (you)' : ''), h('p', { class: 'soft small' }, `${accessOf(person)}, ${when}.`)),
+    person.id === state.me.id ? '' : [h('button', { onclick: change }, 'Change'),
+      h('button', { onclick: () => run(again) }, 'New link'),
+      removal('Remove', `${person.name} and their agents are signed out at once. Alerts they added stay, and so does what they wrote.`, async () => { await remove(`members/${person.id}`); await showPeople() })], extra)
+}
+
+async function showPeople(news = '') {
+  const people = await api('members')
+  if (!location.hash.startsWith('#/people')) return
+  document.title = 'People, Hematoma'
+  const name = h('input', { id: 'person', required: true, maxlength: 60, placeholder: 'Their name', 'aria-label': 'Their name', autocomplete: 'off' })
+  const { node, take } = accessFields()
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const invite = (event) => {
+    event.preventDefault()
+    return tell(said, async () => {
+      const made = await post('members', { name: name.value, ...take() })
+      await showPeople(invitationNode(name.value.trim(), made))
+    })
+  }
+  $('.detail').replaceChildren(
+    h('a', { class: 'button close', href: '#/' }, 'All issues'),
+    h('h1', {}, 'People'),
+    h('p', { class: 'lead' }, 'Everybody has an account and a password of their own. Issues can be assigned to them, and the history says who did what.'),
+    state.me.password ? '' : h('p', { class: 'state back' }, 'This server has no password, so everybody at this computer is the owner. Start it with HEMATOMA_PASSWORD to invite people.'),
+    state.me.id === 0 && state.me.password ? h('p', { class: 'state' }, 'You are signed in with the password of the server. Invite yourself as an owner, so that the history has your name. The password of the server goes on working, for when nobody else can get in.') : '',
+    news,
+    people.length ? h('ul', { class: 'alerts' }, people.map(personRow)) : '',
+    h('h2', {}, 'Invite somebody'),
+    h('form', { class: 'maps', onsubmit: invite }, name, node, h('button', { class: 'main', disabled: !state.me.password }, 'Make the link'), said))
+}
+
+// What was done, and how the server is
+
+async function showLog() {
+  const holder = h('ol', { class: 'timeline' })
+  const more = h('p', { class: 'note' })
+  let last = 0
+  const load = async () => {
+    const page = await api(`log?${new URLSearchParams({ project: state.project, before: last })}`)
+    last = page.entries.at(-1)?.id
+    holder.append(...page.entries.map((entry) => {
+      const did = entry.kind === 'comment' ? 'commented on this' : entry.did
+      const at = entry.issue ? did.indexOf('this') : -1
+      const project = state.projects.find((one) => one.id === entry.project)?.name
+      // The history of an issue says "this" for what has a name here.
+      return h('li', {}, h('p', {}, actor(entry), ' ', at < 0 ? did : [did.slice(0, at), h('a', { href: address(entry.issue) }, `issue ${entry.issue}`), did.slice(at + 4)], ' ',
+        h('span', { class: 'soft small' }, at < 0 && entry.issue && entry.kind !== 'deleted' ? [h('a', { href: address(entry.issue) }, `issue ${entry.issue}`), ', '] : '', project ? `${project}, ` : '', h('time', { title: moment.format(entry.at) }, since(entry.at)))))
+    }))
+    more.replaceChildren(...(page.more ? [h('button', { onclick: () => run(load) }, 'Show older')] : []))
+  }
+  await load()
+  if (!location.hash.startsWith('#/log')) return
+  document.title = 'Log, Hematoma'
+  $('.detail').replaceChildren(h('a', { class: 'button close', href: '#/' }, 'All issues'), h('h1', {}, 'Log'),
+    h('p', { class: 'lead' }, 'What people and their agents did here, the latest first.'), holder.firstChild ? holder : h('p', { class: 'soft state' }, 'Nothing was done yet.'), more)
+}
+
+function bytes(count) {
+  const [size, unit] = [[1e9, 'gigabyte'], [1e6, 'megabyte'], [1e3, 'kilobyte'], [1, 'byte']].find(([size]) => count >= size) ?? [1, 'byte']
+  return new Intl.NumberFormat(undefined, { style: 'unit', unit, maximumFractionDigits: 1 }).format(count / size)
+}
+
+const PLACES = { folder: 'in the folder', s3: 'at the S3 storage', 'folder, s3': 'in the folder and at the S3 storage' }
+
+function backupRow(backup) {
+  return h('li', {}, h('div', {}, h('strong', { title: moment.format(backup.at) }, ago(backup.at)), backup.error ? h('p', { class: 'wrong' }, backup.error) : h('p', { class: 'soft small' }, `${backup.name}, ${bytes(backup.size)}${PLACES[backup.place] ? `, ${PLACES[backup.place]}` : ''}`)))
+}
+
+/** With `before`, the time of the last backup, it waits for the one that somebody asked for. */
+async function showStatus(before) {
+  const now = await api('status')
+  if (!location.hash.startsWith('#/status')) return
+  state.warnings = now.warnings
+  drawWarnings()
+  document.title = 'Server, Hematoma'
+  const { backups, database, errors } = now
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const newest = backups.last[0]?.at ?? 0
+  const running = backups.running || newest === before
+  $('.detail').replaceChildren(
+    h('a', { class: 'button close', href: '#/' }, 'All issues'),
+    h('h1', {}, 'Server'),
+    now.warnings.length ? h('ul', { class: 'warnings' }, now.warnings.map((warning) => h('li', {}, h('p', {}, h('strong', {}, `${warning.text}.`)), h('p', { class: 'soft small' }, `Since ${moment.format(warning.since)}`)))) : h('p', { class: 'lead' }, 'Everything is fine.'),
+    h('dl', { class: 'facts' }, fact('Database', bytes(database.size)), database.free === null ? null : fact('Free on its disk', bytes(database.free)), fact('Started', ago(now.started), moment.format(now.started)), fact('Version', now.version)),
+    h('h2', {}, 'Errors since then'),
+    h('dl', { class: 'facts' }, fact('Saved', number.format(errors.saved)), fact('Only counted', number.format(errors.counted)), fact('Turned away', number.format(errors.refused))),
+    h('h2', {}, 'Backups'),
+    ...(backups.on ? [h('p', {}, `One a day, ${PLACES[backups.to.join(', ')]}. The last ${number.format(backups.keep)} are kept.`),
+      state.me.owner ? h('p', { class: 'row' }, h('button', { disabled: running, onclick: () => tell(said, async () => { await post('backup'); await showStatus(newest) }) }, running ? 'A backup is running' : 'Back up now'), said) : '',
+      h('ul', { class: 'alerts' }, backups.last.map(backupRow))]
+      : [h('p', { class: 'soft' }, 'They are off. Start the server with a folder for a copy each day, best on another disk:'), line('hematoma --backups /mnt/backups'), h('p', { class: 'soft small' }, 'Or set HEMATOMA_S3_URL, for a bucket at Amazon, Cloudflare or anybody who speaks S3.')]))
+  clearTimeout(state.look)
+  if (running) state.look = setTimeout(() => { if (location.hash.startsWith('#/status')) run(() => showStatus(before)) }, 500)
+}
+
+/** Beside the brand, as long as something is wrong with the server. */
+function drawWarnings() {
+  const count = state.warnings.length
+  $('.trouble')?.replaceWith(h('a', { class: 'button trouble', href: '#/status', hidden: !count }, count === 1 ? '1 warning' : `${count} warnings`))
+}
+
+async function loadWarnings() {
+  if (!state.me.all) return
+  state.warnings = (await api('status')).warnings
+  drawWarnings()
+}
+
+function showAccount() {
+  document.title = 'Account, Hematoma'
+  const said = h('p', { class: 'soft small', role: 'status' })
+  const secret = (id, label, autocomplete) => [h('label', { for: id }, label), h('input', { id, type: 'password', autocomplete, required: true, minlength: id === 'new' ? 12 : null, maxlength: 1000 })]
+  const save = (event) => {
+    event.preventDefault()
+    return tell(said, async () => {
+      await post('me/password', { old: $('#old').value, new: $('#new').value })
+      event.target.reset()
+      said.replaceChildren('Your password is changed. Other browsers are signed out.')
+    })
+  }
+  $('.detail').replaceChildren(h('a', { class: 'button close', href: '#/' }, 'All issues'), h('h1', {}, state.me.name || 'Account'),
+    state.me.id ? h('form', { class: 'maps secrets', onsubmit: save }, h('input', { class: 'unseen', autocomplete: 'username', value: state.me.name, readonly: true, tabindex: -1, 'aria-hidden': 'true' }), secret('old', 'Your password now', 'current-password'), secret('new', 'A new one, with at least 12 characters', 'new-password'), h('button', {}, 'Change password'), said)
+      : h('p', { class: 'lead' }, 'You are signed in with the password of the server, which is set where it runs. ', h('a', { href: '#/people' }, 'Make an account for yourself'), ' so that the history has your name.'),
+    h('p', { class: 'row' }, h('button', { onclick: () => run(async () => { await post('logout'); drawLogin() }) }, 'Log out')))
 }
 
 const loadProjects = async () => setProjects(await api('projects'))
@@ -713,18 +1135,51 @@ function setProjects(projects) {
 // Pages
 
 function drawLogin() {
-  const password = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true, 'aria-label': 'Password', placeholder: 'Password' })
+  const name = h('input', { name: 'name', id: 'login-name', autocomplete: 'username', maxlength: 60, autocapitalize: 'none', spellcheck: 'false' })
+  const password = h('input', { type: 'password', name: 'password', id: 'login-password', autocomplete: 'current-password', required: true })
   const wrong = h('p', { class: 'wrong', role: 'alert' })
   const login = async (event) => {
     event.preventDefault()
     try {
-      await post('login', { password: password.value })
+      await post('login', { name: name.value, password: password.value })
       await begin()
     } catch (error) { wrong.textContent = error.message }
   }
   document.title = 'Hematoma'
-  document.body.replaceChildren(h('main', { class: 'center' }, h('form', { onsubmit: login }, h('h1', {}, 'Hematoma'), password, wrong, h('button', { class: 'main' }, 'Log in'))))
+  document.body.replaceChildren(h('main', { class: 'center' }, h('form', { onsubmit: login }, h('h1', {}, 'Hematoma'),
+    state.accounts ? h('div', {}, h('label', { for: 'login-name' }, 'Name'), name) : '', h('div', {}, h('label', { for: 'login-password' }, 'Password'), password),
+    state.accounts ? h('p', { class: 'soft small' }, 'Leave the name empty for the password of the server.') : '', wrong, h('button', { class: 'main' }, 'Log in'))))
+  ;(state.accounts ? name : password).focus()
+}
+
+/** For somebody with a link of an owner, who has no password yet. */
+async function drawJoin(code) {
+  document.title = 'Hematoma'
+  const wrong = h('p', { class: 'wrong', role: 'alert' })
+  const page = (...parts) => document.body.replaceChildren(h('main', { class: 'center' }, ...parts))
+  let person
+  try { person = await post('invited', { code }) } catch (error) { return page(h('div', { class: 'joining' }, h('h1', {}, 'Hematoma'), h('p', { class: 'wrong' }, `${error.message}.`), h('p', {}, h('a', { href: '#/', onclick: (event) => { event.preventDefault(); history.replaceState(null, '', '#/'); run(begin) } }, 'Go to the login')))) }
+  const password = h('input', { type: 'password', id: 'join-password', autocomplete: 'new-password', required: true, minlength: 12, maxlength: 1000 })
+  const join = async (event) => {
+    event.preventDefault()
+    try {
+      await post('join', { code, password: password.value })
+      history.replaceState(null, '', '#/')
+      await begin()
+    } catch (error) { wrong.textContent = error.message }
+  }
+  page(h('form', { onsubmit: join }, h('h1', {}, `Hello ${person.name}`), h('p', {}, 'This is Hematoma, where the errors of your apps arrive. Choose a password, and you are in.'),
+    h('input', { class: 'unseen', autocomplete: 'username', value: person.name, readonly: true, tabindex: -1, 'aria-hidden': 'true' }),
+    h('div', {}, h('label', { for: 'join-password' }, 'Password, with at least 12 characters'), password), wrong, h('button', { class: 'main' }, 'Join')))
   password.focus()
+}
+
+const go = (page) => () => { location.hash = `#/${page}` }
+
+function moreMenu() {
+  const { owner, all, password, name } = state.me
+  const choices = [owner && ['People', go('people')], owner && ['Log', go('log')], all && ['Server', go('status')], password && ['Account', go('account')]].filter(Boolean)
+  return choices.length ? unfolding(h('button', { class: 'more' }, name || 'More'), 'More', choices) : ''
 }
 
 function drawApp() {
@@ -734,21 +1189,27 @@ function drawApp() {
     typing = setTimeout(() => { state.words = search.value.trim(); state.kept = false; run(refresh) }, 200)
   } })
   document.body.replaceChildren(h('div', { class: 'app', 'data-pane': 'list' },
-    h('header', { class: 'bar' }, h('a', { class: 'brand', href: '#/' }, 'Hematoma'), search,
-      h('select', { id: 'project', 'aria-label': 'Project', hidden: true, onchange: (event) => { state.project = Number(event.target.value); state.kept = false; run(refresh) } }),
-      h('a', { class: 'button', href: '#/projects' }, 'Projects'), h('a', { class: 'button', href: '#/agents' }, 'Agents'), h('a', { class: 'button', href: '#/alerts' }, 'Alerts')),
-    h('nav', { class: 'list', 'aria-label': 'Issues' }), h('main', { class: 'detail', tabindex: -1 })))
+    h('header', { class: 'bar' }, h('a', { class: 'brand', href: '#/' }, 'Hematoma'), h('a', { class: 'trouble', hidden: true }), search,
+      h('select', { id: 'project', 'aria-label': 'Project', hidden: true, onchange: (event) => { Object.assign(state, { project: Number(event.target.value), kept: false, labelled: 0, environment: '', release: '' }); run(refresh) } }),
+      h('nav', { class: 'pages', 'aria-label': 'Settings' }, h('a', { class: 'button', href: '#/projects' }, 'Projects'), h('a', { class: 'button', href: '#/agents' }, 'Agents'), h('a', { class: 'button', href: '#/alerts' }, 'Alerts'), moreMenu())),
+    h('nav', { class: 'list', 'aria-label': 'Issues' }, h('div', { class: 'tabs' }), h('div', { class: 'filters' }), h('div', { class: 'rows' }), h('div', { class: 'chosen', hidden: true })), h('main', { class: 'detail', tabindex: -1 })))
+  drawTabs()
 }
 
 async function route() {
-  const [, page, id, , error] = location.hash.split('/')
+  const [, page, id, part, error] = location.hash.split('/')
+  if (page === 'join') return drawJoin(id)
   state.issue = page === 'issues' ? Number(id) : 0
   $('.app').dataset.pane = page ? 'detail' : 'list'
   drawList()
   if (state.first && page === 'issues') Object.assign(state, { added: null, first: null })
-  if (page === 'issues') await showIssue(state.issue, Number(error))
+  if (page === 'issues') await showIssue(state.issue, Number(error), ['history', 'releases'].includes(part) ? part : '')
   else if (page === 'agents') await showAgents()
   else if (page === 'alerts') await showAlerts()
+  else if (page === 'people') await showPeople()
+  else if (page === 'log') await showLog()
+  else if (page === 'status') await showStatus()
+  else if (page === 'account') showAccount()
   else if (page === 'projects' || !state.projects.length) {
     $('.app').dataset.pane = 'detail'
     showProjects()
@@ -769,14 +1230,18 @@ async function run(task) {
 }
 
 async function begin() {
+  const [, page, code] = location.hash.split('/')
+  if (page === 'join') return drawJoin(code)
+  state.me = await api('me')
+  state.chosen = null
   drawApp()
-  const [me] = await Promise.all([api('me'), loadProjects()])
-  state.me = me
+  await loadProjects()
+  await loadLabels()
   await refresh()
-  await route()
+  await Promise.all([route(), loadWarnings()])
 }
 
-addEventListener('hashchange', () => $('.app') && run(route))
+addEventListener('hashchange', () => ($('.app') || location.hash.startsWith('#/join/')) && run(route))
 addEventListener('unhandledrejection', (event) => { event.preventDefault(); run(() => { throw event.reason }) })
 addEventListener('keydown', (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey || event.target.closest('input, select, textarea, [role=menu]') || !$('.app')) return
@@ -791,6 +1256,7 @@ addEventListener('keydown', (event) => {
 })
 const every = (pause, place, task) => setInterval(() => { if (!document.hidden && $(place)) task().catch((error) => { if (error instanceof LoggedOut) drawLogin() }) }, pause)
 every(10_000, '.app', refresh)
+every(60_000, '.app', loadWarnings)
 every(3_000, '.news', watch)
 run(begin)
 "##
@@ -818,7 +1284,7 @@ const APP_CSS: str = r##":root {
 body { margin: 0; background: var(--paper); color: var(--ink); font: 400 1rem/1.5 var(--text); }
 h1, h2, h3, p, ul, ol, dl, dd, pre, figure { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 a { color: inherit; }
 :focus-visible { outline: 3px solid var(--act); outline-offset: 2px; }
 [hidden] { display: none !important; }
@@ -835,7 +1301,13 @@ button.quiet { background: none; padding-inline: 0; color: var(--bad); }
 button.quiet:hover { text-decoration: underline; text-underline-offset: .2em; }
 button.danger { background: var(--bad); color: var(--sheet); }
 button:disabled { opacity: .5; cursor: default; }
-input, select { background: var(--sheet); border: 1px solid var(--line); border-radius: .6rem; padding: .45rem .75rem; min-width: 0; }
+input, select, textarea { background: var(--sheet); border: 1px solid var(--line); border-radius: .6rem; padding: .45rem .75rem; min-width: 0; }
+textarea { width: 100%; resize: vertical; }
+input:is([type=checkbox], [type=radio]) { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--act); }
+fieldset { display: grid; gap: .5rem; margin: 0; padding: 0; border: 0; }
+legend { padding: 0; margin-bottom: .5rem; }
+.tick { display: grid; grid-template-columns: 1.1rem minmax(0, 1fr); gap: .6rem; align-items: center; }
+.which { display: grid; gap: .5rem; padding-left: 1.7rem; }
 
 .unseen { position: fixed; top: 0; opacity: 0; }
 
@@ -843,11 +1315,13 @@ input, select { background: var(--sheet); border: 1px solid var(--line); border-
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
 .split { position: relative; display: flex; gap: 1px; }
 .half:not([hidden]) + .half { border-radius: 0 99px 99px 0; padding-inline: .75rem .85rem; }
+.main.half { background: var(--act); }
 .half:first-child { border-radius: 99px 0 0 99px; padding-right: .75rem; }
 .more::after { content: ""; display: inline-block; width: .4em; height: .4em; margin: 0 .1em .2em; border: solid; border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .more:not(:empty)::after { margin-left: .6em; }
-.menu { position: absolute; top: calc(100% + .35rem); left: 0; z-index: 1; display: grid; min-width: 11rem; padding: .35rem; background: var(--sheet); border: 1px solid var(--line); border-radius: 1rem; box-shadow: 0 .5rem 1.5rem light-dark(#241a302e, #0006); }
-.menu button { background: none; border-radius: .7rem; padding: .6rem .75rem; font-weight: 500; text-align: left; }
+.pages .menu { left: auto; right: 0; }
+.menu { width: max-content; max-width: min(22rem, 100vw - 2rem); position: absolute; top: calc(100% + .35rem); left: 0; z-index: 1; display: grid; min-width: 11rem; padding: .35rem; background: var(--sheet); border: 1px solid var(--line); border-radius: 1rem; box-shadow: 0 .5rem 1.5rem light-dark(#241a302e, #0006); }
+.menu button { white-space: normal; background: none; border-radius: .7rem; padding: .6rem .75rem; font-weight: 500; text-align: left; }
 .menu button:hover, .menu button:focus { background: var(--press); }
 
 /* The two panes: what hurts, and one of them up close. */
@@ -856,18 +1330,35 @@ input, select { background: var(--sheet); border: 1px solid var(--line); border-
 .brand { font-size: 1.2rem; font-weight: 700; letter-spacing: -.02em; text-decoration: none; margin-right: auto; }
 .bar input { width: min(22rem, 40vw); }
 .bar select { max-width: 14rem; }
+.pages { display: flex; align-items: center; gap: .75rem; }
+.pages .more { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; }
+.trouble { background: var(--bad); color: var(--sheet); }
 .list, .detail { overflow-y: auto; overscroll-behavior: contain; }
-.list { padding: .25rem .5rem 2rem .75rem; }
+.list { padding: .25rem .5rem 0 .75rem; display: flex; flex-direction: column; }
+.rows { flex: 1; padding-bottom: 2rem; }
 .detail { background: var(--sheet); border-radius: 1.5rem 0 0 0; padding: 2rem clamp(1rem, 4vw, 3.5rem) 5rem; }
 .detail > * { max-width: 60rem; }
 
-.tabs { display: flex; gap: 1.25rem; padding: .25rem .75rem .6rem; }
+.tabs { display: flex; align-items: center; gap: 1.25rem; padding: .25rem .75rem .6rem; }
 .tabs a { text-decoration: none; color: var(--soft); font-weight: 600; padding: .15rem 0; }
-.tabs a[aria-current] { color: var(--ink); box-shadow: 0 .16rem 0 var(--act); }
+.tabs a[aria-current=true] { color: var(--ink); box-shadow: 0 .16rem 0 var(--act); }
+.tabs button { margin-left: auto; }
+.parts { margin-top: 2rem; padding: 0 0 .6rem; border-bottom: 1px solid var(--line); }
+.parts + .step { margin-top: 0; border-top: 0; }
+.filters { display: flex; gap: .4rem; padding: 0 .75rem .6rem; }
+.filters:empty { display: none; }
+.filters select { flex: 1 1 0; padding: .3rem .4rem; border-color: transparent; background: var(--press); font-size: .875rem; text-overflow: ellipsis; }
+.filters .on { border-color: var(--act); font-weight: 600; }
+.chosen { position: sticky; bottom: 0; display: flex; align-items: center; gap: .5rem; margin: 0 -.5rem 0 -.75rem; padding: .75rem 1.25rem; background: var(--paper); border-top: 1px solid var(--line); }
+.chosen p { margin-right: auto; }
 
-.issue { display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto; gap: 0 .75rem; align-items: center; padding: .7rem .75rem; border-radius: 1rem; text-decoration: none; }
+.issue { display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto auto; gap: 0 .75rem; align-items: center; padding: .7rem .75rem; border-radius: 1rem; text-decoration: none; }
 .issue:hover { background: var(--press); }
 .issue[aria-current] { background: var(--sheet); }
+.issue > input { place-self: center; }
+label.issue { cursor: pointer; }
+.initials { display: grid; place-content: center; width: 1.75rem; height: 1.75rem; border-radius: 50%; background: var(--press); font-size: .75rem; font-weight: 650; }
+.issue:hover .initials { background: var(--paper); }
 .issue strong, .issue .message { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .issue strong { font-weight: 650; }
 .issue .count { text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -896,6 +1387,34 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin-top: 1.25rem; }
 .facts dt { color: var(--soft); font-size: .875rem; }
 .facts dd { font-weight: 600; overflow-wrap: anywhere; }
+.plain { background: none; border-color: transparent; padding: 0; margin: -1px -1px -1px -5px; font-weight: 600; max-width: 12rem; }
+.linked { display: inline-flex; flex-wrap: wrap; gap: 0 .75rem; }
+.linked button { font-weight: 600; }
+.state { margin-top: .75rem; max-width: 38rem; }
+.linking { display: grid; gap: 1.25rem; margin-top: 1.25rem; padding: 1.25rem; border-radius: 1rem; background: var(--paper); }
+.linking form { display: grid; gap: .5rem; }
+.linking h2 { margin: 0; }
+.linking .row { margin: 0; }
+.linking > p:empty { display: none; }
+
+/* Who did what, one under the other. */
+.writing { display: grid; gap: .75rem; margin-top: 1.25rem; }
+.timeline { margin-top: 1.5rem; }
+.timeline > li { position: relative; padding: 0 0 1.1rem 1.5rem; overflow-wrap: anywhere; }
+.timeline > li::before { content: ""; position: absolute; left: .1rem; top: .5rem; width: .6rem; height: .6rem; border-radius: 50%; background: var(--line); }
+.timeline > li:not(:last-child)::after { content: ""; position: absolute; left: .35rem; top: 1.35rem; bottom: -.25rem; width: 1px; background: var(--line); }
+.timeline .comment { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1rem; }
+.timeline .comment .quiet { padding-block: 0; font-size: .875rem; font-weight: 500; }
+.timeline .comment .ask p { flex: none; }
+.timeline .comment .text { flex: 1 1 100%; }
+.timeline .comment::before { background: var(--act); }
+.timeline .text { white-space: pre-wrap; margin: .35rem 0; }
+.sources li { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto 7rem; gap: 0 1.5rem; padding: .4rem 0 .65rem; }
+.sources strong { overflow-wrap: anywhere; }
+.sources span { text-align: right; font-variant-numeric: tabular-nums; }
+.sources i { position: absolute; left: 0; bottom: 0; height: 3px; border-radius: 2px; background: var(--act); }
+.warnings { display: grid; gap: .75rem; margin-top: 1.25rem; }
+.warnings li { padding: .75rem 1rem; border-radius: 1rem; background: color-mix(in oklab, var(--bad) 12%, transparent); }
 
 .days { margin-top: 1.5rem; }
 .bars { display: flex; align-items: end; gap: 2px; height: 3.5rem; }
@@ -937,6 +1456,8 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .alerts { margin-top: 1.5rem; }
 .alerts li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: 1rem 0; border-top: 1px solid var(--line); }
 .alerts li > div:first-child { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+.alerts .extra { flex: 1 1 100%; }
+.alerts .extra:empty { display: none; }
 
 .note { padding: .75rem; }
 .hits { background: var(--press); border-radius: 1rem; padding: .75rem; margin: 0 0 .75rem; }
@@ -946,6 +1467,9 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .hits span:last-child { white-space: nowrap; }
 
 .center { min-height: 100dvh; display: grid; place-content: center; padding: 1.5rem; }
+.center label { display: block; margin-bottom: .25rem; font-weight: 600; }
+.center input:not(.unseen) { width: 100%; }
+.joining { display: grid; gap: 1rem; max-width: 26rem; }
 .center form { display: grid; gap: 1rem; width: min(22rem, 100vw - 3rem); }
 .prompt { display: grid; gap: .75rem; margin-top: 1.25rem; }
 .prompt p:not(:empty) + p { margin-top: .35rem; }
@@ -962,6 +1486,8 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
 .setup .row { margin: .5rem 0; }
 .maps { display: grid; gap: .5rem; justify-items: start; padding: .75rem 0; }
 .maps > .raw { width: 100%; }
+.maps > :is(input, fieldset) { width: min(100%, 30rem); }
+.secrets { margin-top: 1rem; }
 .uploads { display: grid; gap: .5rem; }
 .wrong { color: var(--bad); font-weight: 600; }
 .close { display: none; }
@@ -971,7 +1497,16 @@ h2 { font-size: 1.125rem; font-weight: 700; margin: 2.25rem 0 .75rem; }
   .bar { flex-wrap: wrap; gap: .25rem .6rem; padding: .6rem 1rem; }
   .bar input { order: 1; width: 100%; }
   .bar select { order: 1; flex: 1 1 100%; max-width: none; }
-  .bar .button { background: none; padding-inline: .35rem; }
+  .bar .trouble { padding: .2rem .7rem; font-size: .875rem; }
+  .pages { flex: 1 1 100%; justify-content: space-between; gap: 0; }
+  .pages :is(.button, .more) { background: none; padding-inline: .35rem; }
+  .chosen { margin: 0 -.5rem 0 -.75rem; }
+  /* A menu is as wide as the row of buttons it belongs to. */
+  .head > .actions { position: relative; width: 100%; }
+  .actions .split { position: static; }
+  .actions .menu { left: 0; right: 0; width: auto; max-width: none; }
+  .sources li { grid-template-columns: minmax(0, 1fr) auto; }
+  .sources li > .small { grid-column: 1 / -1; text-align: left; }
   .detail { border-radius: 1.25rem 1.25rem 0 0; padding: 1.25rem 1rem 4rem; }
   .app[data-pane=list] .detail, .app[data-pane=detail] .list, .app[data-pane=detail] .bar :is(input, select) { display: none; }
   .close { display: inline-block; margin-bottom: 1rem; }
