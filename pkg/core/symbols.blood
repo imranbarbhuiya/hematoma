@@ -10,31 +10,35 @@ const FUNCTIONS: u64 = 64
 const ONLY_NAMED: u64 = 1 << 33
 const MAX_SYMBOLS: u64 = 16_777_216
 
-/// Returns what is not as good as it could be, or "".
-fn add_symbols(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i64, stops: () -> bool) -> str needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+/// Whether it was of use, and what is not as good as it could be, or "".
+fn add_symbols(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i64, stops: () -> bool) -> (bool, str) needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
     let info = open_pieces(project, hashes)?
     // The two parts that are read side by side are far apart, and each has a piece of its own in memory.
     let lines = open_pieces(project, hashes)?
     let object = open_object(mut info)?
     let any_lines = object.sections.get_view("debug_info").is_some()
     // An app and what the compiler wrote about it have the same id, and both can be uploaded.
-    if !any_lines && sql"SELECT 1 FROM maps m JOIN map_blocks b ON b.map = m.id WHERE m.project = $project AND m.debug = $debug AND b.at < ${ONLY_NAMED.to_i64()} LIMIT 1".scalar_opt<i64>()?.is_some() { return "" }
+    if !any_lines && sql"SELECT 1 FROM maps m JOIN map_blocks b ON b.map = m.id WHERE m.project = $project AND m.debug = $debug AND b.at < ${ONLY_NAMED.to_i64()} LIMIT 1".scalar_opt<i64>()?.is_some() { return (true, "") }
     let blocks: Vec<Block> = []
     let covered: Vec<Span> = []
     let damaged: u64 = 0
+    let split = false
     if any_lines {
         let d = read_dwarf(object, mut info, mut lines, stops)?
         damaged = d.damaged
-        d.write(mut blocks, mut covered)
+        split = d.split
+        d.write(mut blocks, mut covered)?
     }
     write_named(object, object.functions(mut info)?, object_names(object, mut info)?, covered, mut blocks)
-    if blocks.is_empty() { fail BadUpload { why: "It has no names of functions" } }
+    // Libraries often come with only what it takes to unwind them.
+    if blocks.is_empty() && damaged > 0 { fail BadUpload { why: "$damaged parts of its debug information could not be read" } }
+    if blocks.is_empty() { return (false, "It was left out: it has neither lines nor names of functions") }
     sql.tx_write { mut tx: sql.Tx =>
         let (id, before) = begin_map(tx, project, debug, name, now)?
         for block in blocks { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${block.at.to_i64()}, ${block.body})")? }
         for text in before { remove_unused_text(tx, text.id)? }
     }?
-    if damaged > 0 { "$damaged parts of its debug information could not be read" } else if any_lines { "" } else { "It has no debug information, so its errors show functions but no lines" }
+    (true, if split { "Most of its debug information is in .dwo files, so its errors show functions but no lines. Build it without -gsplit-dwarf" } else if damaged > 0 { "$damaged parts of its debug information could not be read" } else if any_lines { "" } else { "It has no debug information, so its errors show functions but no lines" })
 }
 
 fn object_names(o: ObjectFile, mut file: Pieces) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } { file.bytes(o.names.at, o.names.size)? }
@@ -94,7 +98,7 @@ fn Sheet.end(mut s: Sheet, after: u64, mut blocks: Vec<Block>) {
 }
 
 /// Writes all functions in the order of their addresses.
-fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>) {
+fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>) fails { BadUpload } {
     // If one ends where the next begins, the end comes first.
     std.slice.sort_by(mut d.rows) { x, y => if x.at != y.at { std.Ord.cmp(x.at, y.at) } else { std.Ord.cmp(y.file == NOWHERE, x.file == NOWHERE) } }
     std.slice.sort_by(mut d.code) { x, y => if x.from != y.from { std.Ord.cmp(x.from, y.from) } else { std.Ord.cmp(y.to, x.to) } }
@@ -125,11 +129,14 @@ fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>) {
             line = r.line.to_i64()
         }
         let copies: Vec<Copied> = []
+        // Each part of a function looks at all that were copied into it.
+        d.works(f.last.to_u64() - f.first.to_u64())?
         for i in f.first..f.last {
             let c = d.copies[i.to_u64()]
             if c.from < f.to && c.to > f.from { copies.push(Copied { from: std.num.max(c.from, f.from), to: std.num.min(c.to, f.to), ..c }) }
         }
         put_number(mut sheet.body, copies.len().to_i64())
+        d.works(copies.len() * 100)?
         for c in copies {
             sheet.put(c.from - f.from)
             sheet.put(c.to - c.from)
@@ -201,7 +208,7 @@ fn Dwarf.with_scope(d: Dwarf, name: str, scope: u32, mark: str) -> str {
     let all = name.clone()
     let at = scope
     for _ in 0..16u64 {
-        if at == NOWHERE { break }
+        if at == NOWHERE || all.len() > LONGEST_SYMBOL { break }
         let s = d.scopes[at.to_u64()]
         let outer = d.text_of(s.name)
         if !outer.is_empty() { all = "$outer$mark$all" }
@@ -333,12 +340,14 @@ fn add_words(name: [u8], mut words: Vec<str>) {
 // Looking one up
 
 /// The functions an address is in: the one that was called first comes first, and after it those copied into it.
-fn find_symbols(tx: sql.Tx, map: i64, at: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+fn find_symbols(tx: sql.Tx, map: i64, at: u64, mut unpacked: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     if at >= NOWHERE.to_u64() { return [] }
     for after in [0u64, ONLY_NAMED] {
         let place = (at + after).to_i64()
         if tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at <= $place AND at >= ${after.to_i64()} ORDER BY at DESC LIMIT 1")? is .Some(block) {
-            let found = symbols_at(std.compress.zstd.decompress(block.body, MAX_SYMBOLS) ?? fail Damaged {}, at.to_u32())?
+            let all = std.compress.zstd.decompress(block.body, MAX_SYMBOLS) ?? fail Damaged {}
+            unpacked += all.len()
+            let found = symbols_at(all, at.to_u32())?
             if !found.is_empty() { return found }
         }
     }

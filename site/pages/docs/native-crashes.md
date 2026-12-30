@@ -32,7 +32,7 @@ Run this after each build. It looks through the folder and uploads each file wit
 npx @sentry/cli debug-files upload PATH
 ```
 
-For Xcode, PATH is the archive or its `dSYMs` folder. The build has to write them: set **Debug Information Format** to **DWARF with dSYM File**. On Linux, upload the program before you `strip` it. It needs a build id. If it has none, link it with `-Wl,--build-id`.
+For Xcode, PATH is the archive or its `dSYMs` folder. The build has to write them: set **Debug Information Format** to **DWARF with dSYM File**. On Linux, upload the program before you `strip` it. It needs a build id. If it has none, link it with `-Wl,--build-id`. Compressed debug information can’t be read, so link without `--compress-debug-sections`, and build without `-gsplit-dwarf`.
 
 React Native and Expo upload their dSYMs in the release build by themselves if the SDK's build step gets these settings.
 
@@ -56,7 +56,7 @@ Mappings need `sentry-cli` from version 3. Version 2 works with `SENTRY_EXPERIME
 
 Files are matched by the id that the compiler or the plugin gave the build, not by its version. So upload those of the very build that you release: another build of the same code has another id.
 
-One file can be up to 1 GB, and reading it takes about twice its size in memory. What Hematoma keeps of it is far smaller.
+One file can be up to 1 GB, and a mapping up to 128 MB. Reading one takes about twice its size in memory. What Hematoma keeps of it is far smaller.
 
 ## Check that it worked
 

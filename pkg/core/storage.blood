@@ -119,6 +119,8 @@ const SINCE_5: str = """
 const SINCE_6: str = """
     ALTER TABLE uploads ADD COLUMN debug BLOB;
     ALTER TABLE uploads ADD COLUMN name TEXT NOT NULL DEFAULT '';
+    DROP INDEX uploads_hash;
+    CREATE INDEX uploads_hash ON uploads(project, hash);
     """
 
 @derive(Copy)

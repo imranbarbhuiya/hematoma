@@ -151,7 +151,7 @@ fn Wanted.ask(mut a: Wanted, project: i64, about: std.json.Cursor, checksum: str
         }
     }
     if hash.len() != SHA1 || chunks.is_empty() { fail BadAsk { why: "The checksum or the list of pieces is missing" } }
-    match hematoma.core.upload_status(project, hash, chunks, now_ms())? {
+    match hematoma.core.upload_status(project, hash, chunks, debug, now_ms())? {
         .Missing(missing) => {
             let names: Vec<str> = []
             for chunk in missing { names.push(std.enc.hex_str(chunk)) }

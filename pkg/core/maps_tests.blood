@@ -196,8 +196,13 @@ test "a function is found in every block of names" {
     }
 }
 
+fn found_at(spot: Spot) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    let unpacked: u64 = 0
+    look_up(spot, mut unpacked)?
+}
+
 fn seek(mut places: Places, project: i64, column: u64, now: i64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
-    let shown: Vec<Spot> = []
+    let shown = Looked.new()
     places.look(project, .Script { map: 1, line: 0, column }, now, .Group, mut shown)?
 }
 
@@ -232,7 +237,7 @@ test "a read cannot warm the grouping cache past its allowance and uses the curr
         let _ = upload(DEBUG_ID)?
         let places = Places.new()
         places.second = 1
-        places.lookups.insert(1, MOST_LOOKUPS)
+        places.spent.insert(1, Spent { lookups: MOST_LOOKUPS, unpacked: 0 })
         assert make_readable(mut places, 1, failure(), 1_000)?.is_none()
         assert make_readable(mut places, 1, failure(), 1_000, .Display)?.is_some()
         assert make_readable(mut places, 1, failure(), 1_000)?.is_none()
@@ -241,7 +246,7 @@ test "a read cannot warm the grouping cache past its allowance and uses the curr
         assert make_readable(mut places, 1, failure(), 1_000)?.is_none()
         let .Some(fresh) = make_readable(mut places, 1, failure(), 1_000, .Display)? else { fail Damaged {} }
         assert std.text.from_utf8(fresh.body)?.contains("// two")
-        assert (places.lookups.get_cloned(1i64) ?? 0) == MOST_LOOKUPS
+        assert (places.spent.get_cloned(1i64) ?? Spent { lookups: 0, unpacked: 0 }).lookups == MOST_LOOKUPS
     }
 }
 
@@ -263,7 +268,7 @@ test "even a warm read counts each distinct place once" {
         let text = std.text.from_utf8(read.body)?
         assert text.contains(extra)
         assert text.split("/app/dist/a.js").len() == 3 // Only the extra frame and the debug image.
-        assert (places.lookups.get_cloned(1i64) ?? 0) == 1
+        assert (places.spent.get_cloned(1i64) ?? Spent { lookups: 0, unpacked: 0 }).lookups == 1
     }
 }
 
@@ -312,7 +317,7 @@ test "the right block is read for the places at its ends" {
         let _ = upload(DEBUG_ID, "{\"sources\":[\"a.js\"],\"mappings\":\"$many\"}")?
         for i in [0u64, 4_095, 4_096, 8_191, 8_192, 9_999] {
             for right in 0u64..2 {
-                let written = look_up(.Script { map: 1, line: 0, column: i * 2 + right })?
+                let written = found_at(.Script { map: 1, line: 0, column: i * 2 + right })?
                 assert written.len() == 1 && written[0].line == i + 1
             }
         }

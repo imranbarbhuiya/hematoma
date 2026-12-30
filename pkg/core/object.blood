@@ -105,8 +105,9 @@ fn long_signed(b: [u8], mut i: u64) -> i64 fails { Cut } {
 /// Up to the zero byte that ends it.
 fn text_from(b: [u8], from: u64) -> str {
     if from >= b.len() { return "" }
-    let to = std.bytes.find_byte(b, from, b.len(), 0)
-    std.text.from_utf8_lossy(b[from..std.num.min(to, from + LONGEST_SYMBOL)])
+    // Not looked for up to the end, because the end of a text can be missing.
+    let most = std.num.min(b.len(), from + LONGEST_SYMBOL)
+    std.text.from_utf8_lossy(b[from..std.bytes.find_byte(b, from, most, 0)])
 }
 
 /// A name of C++ with all its templates can have thousands of letters.
@@ -168,7 +169,7 @@ fn open_macho(mut file: Pieces, head: [u8]) -> ObjectFile needs { sql.Db } fails
                 let name = fixed_text(commands[s..s + 16])
                 let segment = fixed_text(commands[s + 16..s + 32])
                 // Only it has code, and only the other one what a compiler says about it.
-                if segment == "__TEXT" && name == "__text" { o.code.push(count) }
+                if segment == "__TEXT" && name == "__text" && o.code.is_empty() { o.code.push(count) }
                 if segment == "__DWARF" && name.starts_with("__") { o.sections.insert(section_name(name[2..]), Section { at: number_at(commands, s + 48, 4)?, size: number_at(commands, s + 40, 8)? }.checked(file.size)?) }
             }
         }
