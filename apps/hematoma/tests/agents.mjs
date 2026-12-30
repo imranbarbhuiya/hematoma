@@ -55,7 +55,7 @@ test('a code is traded once for a token, which can do less than the password', a
   assert.equal((await trade({ code, name: 'again' })).status, 401)
 
   const call = (path, options) => fetch(server.url + path, { ...options, headers: as(token) })
-  assert.deepEqual(await json(await call('/v1/me')), { owner: false, password: true, version: '0.4.0', id: 0, name: '', agent: true, all: true })
+  assert.deepEqual(await json(await call('/v1/me')), { owner: false, password: true, version: '0.4.1', id: 0, name: '', agent: true, all: true })
   const [seen] = await json(await call('/v1/projects'))
   assert.equal(seen.dsn, `${server.url.replace('://', `://${project.key}@`)}/${project.id}`)
   await report(server, project, { type: 'Oops' })

@@ -32,7 +32,7 @@ You can also [do it by hand](/docs/install). It is one program to start, and one
 
 ## What it runs on
 
-Linux (amd64, arm64), macOS (arm64) and Docker. It is one program of 5.9 to 6.9 MB with one SQLite file, under the MIT licence.
+Linux (amd64, arm64), macOS (arm64) and Docker. It is one program of 5.8 to 6.6 MB with one SQLite file, under the MIT licence.
 
 ## What it doesn't have
 
