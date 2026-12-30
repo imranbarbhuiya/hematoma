@@ -16,7 +16,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-15 }
+          - { os: macos-26 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
