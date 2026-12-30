@@ -7,7 +7,11 @@ namespace hematoma.core
 const CLASSES: u64 = 32_768
 /// Where the list of the first class of each block is.
 const DIRECTORY: i64 = 0
-const MAX_CLASSES: u64 = 67_108_864
+const MAX_CLASSES: u64 = 16_777_216
+/// Of one class. What comes after it is left out.
+const MAX_CLASS: u64 = 4_194_304
+/// Java can't have more lines in a file.
+const LAST_LINE: u64 = 65_535
 
 @derive(Copy)
 struct ClassPart {
@@ -20,6 +24,9 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
     if file.size > MAX_MAP { fail BadUpload { why: "It is bigger than ${MAX_MAP / 1_048_576} MiB" } }
     let all = file.bytes(0, file.size)?
     let classes: Vec<(str, ClassPart)> = []
+    // The files of classes whose names don't tell them, by the real names.
+    let files: Map<str, str> = Map.new()
+    let current = ""
     let at: u64 = 0
     while at < all.len() {
         let end = std.bytes.find_byte(all, at, all.len(), '\n')
@@ -28,7 +35,12 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
                 let last = classes.len() - 1
                 classes[last].1.to = at
             }
-            if class_names(std.text.from_utf8_lossy(all[at..end])) is .Some((_, given)) { classes.push((given, ClassPart { from: at, to: all.len() })) }
+            if class_names(std.text.from_utf8_lossy(all[at..end])) is .Some((real, given)) {
+                classes.push((given, ClassPart { from: at, to: all.len() }))
+                current = real
+            }
+        } else if all[at] == '#' && !current.is_empty() && file_in(all[at..end]) is .Some(file) {
+            if file != file_of_class(current) { files.insert(current.clone(), file) }
         }
         at = end + 1
     }
@@ -44,15 +56,30 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
         }
         if out.is_empty() { first.push(given.clone()) }
         let i = part.from
-        while i < part.to {
+        let begin = out.len()
+        let others: Map<str, bool> = Map.new()
+        while i < part.to && out.len() - begin < MAX_CLASS {
             let end = std.bytes.find_byte(all, i, part.to, '\n')
-            let line = all[i..end]
+            let line = all[i..if end > i && all[end - 1] == '\r' { end - 1 } else { end }]
+            i = end + 1
+            if line.len() == 0 { continue }
             // Methods have parentheses. Of the notes only the name of the file counts.
-            if all[i] != ' ' && all[i] != '#' || (all[i] == ' ' && std.bytes.find_byte(line, 0, line.len(), '(') < line.len()) || std.bytes.find(line, 0, line.len(), "\"sourceFile\"") < line.len() {
+            let open = if line[0] == ' ' { std.bytes.find_byte(line, 0, line.len(), '(') } else { line.len() }
+            if line[0] != ' ' && line[0] != '#' || open < line.len() || (line[0] == '#' && file_in(line).is_some()) {
                 out.push_bytes(line)
                 out.push_byte('\n')
             }
-            i = end + 1
+            // A method of another class was copied into this one.
+            if open < line.len() {
+                let name = line[(std.bytes.rfind_byte(line[0..open], ' ') ?? 0) + 1..open]
+                if std.bytes.rfind_byte(name, '.') is .Some(dot) {
+                    let class = std.text.from_utf8_lossy(name[0..dot])
+                    if !others.contains(class) && files.get_view(class) is .Some(file) {
+                        out.push_str("# file $class $file\n")
+                        others.insert(class, true)
+                    }
+                }
+            }
         }
     }
     blocks.push(std.compress.zstd.compress(out))
@@ -65,6 +92,13 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
     }?
 }
 
+/// The name of the file from `# {"id":"sourceFile","fileName":"Cart.kt"}`.
+fn file_in(line: [u8]) -> Option<str> {
+    if std.bytes.find(line, 0, line.len(), "\"sourceFile\"") == line.len() { return .None }
+    let name = text(std.json.Cursor.new(line[1..]), "fileName")
+    if name.is_empty() || name.len() > 200 || name.contains("\n") { .None } else { .Some(name) }
+}
+
 /// "com.shop.Cart -> a.b:" has the real name and the short one.
 fn class_names(line: str) -> Option<(str, str)> {
     let row = line.trim_end()
@@ -73,30 +107,40 @@ fn class_names(line: str) -> Option<(str, str)> {
     .Some((row[..at].clone(), row[at + 4..row.len() - 1].clone()))
 }
 
-/// The lines about a class, with its name in the first.
-fn class_text(tx: sql.Tx, map: i64, given: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Damaged } {
+/// The lines about a class, with its name in the first. Adds how much was unpacked to find them.
+fn class_text(tx: sql.Tx, map: i64, given: str, mut unpacked: u64) -> Vec<u8> needs { sql.Db } fails { sql.Error, Damaged } {
     let .Some(list) = tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at = $DIRECTORY")? else { return [] }
     let number: i64 = 0
-    for first in std.text.from_utf8_lossy(std.compress.zstd.decompress(list.body, MAX_CLASSES) ?? fail Damaged {}).lines() {
+    let all_first = std.compress.zstd.decompress(list.body, MAX_CLASSES) ?? fail Damaged {}
+    unpacked += all_first.len()
+    for first in std.text.from_utf8_lossy(all_first).lines() {
         if std.Ord.cmp(first.clone(), given) is .Greater { break }
         number += 1
     }
     let .Some(block) = tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at = $number AND at > $DIRECTORY")? else { return [] }
-    let out: Vec<str> = []
-    for line in std.text.from_utf8_lossy(std.compress.zstd.decompress(block.body, MAX_CLASSES) ?? fail Damaged {}).lines() {
-        let begins = !line.starts_with(" ") && !line.starts_with("#")
-        if begins && !out.is_empty() { break }
-        if begins && line.ends_with(" -> $given:") || !out.is_empty() { out.push(line.clone()) }
+    let all = std.compress.zstd.decompress(block.body, MAX_CLASSES) ?? fail Damaged {}
+    unpacked += all.len()
+    let mark = std.bytes.of_str(" -> $given:")
+    let from: Option<u64> = .None
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        if all[at] != ' ' && all[at] != '#' {
+            if from is .Some(start) { return std.slice.to_vec(all[start..at]) }
+            if std.bytes.ends_with(all[at..end], mark) { from = .Some(at) }
+        }
+        at = end + 1
     }
-    out
+    if from is .Some(start) { std.slice.to_vec(all[start..]) } else { [] }
 }
 
 /// The real name of a class, or "".
-fn find_class(tx: sql.Tx, map: i64, given: str) -> str needs { sql.Db } fails { sql.Error, Damaged } {
-    let lines = class_text(tx, map, given)?
-    if lines.is_empty() { return "" }
-    if class_names(lines[0]) is .Some((real, _)) { real } else { "" }
+fn real_name(text: [u8]) -> str {
+    let line = std.text.from_utf8_lossy(text[0..std.bytes.find_byte(text, 0, text.len(), '\n')])
+    if class_names(line) is .Some((real, _)) { real } else { "" }
 }
+
+fn find_class(tx: sql.Tx, map: i64, given: str, mut unpacked: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } { real_name(class_text(tx, map, given, mut unpacked)?) }
 
 /// A line of a method: "    1:3:int total(int):10:12 -> a". The first two are lines of the app, and the last two of the source.
 struct Method {
@@ -110,6 +154,11 @@ struct Method {
     given: str
 }
 
+fn line_in(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > LAST_LINE { .None } else { .Some(n) }
+}
+
 fn method_in(line: str) -> Option<Method> {
     let row = line.trim().clone()
     let arrow = row.find(" -> ") ?? return .None
@@ -118,7 +167,7 @@ fn method_in(line: str) -> Option<Method> {
     let numbers: Vec<u64> = []
     while numbers.len() < 2 {
         let colon = rest.find(":") ?? break
-        numbers.push(std.num.parse_u64(rest[..colon]) ?? break)
+        numbers.push(line_in(rest[..colon]) ?? break)
         rest = rest[colon + 1..].clone()
     }
     if numbers.len() == 2 {
@@ -137,7 +186,7 @@ fn method_in(line: str) -> Option<Method> {
     m.name = name
     let ends: Vec<u64> = []
     let after_it = rest[close + 1..].clone()
-    for part in after_it.split(":") { if !part.is_empty() { ends.push(std.num.parse_u64(part) ?? continue) } }
+    for part in after_it.split(":") { if !part.is_empty() { ends.push(line_in(part) ?? continue) } }
     if ends.len() > 0 {
         m.first = ends[0]
         m.last = ends[ends.len() - 1]
@@ -146,19 +195,29 @@ fn method_in(line: str) -> Option<Method> {
 }
 
 /// What a method with a short name is. If others were copied into it at this line, the first is the one that was called first.
-fn find_methods(tx: sql.Tx, map: i64, given_class: str, given: str, line: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
-    let lines = class_text(tx, map, given_class)?
-    if lines.is_empty() { return [] }
-    let .Some((class, _)) = class_names(lines[0]) else { return [] }
+fn find_methods(tx: sql.Tx, map: i64, given_class: str, given: str, line: u64, mut unpacked: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    let all = class_text(tx, map, given_class, mut unpacked)?
+    let class = real_name(all)
+    if class.is_empty() { return [] }
     let file = ""
+    let files: Map<str, str> = Map.new()
+    let mark = std.bytes.of_str(" -> $given")
     let exact: Vec<Method> = []
     let any: Vec<Method> = []
-    for i in 1..lines.len() {
-        if lines[i].starts_with("#") {
-            if lines[i].contains("\"sourceFile\"") { file = text(std.json.Cursor.new(std.bytes.of_str(lines[i][1..].trim())), "fileName") }
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        let row = all[at..end]
+        at = end + 1
+        if row.len() > 0 && row[0] == '#' {
+            if file_in(row) is .Some(name) { file = name } else {
+                let words = std.text.from_utf8_lossy(row).splitn(" ", 4)
+                if words.len() == 4 && words[1] == "file" { files.insert(words[2].clone(), words[3].clone()) }
+            }
             continue
         }
-        let .Some(m) = method_in(lines[i]) else { continue }
+        if row.len() == 0 || row[0] != ' ' || !std.bytes.ends_with(row, mark) { continue }
+        let .Some(m) = method_in(std.text.from_utf8_lossy(row)) else { continue }
         if m.given != given { continue }
         if m.to > 0 && line >= m.from && line <= m.to {
             // Another range that has the line is another method with the same short name.
@@ -181,7 +240,7 @@ fn find_methods(tx: sql.Tx, map: i64, given_class: str, given: str, line: u64) -
         let at = if m.first == 0 { line } else if m.last > m.first { std.num.min(m.first + (line - std.num.min(line, m.from)), m.last) } else { m.first }
         let own = m.class.is_empty() || m.class == class
         let module = if own { class.clone() } else { m.class.clone() }
-        out.push(Written { file: if own && !file.is_empty() { file.clone() } else { file_of_class(module) }, line: at, column: 0, function: .Some(m.name.clone()), context: "", module })
+        out.push(Written { file: if own && !file.is_empty() { file.clone() } else { files.get_cloned(module) ?? file_of_class(module) }, line: at, column: 0, function: .Some(m.name.clone()), context: "", module })
     }
     out
 }

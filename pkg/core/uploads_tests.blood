@@ -49,12 +49,28 @@ test "an upload that was broken off is said to be" {
         let _ = piece(1)?
         ask_for(100, [1])?
         let _ = next_upload()?
-        assert upload_status(1, hash_of(100), [hash_of(1)], 1)? is .Reading
+        assert upload_status(1, hash_of(100), [hash_of(1)], .None, 1)? is .Reading
         // Another client asks for the same at the same time.
         ask_for(100, [1])?
         assert next_upload()?.is_none()
         drop_broken_uploads()?
-        assert upload_status(1, hash_of(100), [hash_of(1)], 1)? is .Failed(_)
+        assert upload_status(1, hash_of(100), [hash_of(1)], .None, 1)? is .Failed(_)
         assert next_upload()?.is_none()
+    }
+}
+
+test "the same file of two builds is read for both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let one = uuid_of(DEBUG_ID)
+        let other = uuid_of("11111111-2222-4333-8444-555555555555")
+        let pieces = wait_as_pieces(std.bytes.of_str("com.shop.Cart -> a.b:\n    1:3:int total(int):20:22 -> a\n"))?
+        for debug in [one.clone(), other.clone()] {
+            let _ = sql.tx_write { mut tx: sql.Tx => begin_upload(tx, 1, NewUpload { hash: hash_of(100), chunks: [pieces.clone()], debug: debug.clone(), name: "/proguard/x.txt" }, 0)? }?
+        }
+        while next_upload()? is .Some(upload) { read_upload(upload, 0) { false }? }
+        for debug in [one, other] { assert upload_status(1, hash_of(100), [pieces.clone()], debug, 1)? is .Done }
+        assert upload_status(1, hash_of(100), [pieces.clone()], .None, 1)? is .Missing(_)
+        assert sql"SELECT COUNT(*) FROM maps".scalar<i64>()? == 2
     }
 }

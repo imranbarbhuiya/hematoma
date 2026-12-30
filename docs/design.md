@@ -120,7 +120,7 @@ A map goes 90 days after its upload if no error ever needed it. One that was nee
 
 Such a crash has addresses instead of names. What they mean is in the debug information that the compiler wrote: DWARF, in the dSYM of an app for Apple's systems or in an ELF file for Linux and Android. The file and the crash have the same id. It comes in the way that source maps do, and the same rules say how many places are looked up and how long it stays.
 
-**Reading it.** A file is never unpacked or joined. It is read out of its pieces where they are in the database, one part of the program after the other. The file is not trusted: each number in it is checked against the size of what it points into, and there are limits for how many rows, names and levels it can have. What can't be read is left out, and the upload says how much that was.
+**Reading it.** A file is never unpacked or joined. It is read out of its pieces where they are in the database, one part of the program after the other. The file is not trusted: each number in it is checked against the size of what it points into. A small file could still point to the same part a million times, so what is read and kept is counted and has to be in proportion to the size of the file. Lines that several units share are read once. What can't be read is left out, and the upload says how much that was.
 
 **What is kept** is for each function its range of addresses, its name, the lines of its instructions, and the functions that the compiler copied into it, with the place they were called from. 64 functions are one compressed block, found by the first address in it. A crash reads one block for each frame. Of a debug file of 138 MB, 4.3 MB are kept.
 
@@ -128,7 +128,9 @@ Such a crash has addresses instead of names. What they mean is in the debug info
 
 **Without debug information** a file still has a table of names. These fill the places where no line is known. A file that has only names doesn't take the place of one that has lines, because an upload of a whole folder brings both.
 
-**Android** apps in Kotlin and Java have no addresses, but names that R8 made short. Its mapping is kept as compressed blocks of text, sorted by the short names of classes. It gives back classes, methods, files and lines, and the type of the exception.
+**Android** apps in Kotlin and Java have no addresses, but names that R8 made short. Its mapping is kept as compressed blocks of text, sorted by the short names of classes. It gives back classes, methods, files and lines, and the type of the exception. The file of a class whose code was copied into another one is noted there when the mapping is read.
+
+**Made-up crashes** can name any place, so the allowance of source maps holds here too. One class or function can be huge, so the bytes that are unpacked count as well: at most 32 MB a second for one project in each worker, and for one error that somebody reads. Of one error the names of at most 50 exceptions are looked up, and no name longer than 1,000 bytes.
 
 Not read: 32-bit files, Windows programs, compressed debug information, and minidumps, which are pictures of memory and not errors.
 

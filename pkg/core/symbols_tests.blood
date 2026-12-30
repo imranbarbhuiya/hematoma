@@ -38,12 +38,12 @@ fn wait_as_pieces(file: [u8]) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
     hashes
 }
 
-fn add_native(file: [u8]) -> str needs { sql.Db } fails { sql.Error, BadUpload, Stopped } { add_symbols(1, uuid_of(NATIVE_ID) ?? [], "Shop", wait_as_pieces(file)?, 1_000) { false }? }
+fn add_native(file: [u8]) -> str needs { sql.Db } fails { sql.Error, BadUpload, Stopped } { add_symbols(1, uuid_of(NATIVE_ID) ?? [], "Shop", wait_as_pieces(file)?, 1_000) { false }?.1 }
 
 /// What an address is, the innermost function first.
 fn told(at: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } {
     let out = ""
-    for w in look_up(.Native { map: 1, at })? { out = "${w.function ?? "?"} ${w.file}:${w.line}${with_mark(" < ", out)}" }
+    for w in found_at(.Native { map: 1, at })? { out = "${w.function ?? "?"} ${w.file}:${w.line}${with_mark(" < ", out)}" }
     out
 }
 
@@ -101,7 +101,7 @@ test "the app itself doesn't take the place of what the compiler wrote about it"
         // Alone it says at least the functions.
         let _ = sql.tx_write { mut tx: sql.Tx => remove_map(tx, 1)? }?
         assert add_native(bare)?.contains("no lines")
-        assert look_up(.Native { map: 2, at: 0x318 })?[0].function == .Some("shop::Cart::total")
+        assert found_at(.Native { map: 2, at: 0x318 })?[0].function == .Some("shop::Cart::total")
     }
 }
 
@@ -120,7 +120,7 @@ test "a damaged file is refused or read in part, and nothing breaks" {
                     bad[used[(seed >> 33) % used.len()]] = (seed >> 25 & 255).to_u8()
                 }
                 let _ = try { add_native(bad)? } catch { BadUpload { why } => why, _ => ? }
-                for id in sql"SELECT id FROM maps".query_as<Id>()? { for at in [0x300u64, 0x314, 0x33c] { let _ = look_up(.Native { map: id.id, at })? } }
+                for id in sql"SELECT id FROM maps".query_as<Id>()? { for at in [0x300u64, 0x314, 0x33c] { let _ = found_at(.Native { map: id.id, at })? } }
                 let _ = sql.tx_write { mut tx: sql.Tx => tx.exec(sql"DELETE FROM chunks")? }?
             }
         }
@@ -164,7 +164,7 @@ com.shop.EmptyCart -> a.a:
 
 fn java(class: str, name: str, line: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } {
     let out = ""
-    for w in look_up(.Method { map: 1, class: class.clone(), name: name.clone(), line })? { out = "${w.module} ${w.function ?? "?"} ${w.file}:${w.line}${with_mark(" < ", out)}" }
+    for w in found_at(.Method { map: 1, class: class.clone(), name: name.clone(), line })? { out = "${w.module} ${w.function ?? "?"} ${w.file}:${w.line}${with_mark(" < ", out)}" }
     out
 }
 
@@ -200,5 +200,200 @@ test "a class is found in every block of names" {
         add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(std.text.join(lines, "\n")))?, 1_000)?
         assert sql"SELECT COUNT(*) FROM map_blocks".scalar<i64>()? >= 5
         for n in 1u64..3_000 { std.test.assert_eq_str("class $n", java("x${n * 7 % 3_000}", "a", 1)?, "com.shop.Class$n run Class$n.java:$n") }
+    }
+}
+
+fn add_names(mapping: str) needs { sql.Db } fails { sql.Error, BadUpload } { add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(mapping))?, 1_000)? }
+
+/// What becomes of these exceptions of an Android app, and what was looked up for them.
+fn android(exceptions: str, images: u64 = 1, purpose: MapUse = .Group) -> (str, Spent) needs { sql.Db } fails { sql.Error, Damaged, std.Malformed } {
+    let image = "{\"type\":\"proguard\",\"uuid\":\"$NATIVE_ID\"}"
+    let places = Places.new()
+    let better = make_readable(mut places, 1, std.bytes.of_str("{\"exception\":{\"values\":[$exceptions]},\"debug_meta\":{\"images\":[$image${",$image".repeat(images - 1)}]}}"), 5_000, purpose)?
+    (if better is .Some(b) { std.text.from_utf8(b.body)? } else { "" }, places.spent.get_cloned(1i64) ?? Spent { lookups: 0, unpacked: 0 })
+}
+
+test "an exception without a package gets its name, and copied Kotlin code its file" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        add_names("com.shop.Err -> e:\ncom.shop.Price -> a.p:\r\n# {\"id\":\"sourceFile\",\"fileName\":\"Price.kt\"}\r\n    1:1:int of(int):7:7 -> a\r\ncom.shop.Cart -> a.b:\n    4:4:int com.shop.Price.of(int):7:7 -> a\n    4:4:int total(int):24 -> a\n")?
+        assert android("{\"type\":\"e\",\"value\":\"no\"}")?.0.contains("[{\"type\":\"Err\",\"module\":\"com.shop\",\"value\":\"no\"}]")
+        assert android("{\"module\":\"\",\"type\":\"e\"}")?.0.contains("[{\"module\":\"com.shop\",\"type\":\"Err\"}]")
+        std.test.assert_eq_str("copied", java("a.b", "a", 4)?, "com.shop.Price of Price.kt:7 < com.shop.Cart total Cart.java:24")
+        std.test.assert_eq_str("itself", java("a.p", "a", 1)?, "com.shop.Price of Price.kt:7")
+    }
+}
+
+test "made-up names of classes can't take much time or memory" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        add_names("com.shop.Cart -> a.b:\n")?
+        // Images that are the same count once, and only so many exceptions are looked at.
+        let many: Vec<str> = []
+        for n in 0u64..3_000 { many.push("{\"type\":\"q$n\",\"module\":\"m\"}") }
+        assert android(std.text.join(many, ","), 1_000)?.1.lookups == MOST_EXCEPTIONS
+        let lines: Vec<str> = ["com.shop.Huge -> h:"]
+        for n in 1u64..40_000 { lines.push("    $n:$n:void run(java.lang.String,int):$n:$n -> a") }
+        add_names(std.text.join(lines, "\n"))?
+        // A class that is huge uses up the allowance sooner, for a read too.
+        let frames: Vec<str> = []
+        for n in 1u64..400 { frames.push("{\"module\":\"h\",\"function\":\"a\",\"lineno\":$n}") }
+        let sent = "{\"stacktrace\":{\"frames\":[${std.text.join(frames, ",")}]}}"
+        let (some, spent) = android(sent)?
+        assert spent.lookups < 40 && spent.unpacked < MOST_UNPACKING + 4_000_000
+        assert some.contains("com.shop.Huge") && some.contains("\"module\":\"h\"")
+        assert android(sent, 1, .Display)?.0.contains("\"module\":\"h\"")
+        // A name as long as an error can't be one, and isn't remembered.
+        let places = Places.new()
+        let shown = Looked.new()
+        for purpose in [MapUse.Group, .Display] { assert places.look(1, .Class { map: 1, name: "x".repeat(900_000) }, 1_000, purpose, mut shown)?.is_empty() }
+        assert places.size == 0 && places.display_size == 0
+        let _ = places.look(1, .Class { map: 2, name: "x".repeat(900) }, 1_000, .Group, mut shown)?
+        assert places.size > 1_200
+    }
+}
+
+test "a made-up place is never taken for a real one" {
+    let method = Spot.Method { map: 2, class: "a.b", name: "a", line: 2 }
+    assert method.key() != Spot.Class { map: 2, name: "2 a.b\na" }.key()
+    assert Spot.Class { map: 2, name: "7" }.key() != Spot.Native { map: 2, at: 7 }.key()
+}
+
+test "numbers that no mapping has are left out" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        add_names("com.shop.Cart -> a:\n    0:18446744073709551615:void big():18446744073709551614:18446744073709551615 -> z\n    1:2:void small():99999999999:3 -> y\n")?
+        for line in [0u64, 1, 5, 0x7fff_ffff] {
+            assert java("a", "z", line)?.starts_with("com.shop.Cart ")
+            assert java("a", "y", line)?.starts_with("com.shop.Cart ")
+        }
+    }
+}
+
+fn push_section(mut list: std.bytes.Bytes, name: u64, kind: u32, at: u64, size: u64) {
+    list.push_u32_le(name.to_u32())
+    list.push_u32_le(kind)
+    for value in [0u64, 0, at, size, 0, 1, 0] { list.push_u64_le(value) }
+}
+
+/// A file for Linux with only these sections.
+fn elf(sections: [(str, Vec<u8>)]) -> Vec<u8> {
+    let names = std.bytes.Bytes.new()
+    names.push_byte(0)
+    let body = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for _ in 0..64 { list.push_byte(0) }
+    for (name, bytes) in sections {
+        push_section(mut list, names.len(), 1, 64 + body.len(), bytes.len())
+        names.push_str(name)
+        names.push_byte(0)
+        body.push_bytes(bytes)
+    }
+    push_section(mut list, 0, 3, 64 + body.len(), names.len())
+    body.push_bytes(names)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(64 + body.len())
+    out.push_u32_le(0)
+    for n in [64u16, 56, 0, 64, (sections.len() + 2).to_u16(), (sections.len() + 1).to_u16()] { out.push_u16_le(n) }
+    out.push_bytes(body)
+    out.push_bytes(list)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A unit of version 4 with these entries.
+fn unit_of(entries: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((entries.len() + 7).to_u32())
+    out.push_bytes([4, 0, 0, 0, 0, 0, 8])
+    out.push_bytes(entries)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A program of version 4 with these folders and one file, and one line at 0x1000 for each time.
+fn program_of(folders: [str], file: str, lines: u64) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    head.push_bytes([1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1])
+    for folder in folders {
+        head.push_str(folder)
+        head.push_byte(0)
+    }
+    head.push_byte(0)
+    head.push_str(file)
+    head.push_bytes([0, if folders.is_empty() { 0 } else { 1 }, 0, 0, 0])
+    let rest = std.bytes.Bytes.new()
+    rest.push_u16_le(4)
+    rest.push_u32_le(head.len().to_u32())
+    rest.push_bytes(head)
+    rest.push_bytes([0, 9, 2])
+    rest.push_u64_le(0x1000)
+    // Each goes on by one line and one byte.
+    for _ in 0..lines { rest.push_byte(33) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rest.len().to_u32())
+    out.push_bytes(rest)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 1 is a unit with its program and folder, 2 a function at an address, 3 one that was copied into it, with ranges.
+const SHAPES: str = "\x01\x11\x01\x10\x17\x1b\x08\x00\x00\x02\x2e\x01\x03\x08\x11\x01\x12\x06\x00\x00\x03\x1d\x00\x55\x17\x00\x00\x00"
+
+/// Those of a unit with one function of 256 bytes.
+fn entries_of(folder: str, copies: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([1, 0, 0, 0, 0])
+    out.push_str(folder)
+    out.push_bytes([0, 2])
+    out.push_str("run")
+    out.push_byte(0)
+    out.push_u64_le(0x1000)
+    out.push_u32_le(256)
+    for _ in 0..copies { out.push_bytes([3, 0, 0, 0, 0]) }
+    out.push_bytes([0, 0])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the folder of the build is left out, also if the unit says it itself" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let shapes = std.slice.to_vec(std.bytes.of_str(SHAPES))
+        std.test.assert_eq_str("no note", add_native(elf([(".debug_abbrev", shapes), (".debug_info", unit_of(entries_of("/build/app", 0))), (".debug_line", program_of(["src"], "a.c", 20))]))?, "")
+        std.test.assert_eq_str("a line", told(0x1003)?, "run src/a.c:4")
+    }
+}
+
+/// What is said about a file, whether it was taken or not.
+fn note_of(file: [u8]) -> str needs { sql.Db } fails { sql.Error, Stopped } {
+    try { add_native(file)? } catch {
+        BadUpload { why } => why,
+        _ => ?
+    }
+}
+
+test "a small file can't ask for much more than its size" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let shapes = std.slice.to_vec(std.bytes.of_str(SHAPES))
+        // All copied functions share one long list of ranges.
+        let ranges = std.bytes.Bytes.new()
+        for n in 0u64..9_999 {
+            ranges.push_u64_le(0x1000)
+            ranges.push_u64_le(0x1001 + n % 200)
+        }
+        ranges.push_u64_le(0)
+        ranges.push_u64_le(0)
+        std.test.assert_eq_str("ranges", note_of(elf([(".debug_abbrev", shapes.clone()), (".debug_info", unit_of(entries_of("/", 1_000))), (".debug_line", program_of([], "a.c", 1)), (".debug_ranges", std.bytes.Bytes.into_vec(move ranges))]))?, TOO_MUCH.why)
+        // Many folders in a long one.
+        let folders: Vec<str> = []
+        for _ in 0u64..20_000 { folders.push("f") }
+        assert note_of(elf([(".debug_abbrev", shapes.clone()), (".debug_info", unit_of(entries_of("/${"x".repeat(3_900)}", 0))), (".debug_line", program_of(folders, "a.c", 1))]))?.contains("could not be read")
+        // Units that share a program: it is read once.
+        let units: Vec<u8> = []
+        for _ in 0u64..3_000 { units.push_bytes(unit_of(entries_of("/", 0))) }
+        std.test.assert_eq_str("units", note_of(elf([(".debug_abbrev", shapes), (".debug_info", units), (".debug_line", program_of([], "a.c", 500_000))]))?, "")
+        assert sql"SELECT SUM(length(body)) FROM map_blocks".scalar<i64>()? < 10_000
     }
 }

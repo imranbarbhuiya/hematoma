@@ -87,7 +87,20 @@ struct Dwarf {
     file_numbers: Map<str, u32>
     /// Units that could not be read.
     damaged: u64
+    /// Whether functions are described in another file.
+    split: bool
     shapes: Shapes
+    /// Units can share one of these. By its place, its number in `programs`.
+    program_numbers: Map<u64, u32>
+    /// By the number of a file there, its number in `files`.
+    programs: Vec<Vec<u32>>
+    /// The bytes of `files`, and the entries of `programs`.
+    kept: u64
+    /// A small file can point to the same part again and again, or make long paths of short ones. So what is read
+    /// and kept is counted, and has to be in proportion to the size of the file.
+    work: u64
+    most_work: u64
+    most_kept: u64
 }
 
 /// What the entries of a unit look like. Mostly all units share one of these.
@@ -123,8 +136,8 @@ struct Unit {
     rnglists_base: u64
     /// Ranges are counted from here.
     low: u64
-    /// By the number of a file in this unit, its number in `Dwarf.files`.
-    files: Vec<u32>
+    /// In `Dwarf.programs`, or `NOWHERE`.
+    program: u32
 }
 
 /// A field as it is in the file. Form 0 is none.
@@ -152,6 +165,7 @@ struct Fields {
     rnglists_base: Raw = NONE
     call_file: Raw = NONE
     call_line: Raw = NONE
+    split: Raw = NONE
 }
 
 /// An entry whose children are being read.
@@ -166,18 +180,23 @@ struct Nesting {
     depth: u32
 }
 
-/// More is no real app, and it has to fit into the memory.
-const MOST_ROWS: u64 = 24_000_000
-const MOST_NAMED: u64 = 8_000_000
 const MOST_LEVELS: u64 = 1_000
-const MOST_FILES: u64 = 1_000_000
+/// Bytes that even a small file can take, besides those in proportion to its size.
+const LEAST_KEPT: u64 = 67_108_864
+const LEAST_WORK: u64 = 268_435_456
+/// Of the names of files and folders of one unit.
+const MOST_PATHS: u64 = 33_554_432
 /// Of one function.
 const MOST_PARTS: u64 = 10_000
 const MOST_SHAPES: u64 = 4_000_000
 
 fn read_dwarf(o: ObjectFile, mut info: Pieces, mut lines: Pieces, stops: () -> bool) -> Dwarf needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+    let together: u64 = 0
+    for name in ["debug_abbrev", "debug_str", "debug_line_str", "debug_str_offs", "debug_addr", "debug_rnglists", "debug_ranges"] { together += (o.sections.get_cloned(name) ?? NO_SECTION).size }
+    // They are next to each other in a real file.
+    if together > info.size { fail BadUpload { why: "It is cut off or damaged" } }
     let shared = Shared { abbrev: o.section(mut info, "debug_abbrev")?, str: o.section(mut info, "debug_str")?, line_str: o.section(mut info, "debug_line_str")?, str_offs: o.section(mut info, "debug_str_offs")?, addr: o.section(mut info, "debug_addr")?, rnglists: o.section(mut info, "debug_rnglists")?, ranges: o.section(mut info, "debug_ranges")? }
-    let d = Dwarf { base: o.base, shared, own: std.bytes.Bytes.new(), named: [], scopes: [], code: [], copies: [], rows: [], files: [], file_numbers: Map.new(), damaged: 0, shapes: Shapes { at: std.u64.MAX, numbers: [], all: [], fields: [] } }
+    let d = Dwarf { base: o.base, shared, own: std.bytes.Bytes.new(), named: [], scopes: [], code: [], copies: [], rows: [], files: [], file_numbers: Map.new(), damaged: 0, split: false, shapes: Shapes { at: std.u64.MAX, numbers: [], all: [], fields: [] }, program_numbers: Map.new(), programs: [], kept: 0, work: 0, most_work: info.size * 8 + LEAST_WORK, most_kept: info.size * 2 + LEAST_KEPT }
     let units = o.sections.get_cloned("debug_info") ?? NO_SECTION
     let programs = o.sections.get_cloned("debug_line") ?? NO_SECTION
     // Growing to their size would take twice the memory. What isn't used takes none.
@@ -198,16 +217,27 @@ fn read_dwarf(o: ObjectFile, mut info: Pieces, mut lines: Pieces, stops: () -> b
             Cut {} => { d.damaged += 1 },
             _ => ?
         }
-        if d.rows.len() > MOST_ROWS || d.copies.len() > MOST_ROWS || d.named.len() > MOST_NAMED || d.files.len() > MOST_FILES { fail BadUpload { why: "It has too much code" } }
         at += size + 4
     }
     d
 }
 
+/// Counts what is about to be read, in bytes or something like them.
+@overflow(wrap)
+fn Dwarf.works(mut d: Dwarf, more: u64) fails { BadUpload } {
+    d.work += std.num.min(more, d.most_work + 1)
+    if d.work > d.most_work { fail TOO_MUCH }
+}
+
+/// To be asked after each thing that is kept.
+fn Dwarf.fits(d: Dwarf) fails { BadUpload } { if d.rows.len() * 12 + d.copies.len() * 24 + (d.named.len() + d.code.len()) * 20 + d.scopes.len() * 8 + d.kept > d.most_kept { fail TOO_MUCH } }
+
+const TOO_MUCH: BadUpload = BadUpload { why: "It has far more code than its size allows" }
+
 @overflow(wrap)
 fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: Section) needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
     let i: u64 = 4
-    let unit = Unit { at, version: number(b, mut i, 2)?, wide: 8, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, files: [] }
+    let unit = Unit { at, version: number(b, mut i, 2)?, wide: 8, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, program: NOWHERE }
     let shapes: u64 = 0
     if unit.version == 5 {
         let kind = number(b, mut i, 1)?
@@ -222,7 +252,10 @@ fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: 
         unit.wide = number(b, mut i, 1)?
     }
     if unit.wide != 8 && unit.wide != 4 { fail Cut {} }
-    d.shapes.open(d.shared.abbrev, shapes)?
+    let opened: u64 = 0
+    let shapes_read = try d.shapes.open(d.shared.abbrev, shapes, mut opened)
+    d.works(opened)?
+    shapes_read?
     let levels: Vec<Nesting> = []
     let first = true
     while i < b.len() {
@@ -242,13 +275,14 @@ fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: 
         level.parts = 0
         if first {
             first = false
-            d.open_unit(mut unit, fields, mut lines, programs)?
+            d.open_unit(b, mut unit, fields, mut lines, programs)?
         }
         match shape.tag {
             // A namespace, or a type.
             0x39 | 0x02 | 0x13 | 0x17 | 0x04 | 0x38 => if shape.parent {
                 d.scopes.push(Scope { outer: level.scope, name: d.name_of_field(b, fields.name, unit) })
                 level.scope = (d.scopes.len() - 1).to_u32()
+                d.fits()?
             },
             // A function.
             0x2e => {
@@ -262,13 +296,15 @@ fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: 
                     if shape.parent { level.parts += 1 }
                     level.inside = true
                 }
+                d.fits()?
             },
             // A copied function.
             0x1d => if level.inside {
                 level.depth += 1
                 let name = target_of(fields.more, unit)
-                let file = unit.files.get_view(fields.call_file.value) ?? NOWHERE
+                let file = d.file_in(unit.program, fields.call_file.value)
                 for (from, to) in d.parts_of(fields, unit)? { d.copies.push(Copied { from, to, name, depth: level.depth, file, line: std.num.min(fields.call_line.value, 0x7fff_ffff).to_u32() }) }
+                d.fits()?
             },
             _ => {},
         }
@@ -280,15 +316,28 @@ fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: 
 }
 
 /// The first entry is about the unit itself.
-fn Dwarf.open_unit(mut d: Dwarf, mut unit: Unit, fields: Fields, mut lines: Pieces, programs: Section) needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+fn Dwarf.open_unit(mut d: Dwarf, b: [u8], mut unit: Unit, fields: Fields, mut lines: Pieces, programs: Section) needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
     if fields.str_base.form != 0 { unit.str_base = fields.str_base.value }
     if fields.addr_base.form != 0 { unit.addr_base = fields.addr_base.value }
     if fields.rnglists_base.form != 0 { unit.rnglists_base = fields.rnglists_base.value }
     unit.low = d.address_of(fields.low, unit) ?? 0
+    if fields.split.form != 0 { d.split = true }
     if fields.lines.form == 0 { return }
-    let folder = d.text_of(d.name_of_field([], fields.folder, unit))
-    unit.files = d.read_lines(mut lines, programs, fields.lines.value, folder)?
+    let at = fields.lines.value
+    if d.program_numbers.get_view(at) is .Some(n) {
+        unit.program = n
+        return
+    }
+    let folder = d.text_of(d.name_of_field(b, fields.folder, unit))
+    let files = d.read_lines(mut lines, programs, at, folder)?
+    d.kept += files.len() * 4
+    unit.program = d.programs.len().to_u32()
+    d.programs.push(files)
+    d.program_numbers.insert(at, unit.program)
+    d.fits()?
 }
+
+fn Dwarf.file_in(d: Dwarf, program: u32, n: u64) -> u32 { if program.to_u64() < d.programs.len() && n < d.programs[program.to_u64()].len() { d.programs[program.to_u64()][n] } else { NOWHERE } }
 
 /// In the file, or 0. A field can point into its own unit or anywhere.
 @overflow(wrap)
@@ -299,7 +348,7 @@ fn target_of(field: Raw, unit: Unit) -> u32 {
 }
 
 @overflow(wrap)
-fn Shapes.open(mut s: Shapes, b: [u8], at: u64) fails { Cut } {
+fn Shapes.open(mut s: Shapes, b: [u8], at: u64, mut work: u64) fails { Cut } {
     if s.at == at { return }
     s.at = std.u64.MAX
     s.numbers.clear()
@@ -310,6 +359,8 @@ fn Shapes.open(mut s: Shapes, b: [u8], at: u64) fails { Cut } {
         let n = long_number(b, mut i)?
         if n == 0 { break }
         if n > MOST_SHAPES { fail Cut {} }
+        // Each number up to it takes some room.
+        if n >= s.numbers.len() { work += (n - s.numbers.len()) * 4 }
         let tag = long_number(b, mut i)?
         let parent = number(b, mut i, 1)? != 0
         let from = s.fields.len().to_u32()
@@ -317,6 +368,7 @@ fn Shapes.open(mut s: Shapes, b: [u8], at: u64) fails { Cut } {
             let name = long_number(b, mut i)?
             let form = long_number(b, mut i)?
             let value = if form == 0x21 { long_signed(b, mut i)?.to_u64() } else { 0 }
+            work += 8
             if name == 0 && form == 0 { break }
             s.fields.push(FieldShape { name: std.num.min(name, 0xffff).to_u32(), form: std.num.min(form, 0xffff).to_u32(), value })
         }
@@ -352,6 +404,7 @@ fn Dwarf.fields(d: Dwarf, b: [u8], mut i: u64, shape: Shape, unit: Unit) -> Fiel
             0x74 => { f.rnglists_base = raw },
             0x58 => { f.call_file = raw },
             0x59 => { f.call_line = raw },
+            0x76 | 0x2130 => { f.split = raw },
             _ => {},
         }
     }
@@ -440,10 +493,13 @@ fn Dwarf.address_of(d: Dwarf, field: Raw, unit: Unit) -> Option<u64> {
 
 /// The addresses of an entry, counted from the start of the file. Code that the linker left out has none.
 @overflow(wrap)
-fn Dwarf.parts_of(d: Dwarf, f: Fields, unit: Unit) -> Vec<(u32, u32)> fails { Cut } {
+fn Dwarf.parts_of(mut d: Dwarf, f: Fields, unit: Unit) -> Vec<(u32, u32)> fails { Cut, BadUpload } {
     let out: Vec<(u32, u32)> = []
     if f.ranges.form != 0 {
-        if unit.version >= 5 { d.read_ranges(f.ranges, unit, mut out)? } else { d.read_old_ranges(f.ranges.value, unit, mut out)? }
+        let steps: u64 = 0
+        let read = try { if unit.version >= 5 { d.read_ranges(f.ranges, unit, mut out, mut steps)? } else { d.read_old_ranges(f.ranges.value, unit, mut out, mut steps)? } }
+        d.works(steps * 16)?
+        read?
         return out
     }
     let low = d.address_of(f.low, unit) ?? return out
@@ -456,12 +512,13 @@ fn Dwarf.parts_of(d: Dwarf, f: Fields, unit: Unit) -> Vec<(u32, u32)> fails { Cu
 fn Dwarf.add_part(d: Dwarf, from: u64, to: u64, mut out: Vec<(u32, u32)>) { if from != 0 && from >= d.base && to > from && to - d.base < NOWHERE.to_u64() { out.push(((from - d.base).to_u32(), (to - d.base).to_u32())) } }
 
 @overflow(wrap)
-fn Dwarf.read_ranges(d: Dwarf, field: Raw, unit: Unit, mut out: Vec<(u32, u32)>) fails { Cut } {
+fn Dwarf.read_ranges(d: Dwarf, field: Raw, unit: Unit, mut out: Vec<(u32, u32)>, mut steps: u64) fails { Cut } {
     let b = d.shared.rnglists.view_of()
     let i = if field.form == 0x23 { unit.rnglists_base + number_at(b, unit.rnglists_base + field.value * 4, 4)? } else { field.value }
     let low = unit.low
     let by_number = 0x1bu64
     for _ in 0..MOST_PARTS {
+        steps += 1
         match number(b, mut i, 1)? {
             0 => return,
             1 => { low = d.address_of(Raw { form: by_number, value: long_number(b, mut i)? }, unit) ?? fail Cut {} },
@@ -494,10 +551,11 @@ fn Dwarf.read_ranges(d: Dwarf, field: Raw, unit: Unit, mut out: Vec<(u32, u32)>)
 }
 
 @overflow(wrap)
-fn Dwarf.read_old_ranges(d: Dwarf, at: u64, unit: Unit, mut out: Vec<(u32, u32)>) fails { Cut } {
+fn Dwarf.read_old_ranges(d: Dwarf, at: u64, unit: Unit, mut out: Vec<(u32, u32)>, mut steps: u64) fails { Cut } {
     let i = at
     let low = unit.low
     for _ in 0..MOST_PARTS {
+        steps += 1
         let from = number(d.shared.ranges, mut i, unit.wide)?
         let to = number(d.shared.ranges, mut i, unit.wide)?
         if from == 0 && to == 0 { return }
@@ -516,6 +574,7 @@ fn Dwarf.read_lines(mut d: Dwarf, mut lines: Pieces, programs: Section, at: u64,
     if !inside(at, 4, programs.size) { fail Cut {} }
     let size = std.bytes.load_u32_le(lines.bytes(programs.at + at, 4)?, 0).to_u64()
     if size > MOST_PROGRAM || !inside(at + 4, size, programs.size) { fail Cut {} }
+    d.works(size)?
     let b = lines.bytes(programs.at + at + 4, size)?
     let i: u64 = 0
     let version = number(b, mut i, 2)?
@@ -585,7 +644,9 @@ fn Dwarf.read_lines(mut d: Dwarf, mut lines: Pieces, programs: Section, at: u64,
             }
         }
         if adds && kept { d.add_row(address, files.get_view(file) ?? NOWHERE, std.num.clamp(line, 0, 0x7fff_ffff).to_u32(), mut last) }
+        if i % 1_024 == 0 { d.fits()? }
     }
+    d.fits()?
     files
 }
 
@@ -601,9 +662,14 @@ fn Dwarf.add_row(mut d: Dwarf, address: u64, file: u32, line: u32, mut last: Row
     last = row
 }
 
-fn Dwarf.file_number(mut d: Dwarf, path: str) -> u32 {
+fn Dwarf.file_number(mut d: Dwarf, path: str) -> u32 fails { BadUpload } {
+    // It was put together of longer ones.
+    d.works(path.len() + 32)?
     if d.file_numbers.get_view(path) is .Some(n) { return n }
     let n = d.files.len().to_u32()
+    // It is in the list and in the map.
+    d.kept += path.len() * 2 + 64
+    d.fits()?
     d.files.push(path.clone())
     d.file_numbers.insert(path.clone(), n)
     n
@@ -611,15 +677,19 @@ fn Dwarf.file_number(mut d: Dwarf, path: str) -> u32 {
 
 /// Files are counted from 1, and folder 0 is the one it was compiled in.
 @overflow(wrap)
-fn Dwarf.old_files(mut d: Dwarf, b: [u8], mut i: u64, folder: str) -> Vec<u32> fails { Cut } {
+fn Dwarf.old_files(mut d: Dwarf, b: [u8], mut i: u64, folder: str) -> Vec<u32> fails { Cut, BadUpload } {
     let folders: Vec<str> = [folder.clone()]
+    let long: u64 = 0
     loop {
         let name = text_from(b, i)
         i = std.bytes.find_byte(b, std.num.min(i, b.len()), b.len(), 0) + 1
         if i > b.len() { fail Cut {} }
         if name.is_empty() { break }
+        long += folder.len() + name.len()
+        if long > MOST_PATHS { fail Cut {} }
         folders.push(path_in(folder, name))
     }
+    d.works(long)?
     let files: Vec<u32> = [NOWHERE]
     loop {
         let name = text_from(b, i)
@@ -629,23 +699,28 @@ fn Dwarf.old_files(mut d: Dwarf, b: [u8], mut i: u64, folder: str) -> Vec<u32> f
         let at = long_number(b, mut i)?
         let _ = long_number(b, mut i)?
         let _ = long_number(b, mut i)?
-        files.push(d.file_number(shown_path(folder, path_in(folder_of(folders, at), name))))
-        if files.len() > MOST_FILES { fail Cut {} }
+        files.push(d.file_number(shown_path(folder, path_in(folder_of(folders, at), name)))?)
     }
 }
 
 /// Files are counted from 0, and the first folder is the one it was compiled in.
-fn Dwarf.new_files(mut d: Dwarf, b: [u8], mut i: u64, wide: u64, folder: str) -> Vec<u32> fails { Cut } {
+fn Dwarf.new_files(mut d: Dwarf, b: [u8], mut i: u64, wide: u64, folder: str) -> Vec<u32> fails { Cut, BadUpload } {
     let folders: Vec<str> = []
-    for (name, _) in d.new_entries(b, mut i, wide)? { folders.push(path_in(folder, name)) }
+    let long: u64 = 0
+    for (name, _) in d.new_entries(b, mut i, wide)? {
+        long += folder.len() + name.len()
+        if long > MOST_PATHS { fail Cut {} }
+        folders.push(path_in(folder, name))
+    }
+    d.works(long)?
     let files: Vec<u32> = []
-    for (name, at) in d.new_entries(b, mut i, wide)? { files.push(d.file_number(shown_path(folder, path_in(folder_of(folders, at), name)))) }
+    for (name, at) in d.new_entries(b, mut i, wide)? { files.push(d.file_number(shown_path(folder, path_in(folder_of(folders, at), name)))?) }
     files
 }
 
 /// The list says itself what its entries look like: a name, the number of a folder, and more that doesn't count.
-fn Dwarf.new_entries(mut d: Dwarf, b: [u8], mut i: u64, wide: u64) -> Vec<(str, u64)> fails { Cut } {
-    let unit = Unit { at: 0, version: 5, wide, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, files: [] }
+fn Dwarf.new_entries(mut d: Dwarf, b: [u8], mut i: u64, wide: u64) -> Vec<(str, u64)> fails { Cut, BadUpload } {
+    let unit = Unit { at: 0, version: 5, wide, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, program: NOWHERE }
     let shape: Vec<(u64, u64)> = []
     for _ in 0..number(b, mut i, 1)? {
         let kind = long_number(b, mut i)?
@@ -655,6 +730,7 @@ fn Dwarf.new_entries(mut d: Dwarf, b: [u8], mut i: u64, wide: u64) -> Vec<(str, 
     // Each takes at least a byte.
     if count > b.len() || (count > 0 && shape.is_empty()) { fail Cut {} }
     let out: Vec<(str, u64)> = []
+    let long: u64 = 0
     for _ in 0..count {
         let name = ""
         let folder: u64 = 0
@@ -663,8 +739,11 @@ fn Dwarf.new_entries(mut d: Dwarf, b: [u8], mut i: u64, wide: u64) -> Vec<(str, 
             if kind == 1 { name = if raw.form == 0x08 { text_from(b, raw.value) } else { d.text_of(d.name_of_field([], raw, unit)) } }
             if kind == 2 { folder = raw.value }
         }
+        long += name.len() + 24
+        if long > MOST_PATHS { fail Cut {} }
         out.push((name, folder))
     }
+    d.works(long)?
     out
 }
 

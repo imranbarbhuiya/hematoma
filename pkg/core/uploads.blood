@@ -52,9 +52,9 @@ struct StateRow {
     note: str
 }
 
-pub fn upload_status(project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>>, now: i64) -> UploadStatus needs { sql.Db } fails { sql.Error } {
+pub fn upload_status(project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>>, debug: Option<Vec<u8>>, now: i64) -> UploadStatus needs { sql.Db } fails { sql.Error } {
     let since = now - REMEMBERED
-    if sql"SELECT state, note FROM uploads WHERE project = $project AND hash = $hash AND added > $since".query_opt<StateRow>()? is .Some(row) {
+    if sql"SELECT state, note FROM uploads WHERE project = $project AND hash = $hash AND debug IS $debug AND added > $since".query_opt<StateRow>()? is .Some(row) {
         if row.state == DONE { return .Done }
         if row.state == FAILED { return .Failed(row.note) }
         if row.state != TOLD { return .Reading }
@@ -73,11 +73,12 @@ pub struct NewUpload {
     name: str = ""
 }
 
+/// The same mapping can be of two builds, so an upload is known by its hash and its debug id.
 pub fn begin_upload(tx: sql.Tx, project: i64, new: NewUpload, now: i64) needs { sql.Db } fails { sql.Error } {
     let hash = new.hash.clone()
     // Two can ask for the same at once.
-    if tx.scalar<bool>(sql"SELECT EXISTS (SELECT 1 FROM uploads WHERE project = $project AND hash = $hash AND state IN ($WAITING, $READING))")? { return }
-    let _ = tx.exec(sql"DELETE FROM uploads WHERE project = $project AND hash = $hash")?
+    if tx.scalar<bool>(sql"SELECT EXISTS (SELECT 1 FROM uploads WHERE project = $project AND hash = $hash AND debug IS ${new.debug} AND state IN ($WAITING, $READING))")? { return }
+    let _ = tx.exec(sql"DELETE FROM uploads WHERE project = $project AND hash = $hash AND debug IS ${new.debug}")?
     let joined: Vec<u8> = []
     for chunk in new.chunks { joined.push_bytes(chunk) }
     let _ = tx.exec(sql"INSERT INTO uploads(project, hash, chunks, added, state, maps, note, debug, name) VALUES($project, $hash, $joined, $now, $WAITING, 0, '', ${new.debug}, ${short(new.name)})")?
@@ -157,11 +158,12 @@ fn read_file(upload: Upload, debug: Vec<u8>, now: i64, stops: () -> bool) -> (i6
         let file = open_pieces(upload.project, upload.chunks)?
         if left_out(mut file)? is .Some(why) { return (DONE, 0, why) }
     }
-    let note = if is_mapping(upload.name) {
+    if is_mapping(upload.name) {
         add_mapping(upload.project, debug, "mapping.txt", upload.chunks, now)?
-        ""
-    } else { add_symbols(upload.project, debug, upload.name, upload.chunks, now, stops)? }
-    (DONE, 1, note)
+        return (DONE, 1, "")
+    }
+    let (useful, note) = add_symbols(upload.project, debug, upload.name, upload.chunks, now, stops)?
+    (DONE, if useful { 1 } else { 0 }, note)
 }
 
 /// What build plugins send along with the files that are needed. A failure would stop the whole build.

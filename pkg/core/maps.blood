@@ -21,6 +21,14 @@ const MOST_FRAMES: u64 = 1_000
 /// Places of one project that one worker looks up in a second. Remembered ones don't count. Real apps have fewer, and whoever
 /// makes places up can't keep the others waiting.
 const MOST_LOOKUPS: u64 = 500
+/// And the bytes that are unpacked for them, because one class or function can be huge.
+const MOST_UNPACKING: u64 = 33_554_432
+/// Names from an error that are longer are in no map, and would fill the memory.
+const LONGEST_KEY: u64 = 1_000
+/// Exceptions of one error whose own names are looked up. One causes the next, so real errors have a few.
+const MOST_EXCEPTIONS: u64 = 50
+/// Mappings of one app.
+const MOST_MAPPINGS: u64 = 8
 /// What the frames of one error can grow to. The code around a frame is about a kilobyte.
 const MAX_FRAMES: u64 = 2_097_152
 /// A map goes this long after its upload, or after the last error that needed it.
@@ -253,15 +261,20 @@ pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64, pur
     let images = images_of(root)
     if images.is_empty() || sql"SELECT id FROM maps WHERE project = $project LIMIT 1".scalar_opt<i64>()?.is_none() { return .None }
     let pieces: Vec<Piece> = []
-    let shown: Vec<Spot> = []
+    let shown = Looked.new()
     let left = MOST_FRAMES
+    let exceptions: u64 = 0
     let grown: u64 = 0
     if list(root, "exception") is .Some(found) {
         let all = found
         while next_place(mut all) is .Some((exception, before)) {
-            for (key, better) in real_class(mut places, project, exception, mut images, now, purpose, mut shown)? {
-                let .Some((from, to)) = field_place(exception, key) else { continue }
-                pieces.push(Piece { from: before + from, to: before + to, frame: better.clone() })
+            if left == 0 || grown >= MAX_FRAMES { break }
+            exceptions += 1
+            if exceptions <= MOST_EXCEPTIONS {
+                for (key, better) in real_class(mut places, project, exception, mut images, now, purpose, mut shown)? {
+                    let .Some((from, to)) = field_place(exception, key) else { continue }
+                    pieces.push(Piece { from: before + from, to: before + to, frame: better.clone() })
+                }
             }
             let frames = frames(exception) ?? continue
             let count = length(frames)
@@ -296,11 +309,19 @@ fn images_of(root: std.json.Cursor) -> Vec<Image> {
     let images: Vec<Image> = []
     let meta = part(root, "debug_meta") ?? return images
     let all = list(meta, "images") ?? return images
+    let mappings: u64 = 0
     while images.len() < MOST_IMAGES && next(mut all) is .Some(image) {
         let kind = match text(image, "type") { "sourcemap" => ImageKind.Script, "macho" | "elf" => ImageKind.Native, "proguard" => ImageKind.Classes, _ => continue }
         let .Some(debug) = uuid_of(or(text(image, "debug_id"), text(image, "uuid"))) else { continue }
         let file = text(image, "code_file")
         if kind is .Script && file.is_empty() { continue }
+        // Every exception and frame asks each of these.
+        if kind is .Classes {
+            let again = false
+            for image in images { if image.kind is .Classes && image.debug == debug { again = true } }
+            if again || mappings >= MOST_MAPPINGS { continue }
+            mappings += 1
+        }
         images.push(Image { kind, file, from: address_in(text(image, "image_addr")), size: whole_number(image, "image_size"), debug, map: .None })
     }
     images
@@ -331,18 +352,26 @@ fn Image.map_id(mut image: Image, project: i64) -> Option<i64> needs { sql.Db } 
 }
 
 /// The type of an exception and where that is from, if they have short names: the fields to change, and what to.
-fn real_class(mut places: Places, project: i64, exception: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Vec<Spot>) -> Vec<(str, std.bytes.Bytes)> needs { sql.Db } fails { sql.Error, Damaged } {
+fn real_class(mut places: Places, project: i64, exception: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Looked) -> Vec<(str, std.bytes.Bytes)> needs { sql.Db } fails { sql.Error, Damaged } {
     let kind = text(exception, "type")
     let module = text(exception, "module")
-    if kind.is_empty() || module.is_empty() { return [] }
+    if kind.is_empty() { return [] }
     for i in 0..images.len() {
         if images[i].kind != .Classes { continue }
         let .Some(map) = images[i].map_id(project)? else { continue }
-        let found = places.look(project, .Class { map, name: "$module.$kind" }, now, purpose, mut shown)?
+        let found = places.look(project, .Class { map, name: if module.is_empty() { kind.clone() } else { "$module.$kind" } }, now, purpose, mut shown)?
         if found.is_empty() || found[0].module.is_empty() { continue }
         let name = found[0].module.clone()
         let dot = name.rfind(".") ?? continue
-        return [("type", json_text(name[dot + 1..].clone())), ("module", json_text(name[..dot].clone()))]
+        let real = json_text(name[dot + 1..].clone())
+        let package = json_text(name[..dot].clone())
+        // The SDK leaves the package out if the short name has none.
+        if field_place(exception, "module").is_none() {
+            real.push_str(",\"module\":")
+            real.push_bytes(package)
+            return [("type", real)]
+        }
+        return [("type", real), ("module", package)]
     }
     []
 }
@@ -354,14 +383,15 @@ fn json_text(s: str) -> std.bytes.Bytes {
 }
 
 /// One frame can become several, if the compiler copied functions into others. `last` is the one that crashed.
-fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Vec<Spot>, last: bool) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
+fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Looked, last: bool) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
     let .Some(spot) = spot_of(frame, project, mut images, last)? else { return .None }
     let written = places.look(project, spot, now, purpose, mut shown)?
     if written.is_empty() { return .None }
     let out = std.bytes.Bytes.new()
     for i in 0..written.len() {
         if i > 0 { out.push_byte(',') }
-        out.push_bytes(write_frame(frame, written[i]))
+        // What the frame has besides, such as its variables, is said once.
+        out.push_bytes(write_frame(frame, written[i], if i + 1 == written.len() { std.u64.MAX } else { 1_000 }))
     }
     .Some(out)
 }
@@ -393,7 +423,10 @@ fn spot_of(frame: std.json.Cursor, project: i64, mut images: Vec<Image>, last: b
             .Classes => if module.is_empty() || function.is_empty() { continue },
             .Script => if line == 0 || (images[i].file != path && images[i].file != name) { continue },
         }
-        let .Some(map) = images[i].map_id(project)? else { return .None }
+        let .Some(map) = images[i].map_id(project)? else {
+            if images[i].kind == .Classes { continue }
+            return .None
+        }
         return .Some(if images[i].kind == .Classes { Spot.Method { map, class: module, name: function, line } } else { Spot.Script { map, line: line - 1, column: column - 1 } })
     }
     .None
@@ -421,11 +454,26 @@ pub struct Places {
     size: u64
     second: i64
     /// In this second, by project.
-    lookups: Map<i64, u64>
+    spent: Map<i64, Spent>
     /// Reads can use the worker's warm places but must neither fill nor evict them.
     display: Vec<(str, Vec<Written>)> = []
     display_size: u64 = 0
 }
+
+/// What was looked up for one project in this second.
+@derive(Copy)
+struct Spent {
+    lookups: u64
+    unpacked: u64
+}
+
+/// What was looked up for one error that somebody reads.
+struct Looked {
+    places: Map<str, bool>
+    unpacked: u64
+}
+
+fn Looked.new() -> Looked { Looked { places: Map.new(), unpacked: 0 } }
 
 struct Shelf {
     known: Map<str, Vec<Written>>
@@ -438,7 +486,7 @@ const DISPLAY_BYTES: u64 = 262_144
 /// What one takes besides its text, about.
 const PLACE: u64 = 300
 
-pub fn Places.new() -> Places { Places { shelves: Map.new(), size: 0, second: 0, lookups: Map.new() } }
+pub fn Places.new() -> Places { Places { shelves: Map.new(), size: 0, second: 0, spent: Map.new() } }
 
 /// Forgets the project that takes the most, so a flood in one project takes nothing from the others.
 fn Places.make_room(mut p: Places) {
@@ -455,21 +503,25 @@ fn Places.make_room(mut p: Places) {
 }
 
 /// Nothing if nobody knows, or if too many asked in this second.
-fn Places.look(mut p: Places, project: i64, spot: Spot, now: i64, purpose: MapUse, mut shown: Vec<Spot>) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
-    // A read has its own allowance, even for places the worker already knows.
-    if purpose is .Display && !shown.contains(spot) {
-        if shown.len() >= MOST_LOOKUPS { return [] }
-        shown.push(spot.clone())
-    }
+fn Places.look(mut p: Places, project: i64, spot: Spot, now: i64, purpose: MapUse, mut shown: Looked) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     let key = spot.key()
+    if key.len() > LONGEST_KEY { return [] }
+    // A read has its own allowance, even for places the worker already knows.
+    if purpose is .Display && !shown.places.contains(key) {
+        if shown.places.len() >= MOST_LOOKUPS { return [] }
+        shown.places.insert(key.clone(), true)
+    }
     if p.shelves.get_view(project) is .Some(shelf) && shelf.known.get_cloned(key) is .Some(known) { return known }
     if purpose is .Display {
         for (place, known) in p.display { if place == key { return known.clone() } }
+        if shown.unpacked >= MOST_UNPACKING { return [] }
     } else if !p.may_look_up(project, now) { return [] }
-    let written = look_up(spot)?
-    let size = PLACE
+    let unpacked: u64 = 0
+    let written = look_up(spot, mut unpacked)?
+    let size = PLACE + key.len()
     for w in written { size += w.file.len() + w.context.len() + w.module.len() + (w.function ?? "").len() }
     if purpose is .Display {
+        shown.unpacked += unpacked
         // A map id is never reused, even after deleting a project.
         if p.display_size + size > DISPLAY_BYTES || p.display.len() >= MOST_LOOKUPS {
             p.display.clear()
@@ -481,6 +533,7 @@ fn Places.look(mut p: Places, project: i64, spot: Spot, now: i64, purpose: MapUs
         }
         return written
     }
+    if p.spent.get_cloned(project) is .Some(spent) { p.spent.insert(project, Spent { lookups: spent.lookups, unpacked: spent.unpacked + unpacked }) }
     let shelf = p.shelves.remove(project) ?? Shelf { known: Map.new(), size: 0 }
     shelf.known.insert(key, written.clone())
     shelf.size += size
@@ -490,24 +543,24 @@ fn Places.look(mut p: Places, project: i64, spot: Spot, now: i64, purpose: MapUs
     written
 }
 
-/// The names in it come from the error, and can't be mistaken for another place: a line break is in none that counts.
+/// The names in it come from the error, and can't be mistaken for another place: a line break is in no real one.
 fn Spot.key(s: Spot) -> str {
     match s {
-        .Script { map, line, column } => "$map $line $column",
-        .Native { map, at } => "$map $at",
-        .Method { map, class, name, line } => "$map $line $class\n$name",
-        .Class { map, name } => "$map $name",
+        .Script { map, line, column } => "s $map $line $column",
+        .Native { map, at } => "n $map $at",
+        .Method { map, class, name, line } => "m $map $line $class\n$name",
+        .Class { map, name } => "c $map $name",
     }
 }
 
 fn Places.may_look_up(mut p: Places, project: i64, now: i64) -> bool {
     if p.second != now / 1_000 {
         p.second = now / 1_000
-        p.lookups.clear()
+        p.spent.clear()
     }
-    let before = p.lookups.get_cloned(project) ?? 0
-    if before >= MOST_LOOKUPS { return false }
-    p.lookups.insert(project, before + 1)
+    let before = p.spent.get_cloned(project) ?? Spent { lookups: 0, unpacked: 0 }
+    if before.lookups >= MOST_LOOKUPS || before.unpacked >= MOST_UNPACKING { return false }
+    p.spent.insert(project, Spent { lookups: before.lookups + 1, unpacked: before.unpacked })
     true
 }
 
@@ -517,14 +570,15 @@ struct SourceRow {
     text: Option<i64>
 }
 
-fn look_up(spot: Spot) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+/// Adds how much was unpacked for it.
+fn look_up(spot: Spot, mut unpacked: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     // One transaction, or the map could go between two reads.
     sql.tx_with(.ReadOnly) { mut tx: sql.Tx =>
         match spot {
             .Script { map, line, column } => find_script(tx, map, line, column)?,
-            .Native { map, at } => find_symbols(tx, map, at)?,
-            .Method { map, class, name, line } => find_methods(tx, map, class, name, line)?,
-            .Class { map, name } => [Written { file: "", line: 0, column: 0, function: .None, context: "", module: find_class(tx, map, name)? }],
+            .Native { map, at } => find_symbols(tx, map, at, mut unpacked)?,
+            .Method { map, class, name, line } => find_methods(tx, map, class, name, line, mut unpacked)?,
+            .Class { map, name } => [Written { file: "", line: 0, column: 0, function: .None, context: "", module: find_class(tx, map, name, mut unpacked)? }],
         }
     }?
 }
@@ -548,7 +602,8 @@ fn function_of(tx: sql.Tx, text: i64, at: u64) -> str needs { sql.Db } fails { s
     function_at(std.json.decode_bytes<Vec<Stretch>>(all) ?? fail Damaged {}, at)
 }
 
-fn write_frame(frame: std.json.Cursor, written: Written) -> std.bytes.Bytes {
+/// Fields of the frame that are longer than `most` are left out.
+fn write_frame(frame: std.json.Cursor, written: Written, most: u64) -> std.bytes.Bytes {
     let w = std.json.Writer.new()
     w.begin_object()
     let file = or(written.file, text(frame, "filename"))
@@ -563,7 +618,7 @@ fn write_frame(frame: std.json.Cursor, written: Written) -> std.bytes.Bytes {
     let module = or(written.module, if address_in(text(frame, "instruction_addr")) > 0 { text(frame, "module") } else { "" })
     if !module.is_empty() { w.field_str("module", module) }
     if !written.context.is_empty() { copy_fields(mut w, std.json.Cursor.new(std.bytes.of_str(written.context)), "") }
-    copy_fields(mut w, frame, REPLACED)
+    copy_fields(mut w, frame, REPLACED, most)
     w.end_object()
     w.finish_bytes()
 }
@@ -613,10 +668,11 @@ fn context_of(tx: sql.Tx, text: i64, line: u64) -> str needs { sql.Db } fails { 
 const REPLACED: str = "filename abs_path module function lineno colno in_app pre_context context_line post_context"
 
 /// All fields of an object but these, such as the variables of a frame.
-fn copy_fields(mut w: std.json.Writer, object: std.json.Cursor, without: str) {
+fn copy_fields(mut w: std.json.Writer, object: std.json.Cursor, without: str, most: u64 = std.u64.MAX) {
     let all = object
     while (all.next_field() ?? .None) is .Some(field) {
         let key = field.key_str() ?? continue
-        if !is_one_of(key, without) { w.field_raw(key, std.text.from_utf8_lossy(field.value.raw() ?? continue)) ?? () }
+        let value = field.value.raw() ?? continue
+        if !is_one_of(key, without) && value.len() <= most { w.field_raw(key, std.text.from_utf8_lossy(value)) ?? () }
     }
 }
