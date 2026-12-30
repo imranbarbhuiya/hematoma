@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- **Native crashes are readable.** Crashes of iOS, macOS, Android and Linux apps show functions, files and lines, also for code that the compiler copied into other functions. Your build uploads its dSYMs, debug files and R8 mappings with `sentry-cli` or the plugins of the Sentry SDKs. [Native crashes](/docs/native-crashes)
+- The file with your errors gets a new format when this version first opens it. Older versions can't read it any more, so make a copy before you update if you may want to go back.
+
 ## 0.4.2
 
 - **Source maps of up to 128 MB,** twice as much as before. Big React Native apps need it. Reading one takes about two and a half times its size in memory, and no longer four.

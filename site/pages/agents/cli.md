@@ -31,7 +31,7 @@ The code comes from the dashboard, under **Agents**. The command trades it for a
 | `hematoma comment ID TEXT` | Writes into its history |
 | `hematoma link ID URL` | Links it to where the work goes on, such as a pull request |
 | `hematoma release VERSION` | Tells the server about [a release](/docs/issues#releases) of `--project NAME` |
-| `hematoma upload-key PROJECT` | Prints what a build needs to upload [source maps](/docs/source-maps) |
+| `hematoma upload-key PROJECT` | Prints what a build needs to upload [source maps](/docs/source-maps) and [debug files](/docs/native-crashes) |
 | `hematoma alert URL` | Adds an [alert](/docs/alerts). `--project NAME`, or all |
 | `hematoma alerts` | Lists the alerts with their id |
 | `hematoma delete-alert ID` | Deletes an alert |

@@ -1,7 +1,7 @@
 /// The server program: taking errors in, the dashboard and its API.
 Package {
     name: "hematoma.app"
-    version: "0.4.2"
+    version: "0.5.0"
     entry: "hematoma.app.main"
     ffi: Ffi { symbols: ["fstatvfs"] }
     deps: [

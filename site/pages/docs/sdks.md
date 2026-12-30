@@ -86,6 +86,10 @@ The answer is `{"id":"…"}`, and then the error is on the disk. An error can be
 
 Browsers may send errors from any site. If your pages have a `Content-Security-Policy`, add the address of your server to its `connect-src`, or the browser blocks the errors. For minified code, upload [source maps](/docs/source-maps).
 
+## From a phone or a compiled app
+
+The Sentry SDKs for iOS, Android, React Native and native code send their crashes too. Upload what the compiler wrote about the build, or you see addresses instead of functions: [Native crashes](/docs/native-crashes).
+
 ## What becomes one issue
 
 Errors are one issue when these match:

@@ -25,7 +25,7 @@ They are in three places:
 
 ```text
 $ hematoma status
-Version   0.4.2
+Version   0.5.0
 Started   3d ago
 Database  46 MB, and 87040 MB are free
 Errors    5120 saved, 0 only counted, 0 refused since then

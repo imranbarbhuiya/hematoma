@@ -37,7 +37,7 @@ export const targets = TARGETS.map((target) => ({ name: target.name, icon: fille
 
 const FILES = {
   'Mac with Apple silicon': 'apple', macOS: 'apple', 'Linux, amd64': 'linux', 'Linux, arm64': 'linux', Linux: 'linux', Docker: 'docker', Caddy: 'caddy', nginx: 'nginx', Node: 'nodedotjs', Python: 'python',
-  JavaScript: 'javascript', Bun: 'bun', React: 'react', Vue: 'vuedotjs', Svelte: 'svelte', 'Next.js': 'nextdotjs', Nuxt: 'nuxt', Astro: 'astro', Ruby: 'ruby', PHP: 'php', Go: 'go', Vite: 'vite', webpack: 'webpack', esbuild: 'esbuild',
+  JavaScript: 'javascript', Bun: 'bun', React: 'react', Vue: 'vuedotjs', Svelte: 'svelte', 'Next.js': 'nextdotjs', Nuxt: 'nuxt', Astro: 'astro', Ruby: 'ruby', PHP: 'php', Go: 'go', Vite: 'vite', webpack: 'webpack', esbuild: 'esbuild', Xcode: 'xcode', Gradle: 'gradle', iOS: 'apple', Android: 'android',
   Slack: 'slack', Discord: 'discord', GitHub: 'github', MCP: 'modelcontextprotocol', SQLite: 'sqlite', curl: 'curl', OpenAPI: 'openapiinitiative', Markdown: 'markdown', Sentry: 'sentry',
 }
 const DRAWN = { People: 'person', Command: 'terminal', 'A command': 'terminal', 'MCP events': 'bell', 'Any webhook': 'webhook', 'Plain JSON': 'json' }

@@ -347,11 +347,12 @@ fn find_symbols(tx: sql.Tx, map: i64, at: u64) -> Vec<Written> needs { sql.Db } 
 
 fn symbols_at(b: [u8], at: u32) -> Vec<Written> fails { Damaged } {
     let i: u64 = 0
-    let texts: Vec<str> = []
+    // Only where each text is, because few of them are needed.
+    let texts: Vec<(u64, u64)> = []
     for _ in 0..take_number(b, mut i)? {
         let count = take_number(b, mut i)?.to_u64()
         if !inside(i, count, b.len()) { fail Damaged {} }
-        texts.push(std.text.from_utf8_lossy(b[i..i + count]))
+        texts.push((i, i + count))
         i += count
     }
     let from: i64 = 0
@@ -360,17 +361,19 @@ fn symbols_at(b: [u8], at: u32) -> Vec<Written> fails { Damaged } {
         from += take_number(b, mut i)?
         let to = from + take_number(b, mut i)?
         let here = place >= from && place < to
-        let out: Vec<Written> = [Written { file: "", line: 0, column: 0, function: .Some(text_number(texts, take_number(b, mut i)?)?), context: "", module: "" }]
+        let name = take_number(b, mut i)?
+        let out: Vec<Written> = []
+        if here { out.push(Written { file: "", line: 0, column: 0, function: .Some(text_number(b, texts, name)?), context: "", module: "" }) }
         let row = from
         let line: i64 = 0
-        let file = ""
+        let file: i64 = -1
         let last: i64 = 0
         for _ in 0..take_number(b, mut i)? {
             row += take_number(b, mut i)?
             let name = take_number(b, mut i)?
             line += take_number(b, mut i)?
             if here && row <= place {
-                file = text_number(texts, name)?
+                file = name
                 last = line
             }
         }
@@ -384,13 +387,13 @@ fn symbols_at(b: [u8], at: u32) -> Vec<Written> fails { Damaged } {
             let called = take_number(b, mut i)?
             if !here || place < start || place >= end || depth != out.len().to_i64() { continue }
             let before = out.len() - 1
-            out[before].file = text_number(texts, caller)?
+            out[before].file = text_number(b, texts, caller)?
             out[before].line = called.to_u64()
-            out.push(Written { file: "", line: 0, column: 0, function: .Some(text_number(texts, name)?), context: "", module: "" })
+            out.push(Written { file: "", line: 0, column: 0, function: .Some(text_number(b, texts, name)?), context: "", module: "" })
         }
         if here {
             let innermost = out.len() - 1
-            out[innermost].file = file
+            if file >= 0 { out[innermost].file = text_number(b, texts, file)? }
             out[innermost].line = last.to_u64()
             return out
         }
@@ -399,4 +402,8 @@ fn symbols_at(b: [u8], at: u32) -> Vec<Written> fails { Damaged } {
     []
 }
 
-fn text_number(texts: [str], n: i64) -> str fails { Damaged } { if n >= 0 && n.to_u64() < texts.len() { texts[n.to_u64()].clone() } else { fail Damaged {} } }
+fn text_number(b: [u8], texts: [(u64, u64)], n: i64) -> str fails { Damaged } {
+    if n < 0 || n.to_u64() >= texts.len() { fail Damaged {} }
+    let (from, to) = texts[n.to_u64()]
+    std.text.from_utf8_lossy(b[from..to])
+}

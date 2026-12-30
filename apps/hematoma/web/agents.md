@@ -100,9 +100,9 @@ hematoma resolve ID
 curl -sS -X POST ADDRESS/v1/issues/ID/resolve AUTH
 ```
 
-## 5. Source maps
+## 5. Source maps and debug files
 
-Only for JavaScript that is bundled or minified before it runs, such as a web page. Without them the stacks show the minified code.
+Only for JavaScript that is bundled or minified before it runs, such as a web page, and for compiled apps for iOS, macOS, Android and Linux. Without them the stacks show minified code or addresses.
 
 ```sh
 hematoma upload-key NAME
@@ -118,6 +118,12 @@ The plugins of the Sentry SDKs, such as `@sentry/vite-plugin` and `@sentry/webpa
 npx @sentry/cli sourcemaps inject dist
 npx @sentry/cli sourcemaps upload dist
 ```
+
+A compiled app needs the files of the very build that is released:
+
+- **iOS, macOS:** `npx @sentry/cli debug-files upload PATH`, where PATH has the dSYMs. The build step of the SDKs for React Native and Expo does it by itself.
+- **Android:** the Gradle plugin `io.sentry.android.gradle` uploads the mapping of R8, and with `uploadNativeSymbols` the native symbols. By hand it is `npx @sentry/cli upload-proguard --uuid UUID mapping.txt`, with the same UUID in the manifest as the `meta-data` named `io.sentry.proguard-uuid`.
+- **Linux:** `npx @sentry/cli debug-files upload PATH` with the programs and `.so` files before they are stripped.
 
 ## 6. Alerts
 

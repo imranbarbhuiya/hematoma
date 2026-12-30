@@ -700,16 +700,18 @@ function sourceMaps(project) {
   }
   const draw = async () => {
     const uploads = await api(`projects/${project.id}/uploads`)
-    if (!project.upload) return holder.replaceChildren(h('p', {}, 'For minified JavaScript, let your build upload its source maps. Errors then show the code you wrote.'), h('button', { onclick: newKey }, 'Make an upload key'), wrong)
+    if (!project.upload) return holder.replaceChildren(h('p', {}, 'Let your build upload the source maps of minified JavaScript, or the debug files of an app for iOS, Android or Linux. Errors then show the code you wrote.'), h('button', { onclick: newKey }, 'Make an upload key'), wrong)
     holder.replaceChildren(
       h('p', {}, 'Give the build these. The plugins of the Sentry SDKs for Vite, webpack, Next.js and others read them too.'),
       line(`export SENTRY_URL=${location.origin}\nexport SENTRY_AUTH_TOKEN=${project.upload}\nexport SENTRY_ORG=hematoma SENTRY_PROJECT=${project.id}`),
-      h('p', {}, 'Without a plugin, run this after each build and before you deploy its files:'),
+      h('p', {}, 'Without a plugin, run this after each build and before you release it. For JavaScript:'),
       line('npx @sentry/cli sourcemaps inject dist\nnpx @sentry/cli sourcemaps upload dist'),
+      h('p', {}, 'For dSYMs and other debug files, and for what R8 renamed on Android:'),
+      line('npx @sentry/cli debug-files upload PATH\nnpx @sentry/cli upload-proguard --uuid UUID mapping.txt'),
       uploads.length ? h('ul', { class: 'uploads' }, uploads.map(uploadRow)) : h('p', { class: 'soft small' }, 'Nothing was uploaded yet.'),
       removal('Replace the key', 'Builds with the old key can’t upload any more.', () => newKey({ target: {} })), wrong)
   }
-  return h('details', { class: 'frame', ontoggle: (event) => event.target.open && run(draw) }, h('summary', {}, 'Source maps'), holder)
+  return h('details', { class: 'frame', ontoggle: (event) => event.target.open && run(draw) }, h('summary', {}, 'Source maps and debug files'), holder)
 }
 
 function repository(project) {
