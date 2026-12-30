@@ -171,7 +171,7 @@ fn java(class: str, name: str, line: u64) -> str needs { sql.Db } fails { sql.Er
 test "short names of an Android app become the real ones" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         begin()?
-        add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(MAPPING))?, 1_000)?
+        let _ = add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(MAPPING))?, 1_000)?
         for (class, name, line, real) in [
             ("a.b", "a", 2u64, "com.shop.Cart total Cart.kt:21"),
             ("a.b", "a", 4, "com.shop.Price of Price.java:7 < com.shop.Cart total Cart.kt:24"),
@@ -197,13 +197,13 @@ test "a class is found in every block of names" {
         begin()?
         let lines: Vec<str> = []
         for n in 0u64..3_000 { lines.push("com.shop.Class$n -> x${n * 7 % 3_000}:\n    1:1:void run():$n:$n -> a") }
-        add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(std.text.join(lines, "\n")))?, 1_000)?
+        let _ = add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(std.text.join(lines, "\n")))?, 1_000)?
         assert sql"SELECT COUNT(*) FROM map_blocks".scalar<i64>()? >= 5
         for n in 1u64..3_000 { std.test.assert_eq_str("class $n", java("x${n * 7 % 3_000}", "a", 1)?, "com.shop.Class$n run Class$n.java:$n") }
     }
 }
 
-fn add_names(mapping: str) needs { sql.Db } fails { sql.Error, BadUpload } { add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(mapping))?, 1_000)? }
+fn add_names(mapping: str) needs { sql.Db } fails { sql.Error, BadUpload } { let _ = add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(mapping))?, 1_000)? }
 
 /// What becomes of these exceptions of an Android app, and what was looked up for them.
 fn android(exceptions: str, images: u64 = 1, purpose: MapUse = .Group) -> (str, Spent) needs { sql.Db } fails { sql.Error, Damaged, std.Malformed } {
@@ -395,5 +395,53 @@ test "a small file can't ask for much more than its size" {
         for _ in 0u64..3_000 { units.push_bytes(unit_of(entries_of("/", 0))) }
         std.test.assert_eq_str("units", note_of(elf([(".debug_abbrev", shapes), (".debug_info", units), (".debug_line", program_of([], "a.c", 500_000))]))?, "")
         assert sql"SELECT SUM(length(body)) FROM map_blocks".scalar<i64>()? < 10_000
+    }
+}
+
+test "a frame with very many fields is said once, however many functions it becomes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let _ = add_native(unpacked(APPLE)?)?
+        let fields: Vec<str> = []
+        for n in 0u64..20_000 { fields.push("\"f$n\":1") }
+        let sent = "{\"exception\":{\"values\":[{\"type\":\"SIGFPE\",\"stacktrace\":{\"frames\":[{\"instruction_addr\":\"0x104a00314\",\"package\":\"/app/Shop\",\"in_app\":true,\"function\":\"${"x".repeat(100_000)}\",${std.text.join(fields, ",")}}]}}]},\"debug_meta\":{\"images\":[{\"type\":\"macho\",\"debug_id\":\"$NATIVE_ID\",\"image_addr\":\"0x104a00000\",\"image_size\":16384}]}}"
+        let places = Places.new()
+        let .Some(better) = make_readable(mut places, 1, std.bytes.of_str(sent), 5_000)? else { fail Damaged {} }
+        let got = std.text.from_utf8(better.body)?
+        assert got.contains("shop::Cart::total") && got.contains("shop::price")
+        assert got.split("\"f7\":1").len() == 2 && got.split("0x104a00314").len() == 3
+        assert got.len() < sent.len()
+        // A mapping or a source map with the same id says nothing about an address, and the other way round.
+        add_names("com.shop.Cart -> a.b:\n")?
+        assert make_readable(mut places, 1, std.bytes.of_str(sent), 5_000)?.is_none()
+        assert android("{\"type\":\"b\",\"module\":\"a\"}")?.0.contains("com.shop")
+    }
+}
+
+test "fields without bytes and rows are counted too" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let shapes = std.bytes.Bytes.new()
+        shapes.push_bytes([1, 0x11, 1, 0, 0, 2, 0x34, 0])
+        for _ in 0u64..100_000 { shapes.push_bytes([0x3f, 0x19]) }
+        shapes.push_bytes([0, 0, 0])
+        let entries: Vec<u8> = [1]
+        for _ in 0u64..10_000 { entries.push(2) }
+        std.test.assert_eq_str("flags", note_of(elf([(".debug_abbrev", std.bytes.Bytes.into_vec(move shapes)), (".debug_info", unit_of(entries))]))?, TOO_MUCH.why)
+        std.test.assert_eq_str("rows", note_of(elf([(".debug_abbrev", std.slice.to_vec(std.bytes.of_str(SHAPES))), (".debug_info", unit_of(entries_of("/", 0))), (".debug_line", program_of([], "a.c", 7_500_000))]))?, TOO_MUCH.why)
+    }
+}
+
+test "a class that is far too big is cut, and the build hears of it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let lines: Vec<str> = ["com.shop.Huge -> h:"]
+        for n in 1u64..60_000 { lines.push("    $n:$n:void run(java.lang.String,int,java.lang.String,java.lang.Object,boolean):$n:$n -> a") }
+        lines.push("com.shop.Cart -> i:")
+        lines.push("    1:1:void run():7:7 -> a")
+        let note = add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(std.text.join(lines, "\n")))?, 1_000)?
+        std.test.assert_eq_str("said", note, "The class h is bigger than 4 MiB, so its last methods keep their short names")
+        std.test.assert_eq_str("the first", java("h", "a", 9)?, "com.shop.Huge run Huge.java:9")
+        std.test.assert_eq_str("the next class", java("i", "a", 1)?, "com.shop.Cart run Cart.java:7")
     }
 }

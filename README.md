@@ -185,7 +185,7 @@ npx @sentry/cli debug-files upload PATH                    # dSYMs, and .so file
 npx @sentry/cli upload-proguard --uuid UUID mapping.txt    # what R8 renamed in an Android app
 ```
 
-The Gradle plugin of the Sentry SDK and the build step of the one for React Native do this by themselves. Files are matched by the id of the build, so upload those of the very build that you release, and before you release it. Reading one takes about twice its size in memory. [More about it](https://hematoma.parbez.me/docs/native-crashes/)
+The Gradle plugin of the Sentry SDK and the build step of the one for React Native do this by themselves. Files are matched by the id of the build, so upload those of the very build that you release, and before you release it. Reading one takes about twice its size in memory, and a mapping about three times. [More about it](https://hematoma.parbez.me/docs/native-crashes/)
 
 ## Agents
 

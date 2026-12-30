@@ -71,7 +71,7 @@ pub fn add_map(project: i64, debug: Vec<u8>, file: str, json: [u8], now: i64) ->
     }
     store_texts(group, mut texts)?
     sql.tx_write { mut tx: sql.Tx =>
-        let (id, before) = begin_map(tx, project, debug, file, now)?
+        let (id, before) = begin_map(tx, project, debug, .Script, file, now)?
         for block in map.blocks { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${block.at.to_i64()}, ${block.body})")? }
         for i in 0..map.sources.len() { let _ = tx.exec(sql"INSERT INTO map_sources(map, source, name, text) VALUES($id, ${i.to_i64()}, ${map.sources[i]}, ${texts[i]})")? }
         // Only now, because the new one has most of them.
@@ -81,11 +81,11 @@ pub fn add_map(project: i64, debug: Vec<u8>, file: str, json: [u8], now: i64) ->
 }
 
 /// The same build again takes the place of the one before, because this time it may have the texts. Returns the texts of that.
-fn begin_map(tx: sql.Tx, project: i64, debug: Vec<u8>, file: str, now: i64) -> (i64, Vec<Id>) needs { sql.Db } fails { sql.Error } {
+fn begin_map(tx: sql.Tx, project: i64, debug: Vec<u8>, kind: ImageKind, file: str, now: i64) -> (i64, Vec<Id>) needs { sql.Db } fails { sql.Error } {
     let old = tx.query_opt<MapRow>(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug")?
     let before: Vec<Id> = if old is .Some(row) { delete_map(tx, row.id)? } else { [] }
     let used = if old is .Some(row) { row.used } else { Option<i64>.None }
-    let id = tx.scalar<i64>(sql"INSERT INTO maps(project, debug, file, added, used) VALUES($project, $debug, ${short(file)}, $now, $used) RETURNING id")?
+    let id = tx.scalar<i64>(sql"INSERT INTO maps(project, debug, kind, file, added, used) VALUES($project, $debug, ${kind.number()}, ${short(file)}, $now, $used) RETURNING id")?
     (id, before)
 }
 
@@ -219,6 +219,15 @@ enum ImageKind {
     Classes
 }
 
+/// As it is in the database.
+fn ImageKind.number(k: ImageKind) -> i64 {
+    match k {
+        .Script => 0,
+        .Native => 1,
+        .Classes => 2,
+    }
+}
+
 /// Something that the SDK says was loaded, and its map once it was looked for.
 struct Image {
     kind: ImageKind
@@ -346,7 +355,7 @@ fn field_place(object: std.json.Cursor, key: str) -> Option<(u64, u64)> {
 fn Image.map_id(mut image: Image, project: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     if image.map.is_none() {
         let debug = image.debug.clone()
-        image.map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug".query_opt<MapRow>()?)
+        image.map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug AND kind = ${image.kind.number()}".query_opt<MapRow>()?)
     }
     if image.map is .Some(.Some(row)) { .Some(row.id) } else { .None }
 }
@@ -387,11 +396,12 @@ fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut 
     let .Some(spot) = spot_of(frame, project, mut images, last)? else { return .None }
     let written = places.look(project, spot, now, purpose, mut shown)?
     if written.is_empty() { return .None }
+    let sent = Sent.of(frame)
     let out = std.bytes.Bytes.new()
     for i in 0..written.len() {
         if i > 0 { out.push_byte(',') }
-        // What the frame has besides, such as its variables, is said once.
-        out.push_bytes(write_frame(frame, written[i], if i + 1 == written.len() { std.u64.MAX } else { 1_000 }))
+        let last = i + 1 == written.len()
+        out.push_bytes(sent.write(written[i], if last { .Some(frame) } else { .None }))
     }
     .Some(out)
 }
@@ -602,23 +612,43 @@ fn function_of(tx: sql.Tx, text: i64, at: u64) -> str needs { sql.Db } fails { s
     function_at(std.json.decode_bytes<Vec<Stretch>>(all) ?? fail Damaged {}, at)
 }
 
-/// Fields of the frame that are longer than `most` are left out.
-fn write_frame(frame: std.json.Cursor, written: Written, most: u64) -> std.bytes.Bytes {
+/// What every frame gets that is made of one. An error can have a frame with very many fields at a place where very
+/// many functions were copied into each other, so these are read once.
+struct Sent {
+    file: str
+    function: str
+    module: str
+    in_app: bool
+    /// Where it is in native code: names and values.
+    place: Vec<(str, str)>
+}
+
+fn Sent.of(frame: std.json.Cursor) -> Sent {
+    let place: Vec<(str, str)> = []
+    for key in ["instruction_addr", "package", "image_addr"] {
+        let value = short(text(frame, key))
+        if !value.is_empty() { place.push((key.clone(), value)) }
+    }
+    Sent { file: short(text(frame, "filename")), function: short(text(frame, "function")), module: short(text(frame, "module")), in_app: frame.bool_or("in_app", true) ?? true, place }
+}
+
+/// What the frame has besides, such as its variables, goes only to one of them.
+fn Sent.write(s: Sent, written: Written, frame: Option<std.json.Cursor>) -> std.bytes.Bytes {
     let w = std.json.Writer.new()
     w.begin_object()
-    let file = or(written.file, text(frame, "filename"))
+    let file = or(written.file, s.file)
     if !file.is_empty() { w.field_str("filename", file) }
     // The line of the minified code says nothing about the file.
     if written.line > 0 { w.field_u64("lineno", written.line) }
     if written.column > 0 { w.field_u64("colno", written.column) }
-    w.field_bool("in_app", (frame.bool_or("in_app", true) ?? true) && !is_foreign(written.file))
+    w.field_bool("in_app", s.in_app && !is_foreign(written.file))
     // Without the text there is no better name than the one of the minified code.
-    let function = if written.function is .Some(name) { name.clone() } else { text(frame, "function") }
+    let function = if written.function is .Some(name) { name.clone() } else { s.function.clone() }
     if !function.is_empty() { w.field_str("function", function) }
-    let module = or(written.module, if address_in(text(frame, "instruction_addr")) > 0 { text(frame, "module") } else { "" })
+    let module = or(written.module, if s.place.len() > 0 { s.module.clone() } else { "" })
     if !module.is_empty() { w.field_str("module", module) }
     if !written.context.is_empty() { copy_fields(mut w, std.json.Cursor.new(std.bytes.of_str(written.context)), "") }
-    copy_fields(mut w, frame, REPLACED, most)
+    if frame is .Some(all) { copy_fields(mut w, all, REPLACED) } else { for (key, value) in s.place { w.field_str(key, value) } }
     w.end_object()
     w.finish_bytes()
 }
@@ -668,11 +698,10 @@ fn context_of(tx: sql.Tx, text: i64, line: u64) -> str needs { sql.Db } fails { 
 const REPLACED: str = "filename abs_path module function lineno colno in_app pre_context context_line post_context"
 
 /// All fields of an object but these, such as the variables of a frame.
-fn copy_fields(mut w: std.json.Writer, object: std.json.Cursor, without: str, most: u64 = std.u64.MAX) {
+fn copy_fields(mut w: std.json.Writer, object: std.json.Cursor, without: str) {
     let all = object
     while (all.next_field() ?? .None) is .Some(field) {
         let key = field.key_str() ?? continue
-        let value = field.value.raw() ?? continue
-        if !is_one_of(key, without) && value.len() <= most { w.field_raw(key, std.text.from_utf8_lossy(value)) ?? () }
+        if !is_one_of(key, without) { w.field_raw(key, std.text.from_utf8_lossy(field.value.raw() ?? continue)) ?? () }
     }
 }

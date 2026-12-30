@@ -27,14 +27,14 @@ fn add_symbols(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
         let d = read_dwarf(object, mut info, mut lines, stops)?
         damaged = d.damaged
         split = d.split
-        d.write(mut blocks, mut covered)?
+        d.write(mut blocks, mut covered, stops)?
     }
     write_named(object, object.functions(mut info)?, object_names(object, mut info)?, covered, mut blocks)
     // Libraries often come with only what it takes to unwind them.
     if blocks.is_empty() && damaged > 0 { fail BadUpload { why: "$damaged parts of its debug information could not be read" } }
     if blocks.is_empty() { return (false, "It was left out: it has neither lines nor names of functions") }
     sql.tx_write { mut tx: sql.Tx =>
-        let (id, before) = begin_map(tx, project, debug, name, now)?
+        let (id, before) = begin_map(tx, project, debug, .Native, name, now)?
         for block in blocks { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${block.at.to_i64()}, ${block.body})")? }
         for text in before { remove_unused_text(tx, text.id)? }
     }?
@@ -98,17 +98,26 @@ fn Sheet.end(mut s: Sheet, after: u64, mut blocks: Vec<Block>) {
 }
 
 /// Writes all functions in the order of their addresses.
-fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>) fails { BadUpload } {
+fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>, stops: () -> bool) fails { BadUpload, Stopped } {
     // If one ends where the next begins, the end comes first.
     std.slice.sort_by(mut d.rows) { x, y => if x.at != y.at { std.Ord.cmp(x.at, y.at) } else { std.Ord.cmp(y.file == NOWHERE, x.file == NOWHERE) } }
     std.slice.sort_by(mut d.code) { x, y => if x.from != y.from { std.Ord.cmp(x.from, y.from) } else { std.Ord.cmp(y.to, x.to) } }
     let sheet = Sheet.new()
+    // The numbers of the names in this block. A function that is copied is often copied many times.
+    let names: Map<u32, i64> = Map.new()
     let row: u64 = 0
     for f in d.code {
         // The linker folds functions that are the same into one, which then has several names.
         if f.from < sheet.at || (covered.len() > 0 && f.from < covered[covered.len() - 1].to) { continue }
-        if sheet.count == 0 { sheet.at = 0 }
-        sheet.begin(f.from, f.to, d.name_of(f.name))
+        if sheet.count == 0 {
+            if stops() { fail Stopped {} }
+            sheet.at = 0
+            names.clear()
+        }
+        let cost: u64 = 0
+        sheet.begin(f.from, f.to, d.name_of(f.name, mut cost))
+        d.works(cost)?
+        cost = 0
         covered.push(Span { from: f.from, to: f.to })
         while row < d.rows.len() && d.rows[row].at <= f.from { row += 1 }
         // The one that began before it still counts.
@@ -136,12 +145,18 @@ fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>) fai
             if c.from < f.to && c.to > f.from { copies.push(Copied { from: std.num.max(c.from, f.from), to: std.num.min(c.to, f.to), ..c }) }
         }
         put_number(mut sheet.body, copies.len().to_i64())
-        d.works(copies.len() * 100)?
+        d.works(copies.len() * 32)?
         for c in copies {
             sheet.put(c.from - f.from)
             sheet.put(c.to - c.from)
             sheet.put(c.depth)
-            let name = sheet.number(d.name_of(c.name))
+            let name = names.get_cloned(c.name) ?? -1
+            if name < 0 {
+                name = sheet.number(d.name_of(c.name, mut cost))
+                names.insert(c.name, name)
+                d.works(cost)?
+                cost = 0
+            }
             let file = sheet.number(d.file_name(c.file))
             put_number(mut sheet.body, name)
             put_number(mut sheet.body, file)
@@ -183,8 +198,8 @@ fn write_named(o: ObjectFile, all: [Symbol], names: [u8], covered: [Span], mut b
 
 // Names
 
-/// "shop::Cart::total" for C++ and Rust, "Cart.total" for Swift.
-fn Dwarf.name_of(d: Dwarf, at: u32) -> str {
+/// "shop::Cart::total" for C++ and Rust, "Cart.total" for Swift. Adds how many bytes were read and written for it.
+fn Dwarf.name_of(d: Dwarf, at: u32, mut cost: u64) -> str {
     let link: u32 = 0
     let next = at
     // One that was copied points to where it is described, and that to where it is declared.
@@ -194,23 +209,28 @@ fn Dwarf.name_of(d: Dwarf, at: u32) -> str {
         let n = d.named[found]
         if link == 0 { link = n.link }
         let name = d.text_of(n.name)
+        cost += name.len() + 32
         if !name.is_empty() {
             // Objective-C has the class in the name.
             if name.starts_with("-[") || name.starts_with("+[") { return short(name) }
-            return short(d.with_scope(name, n.scope, if is_swift(d.text_of(link)) { "." } else { "::" }))
+            return short(d.with_scope(name, n.scope, if is_swift(d.text_of(link)) { "." } else { "::" }, mut cost))
         }
         next = n.more
     }
-    if link == 0 { "" } else { short(readable_symbol(d.text_of(link))) }
+    if link == 0 { return "" }
+    let symbol = d.text_of(link)
+    cost += symbol.len() * 2
+    short(readable_symbol(symbol))
 }
 
-fn Dwarf.with_scope(d: Dwarf, name: str, scope: u32, mark: str) -> str {
+fn Dwarf.with_scope(d: Dwarf, name: str, scope: u32, mark: str, mut cost: u64) -> str {
     let all = name.clone()
     let at = scope
     for _ in 0..16u64 {
         if at == NOWHERE || all.len() > LONGEST_SYMBOL { break }
         let s = d.scopes[at.to_u64()]
         let outer = d.text_of(s.name)
+        cost += outer.len() + all.len() + 32
         if !outer.is_empty() { all = "$outer$mark$all" }
         at = s.outer
     }

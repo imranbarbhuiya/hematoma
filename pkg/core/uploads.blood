@@ -159,8 +159,7 @@ fn read_file(upload: Upload, debug: Vec<u8>, now: i64, stops: () -> bool) -> (i6
         if left_out(mut file)? is .Some(why) { return (DONE, 0, why) }
     }
     if is_mapping(upload.name) {
-        add_mapping(upload.project, debug, "mapping.txt", upload.chunks, now)?
-        return (DONE, 1, "")
+        return (DONE, 1, add_mapping(upload.project, debug, "mapping.txt", upload.chunks, now)?)
     }
     let (useful, note) = add_symbols(upload.project, debug, upload.name, upload.chunks, now, stops)?
     (DONE, if useful { 1 } else { 0 }, note)
