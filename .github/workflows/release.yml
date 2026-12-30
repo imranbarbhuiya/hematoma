@@ -31,6 +31,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -yqq musl-dev clang-20 lld-20
           echo 'BLOOD_CC=/usr/bin/clang-20' >> "$GITHUB_ENV"
       - run: mkdir -p dist/${{ matrix.name }} && node build.mjs ${{ matrix.target && format('--target {0}', matrix.target) }} -o dist/${{ matrix.name }}/hematoma
+      - run: node build/check.mjs dist/${{ matrix.name }}/hematoma --report-size ${{ matrix.target && format('--target {0}', matrix.target) }}
       - if: runner.os == 'macOS'
         run: vtool -show-build dist/${{ matrix.name }}/hematoma | grep 'minos 15.0'
       - run: file dist/*/hematoma && ls -l dist/*/hematoma && dist/${{ matrix.name }}/hematoma --version

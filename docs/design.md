@@ -19,7 +19,7 @@ To update that list, build with `blood build apps/hematoma --release --symbols -
 
 At link time the build checks that each name in `build/hot.txt` matched a definition, including those in cached objects. Names with the `darwin:` prefix apply only to macOS. The Clang version, the profile and the scripts that transform or link the code determine the compiler cache key.
 
-The release build checks the Blood version.
+The release build checks the Blood version. CI runs `node build/check.mjs ./hematoma` to enforce the size limit and verify that a crash still reports the function, file and line. A release prints the size and limit and still runs the crash check.
 
 The dashboard, the guide and the list of tools are Brotli streams inside the program. The server unpacks them once before it starts the workers, using the decoder it already needs for incoming envelopes. All workers share the same text. A command that only talks to a server never unpacks it.
 
