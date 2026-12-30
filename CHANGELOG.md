@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- **Source maps of up to 128 MB,** twice as much as before. Big React Native apps need it. Reading one takes about two and a half times its size in memory, and no longer four.
+
 ## 0.4.1
 
 - **Smaller.** The unpacked program is 5.8 to 6.6 MB, including the dashboard. [Build it](README.md#build-it) to measure it.

@@ -239,7 +239,7 @@ function status() {
     backingUp = 0
   }
   return {
-    version: '0.4.1', started: STARTED, database: { size: 48_234_496, free: 91_268_055_040 }, errors: { saved: errors.length, counted: 0, refused: 0 }, warnings: [],
+    version: '0.4.2', started: STARTED, database: { size: 48_234_496, free: 91_268_055_040 }, errors: { saved: errors.length, counted: 0, refused: 0 }, warnings: [],
     backups: { on: true, to: ['folder'], keep: 7, running: backingUp > 0, last: backups },
   }
 }
@@ -263,7 +263,7 @@ const invitation = (person) => {
 }
 
 const ROUTES = {
-  'GET me': () => ok({ owner: true, password: true, version: '0.4.1', id: ME.id, name: ME.name, agent: false, all: true }),
+  'GET me': () => ok({ owner: true, password: true, version: '0.4.2', id: ME.id, name: ME.name, agent: false, all: true }),
   'GET projects': () => ok(byName(projects)),
   'POST projects': (_, body) => {
     const known = projects.find((project) => project.name === body.name)

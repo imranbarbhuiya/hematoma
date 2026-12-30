@@ -45,7 +45,7 @@ const USAGE: str = """
     alert       Sends new issues to a webhook of Slack, Discord or anything else.
     """
 
-const VERSION: str = "0.4.1"
+const VERSION: str = "0.4.2"
 
 /// Each worker has its own connection to read with.
 const READERS: u64 = 4
