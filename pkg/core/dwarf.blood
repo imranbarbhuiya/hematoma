@@ -1,0 +1,681 @@
+namespace hematoma.core
+
+// DWARF is what compilers write about native code: which function each address is in, which functions were copied into
+// it, and which line it comes from. All of a file is read once, unit by unit, and what counts is kept as a few flat
+// lists. Versions 2 to 5 are read, in their 32-bit form, which is the only one that compilers write by default.
+
+/// No function, file or place.
+const NOWHERE: u32 = 0xffff_ffff
+
+/// Where a name is: which text in the upper two bits, and where in it below. 0 is no name. There can be millions.
+const IN_STR: u32 = 1 << 30
+const IN_LINE_STR: u32 = 2 << 30
+const IN_OWN: u32 = 3 << 30
+const LAST_NAME: u64 = (1 << 30) - 1
+
+/// The parts of the file that all units share.
+struct Shared {
+    abbrev: Vec<u8>
+    str: Vec<u8>
+    line_str: Vec<u8>
+    str_offs: Vec<u8>
+    addr: Vec<u8>
+    rnglists: Vec<u8>
+    ranges: Vec<u8>
+}
+
+/// A function that is named somewhere. `at` is its place in the file, which others use to point to it.
+@derive(Copy)
+struct NativeName {
+    at: u32
+    scope: u32
+    name: u32
+    link: u32
+    /// Another one that says more, or 0.
+    more: u32
+}
+
+/// A type or a namespace that functions are in.
+@derive(Copy)
+struct Scope {
+    outer: u32
+    name: u32
+}
+
+/// The addresses of a function. If it is in several parts, each has one of these.
+@derive(Copy)
+struct Code {
+    from: u32
+    to: u32
+    /// `NativeName.at`.
+    name: u32
+    /// Those of `copies` that can be in it.
+    first: u32
+    last: u32
+}
+
+/// A function that the compiler copied into another one, and where that called it.
+@derive(Copy)
+struct Copied {
+    from: u32
+    to: u32
+    name: u32
+    depth: u32
+    file: u32
+    line: u32
+}
+
+/// From here on it is this line. Line 0 is code that the compiler made up.
+@derive(Copy)
+struct Row {
+    at: u32
+    file: u32
+    line: u32
+}
+
+struct Dwarf {
+    base: u64
+    shared: Shared
+    /// Names that are in the middle of the rest.
+    own: std.bytes.Bytes
+    named: Vec<NativeName>
+    scopes: Vec<Scope>
+    code: Vec<Code>
+    copies: Vec<Copied>
+    rows: Vec<Row>
+    files: Vec<str>
+    file_numbers: Map<str, u32>
+    /// Units that could not be read.
+    damaged: u64
+    shapes: Shapes
+}
+
+/// What the entries of a unit look like. Mostly all units share one of these.
+struct Shapes {
+    at: u64
+    /// By their number, the place in `all` and 1 more, or 0.
+    numbers: Vec<u32>
+    all: Vec<Shape>
+    fields: Vec<FieldShape>
+}
+
+@derive(Copy)
+struct Shape {
+    tag: u64
+    parent: bool
+    from: u32
+    to: u32
+}
+
+@derive(Copy)
+struct FieldShape {
+    name: u32
+    form: u32
+    value: u64
+}
+
+struct Unit {
+    at: u64
+    version: u64
+    wide: u64
+    str_base: u64
+    addr_base: u64
+    rnglists_base: u64
+    /// Ranges are counted from here.
+    low: u64
+    /// By the number of a file in this unit, its number in `Dwarf.files`.
+    files: Vec<u32>
+}
+
+/// A field as it is in the file. Form 0 is none.
+@derive(Copy)
+struct Raw {
+    form: u64
+    value: u64
+}
+
+const NONE: Raw = Raw { form: 0, value: 0 }
+
+/// The fields of an entry that count.
+@derive(Copy)
+struct Fields {
+    name: Raw = NONE
+    link: Raw = NONE
+    low: Raw = NONE
+    high: Raw = NONE
+    ranges: Raw = NONE
+    more: Raw = NONE
+    lines: Raw = NONE
+    folder: Raw = NONE
+    str_base: Raw = NONE
+    addr_base: Raw = NONE
+    rnglists_base: Raw = NONE
+    call_file: Raw = NONE
+    call_line: Raw = NONE
+}
+
+/// An entry whose children are being read.
+@derive(Copy)
+struct Nesting {
+    scope: u32
+    /// The first of `Dwarf.code` that is this function, and how many, if it ends with this entry.
+    code: u32
+    parts: u32
+    /// Inside of code, and in how many copied functions.
+    inside: bool
+    depth: u32
+}
+
+/// More is no real app, and it has to fit into the memory.
+const MOST_ROWS: u64 = 24_000_000
+const MOST_NAMED: u64 = 8_000_000
+const MOST_LEVELS: u64 = 1_000
+const MOST_FILES: u64 = 1_000_000
+/// Of one function.
+const MOST_PARTS: u64 = 10_000
+const MOST_SHAPES: u64 = 4_000_000
+
+fn read_dwarf(o: ObjectFile, mut info: Pieces, mut lines: Pieces, stops: () -> bool) -> Dwarf needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+    let shared = Shared { abbrev: o.section(mut info, "debug_abbrev")?, str: o.section(mut info, "debug_str")?, line_str: o.section(mut info, "debug_line_str")?, str_offs: o.section(mut info, "debug_str_offs")?, addr: o.section(mut info, "debug_addr")?, rnglists: o.section(mut info, "debug_rnglists")?, ranges: o.section(mut info, "debug_ranges")? }
+    let d = Dwarf { base: o.base, shared, own: std.bytes.Bytes.new(), named: [], scopes: [], code: [], copies: [], rows: [], files: [], file_numbers: Map.new(), damaged: 0, shapes: Shapes { at: std.u64.MAX, numbers: [], all: [], fields: [] } }
+    let units = o.sections.get_cloned("debug_info") ?? NO_SECTION
+    let programs = o.sections.get_cloned("debug_line") ?? NO_SECTION
+    // Growing to their size would take twice the memory. What isn't used takes none.
+    d.named.reserve(units.size / 48)
+    d.copies.reserve(units.size / 96)
+    d.rows.reserve(programs.size / 12)
+    let at: u64 = 0
+    while at + 4 < units.size && at < NOWHERE.to_u64() {
+        if stops() { fail Stopped {} }
+        let size = std.bytes.load_u32_le(info.bytes(units.at + at, 4)?, 0).to_u64()
+        // The 64-bit form has a mark here instead of a size.
+        if size == 0 || !inside(at + 4, size, units.size) {
+            d.damaged += 1
+            break
+        }
+        let unit = info.bytes(units.at + at, size + 4)?
+        try { d.read_unit(unit, at, mut lines, programs)? } catch {
+            Cut {} => { d.damaged += 1 },
+            _ => ?
+        }
+        if d.rows.len() > MOST_ROWS || d.copies.len() > MOST_ROWS || d.named.len() > MOST_NAMED || d.files.len() > MOST_FILES { fail BadUpload { why: "It has too much code" } }
+        at += size + 4
+    }
+    d
+}
+
+@overflow(wrap)
+fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: Section) needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+    let i: u64 = 4
+    let unit = Unit { at, version: number(b, mut i, 2)?, wide: 8, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, files: [] }
+    let shapes: u64 = 0
+    if unit.version == 5 {
+        let kind = number(b, mut i, 1)?
+        unit.wide = number(b, mut i, 1)?
+        shapes = number(b, mut i, 4)?
+        // Units that only describe types have no code. Those that were split have eight bytes more.
+        if kind == 2 || kind == 6 { return }
+        if kind == 4 || kind == 5 { i += 8 }
+    } else {
+        if unit.version < 2 || unit.version > 5 { fail Cut {} }
+        shapes = number(b, mut i, 4)?
+        unit.wide = number(b, mut i, 1)?
+    }
+    if unit.wide != 8 && unit.wide != 4 { fail Cut {} }
+    d.shapes.open(d.shared.abbrev, shapes)?
+    let levels: Vec<Nesting> = []
+    let first = true
+    while i < b.len() {
+        let place = i
+        let n = long_number(b, mut i)?
+        if n == 0 {
+            if levels.is_empty() { continue }
+            let done = levels[levels.len() - 1]
+            levels.truncate(levels.len() - 1)
+            for k in done.code..done.code + done.parts { d.code[k.to_u64()].last = d.copies.len().to_u32() }
+            if levels.is_empty() { return }
+            continue
+        }
+        let shape = d.shapes.find(n)?
+        let fields = d.fields(b, mut i, shape, unit)?
+        let level = if levels.is_empty() { Nesting { scope: NOWHERE, code: 0, parts: 0, inside: false, depth: 0 } } else { levels[levels.len() - 1] }
+        level.parts = 0
+        if first {
+            first = false
+            d.open_unit(mut unit, fields, mut lines, programs)?
+        }
+        match shape.tag {
+            // A namespace, or a type.
+            0x39 | 0x02 | 0x13 | 0x17 | 0x04 | 0x38 => if shape.parent {
+                d.scopes.push(Scope { outer: level.scope, name: d.name_of_field(b, fields.name, unit) })
+                level.scope = (d.scopes.len() - 1).to_u32()
+            },
+            // A function.
+            0x2e => {
+                let here = (at + place).to_u32()
+                d.named.push(NativeName { at: here, scope: level.scope, name: d.name_of_field(b, fields.name, unit), link: d.name_of_field(b, fields.link, unit), more: target_of(fields.more, unit) })
+                level.inside = false
+                level.depth = 0
+                level.code = d.code.len().to_u32()
+                for (from, to) in d.parts_of(fields, unit)? {
+                    d.code.push(Code { from, to, name: here, first: d.copies.len().to_u32(), last: d.copies.len().to_u32() })
+                    if shape.parent { level.parts += 1 }
+                    level.inside = true
+                }
+            },
+            // A copied function.
+            0x1d => if level.inside {
+                level.depth += 1
+                let name = target_of(fields.more, unit)
+                let file = unit.files.get_view(fields.call_file.value) ?? NOWHERE
+                for (from, to) in d.parts_of(fields, unit)? { d.copies.push(Copied { from, to, name, depth: level.depth, file, line: std.num.min(fields.call_line.value, 0x7fff_ffff).to_u32() }) }
+            },
+            _ => {},
+        }
+        if shape.parent {
+            if levels.len() >= MOST_LEVELS { fail Cut {} }
+            levels.push(level)
+        } else if levels.is_empty() { return }
+    }
+}
+
+/// The first entry is about the unit itself.
+fn Dwarf.open_unit(mut d: Dwarf, mut unit: Unit, fields: Fields, mut lines: Pieces, programs: Section) needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+    if fields.str_base.form != 0 { unit.str_base = fields.str_base.value }
+    if fields.addr_base.form != 0 { unit.addr_base = fields.addr_base.value }
+    if fields.rnglists_base.form != 0 { unit.rnglists_base = fields.rnglists_base.value }
+    unit.low = d.address_of(fields.low, unit) ?? 0
+    if fields.lines.form == 0 { return }
+    let folder = d.text_of(d.name_of_field([], fields.folder, unit))
+    unit.files = d.read_lines(mut lines, programs, fields.lines.value, folder)?
+}
+
+/// In the file, or 0. A field can point into its own unit or anywhere.
+@overflow(wrap)
+fn target_of(field: Raw, unit: Unit) -> u32 {
+    if field.form == 0 { return 0 }
+    let at = if field.form == 0x10 { field.value } else { unit.at + field.value }
+    if at < NOWHERE.to_u64() { at.to_u32() } else { 0 }
+}
+
+@overflow(wrap)
+fn Shapes.open(mut s: Shapes, b: [u8], at: u64) fails { Cut } {
+    if s.at == at { return }
+    s.at = std.u64.MAX
+    s.numbers.clear()
+    s.all.clear()
+    s.fields.clear()
+    let i = at
+    loop {
+        let n = long_number(b, mut i)?
+        if n == 0 { break }
+        if n > MOST_SHAPES { fail Cut {} }
+        let tag = long_number(b, mut i)?
+        let parent = number(b, mut i, 1)? != 0
+        let from = s.fields.len().to_u32()
+        loop {
+            let name = long_number(b, mut i)?
+            let form = long_number(b, mut i)?
+            let value = if form == 0x21 { long_signed(b, mut i)?.to_u64() } else { 0 }
+            if name == 0 && form == 0 { break }
+            s.fields.push(FieldShape { name: std.num.min(name, 0xffff).to_u32(), form: std.num.min(form, 0xffff).to_u32(), value })
+        }
+        while s.numbers.len() <= n { s.numbers.push(0) }
+        s.all.push(Shape { tag, parent, from, to: s.fields.len().to_u32() })
+        s.numbers[n] = s.all.len().to_u32()
+    }
+    s.at = at
+}
+
+fn Shapes.find(s: Shapes, n: u64) -> Shape fails { Cut } {
+    if n >= s.numbers.len() || s.numbers[n] == 0 { fail Cut {} }
+    s.all[s.numbers[n].to_u64() - 1]
+}
+
+fn Dwarf.fields(d: Dwarf, b: [u8], mut i: u64, shape: Shape, unit: Unit) -> Fields fails { Cut } {
+    let f = Fields {}
+    for k in shape.from..shape.to {
+        let field = d.shapes.fields[k.to_u64()]
+        let raw = read_field(b, mut i, field.form.to_u64(), field.value, unit)?
+        match field.name {
+            0x03 => { f.name = raw },
+            0x6e | 0x2007 => { f.link = raw },
+            0x11 => { f.low = raw },
+            0x12 => { f.high = raw },
+            0x55 => { f.ranges = raw },
+            // Where it was copied from, or what it was declared as.
+            0x31 | 0x47 => { f.more = raw },
+            0x10 => { f.lines = raw },
+            0x1b => { f.folder = raw },
+            0x72 => { f.str_base = raw },
+            0x73 => { f.addr_base = raw },
+            0x74 => { f.rnglists_base = raw },
+            0x58 => { f.call_file = raw },
+            0x59 => { f.call_line = raw },
+            _ => {},
+        }
+    }
+    f
+}
+
+/// Reads a field, or goes past it. For a text in the entry itself the value is where it begins.
+@overflow(wrap)
+fn read_field(b: [u8], mut i: u64, form: u64, value: u64, unit: Unit) -> Raw fails { Cut } {
+    let v: u64 = match form {
+        0x01 => number(b, mut i, unit.wide)?,
+        0x0b | 0x0c | 0x11 | 0x25 | 0x29 => number(b, mut i, 1)?,
+        0x05 | 0x12 | 0x26 | 0x2a => number(b, mut i, 2)?,
+        0x27 | 0x2b => number(b, mut i, 3)?,
+        0x06 | 0x0e | 0x13 | 0x17 | 0x1c | 0x1d | 0x1f | 0x28 | 0x2c => number(b, mut i, 4)?,
+        0x07 | 0x14 | 0x20 | 0x24 => number(b, mut i, 8)?,
+        0x10 => number(b, mut i, if unit.version == 2 { unit.wide } else { 4 })?,
+        0x0d => long_signed(b, mut i)?.to_u64(),
+        0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 => long_number(b, mut i)?,
+        0x19 => 1,
+        0x21 => value,
+        0x1e => {
+            i += 16
+            0
+        },
+        0x08 => {
+            let from = i
+            if from >= b.len() { fail Cut {} }
+            i = std.bytes.find_byte(b, from, b.len(), 0) + 1
+            from
+        },
+        // Pieces of code that say where a variable is, and the like.
+        0x03 | 0x04 | 0x09 | 0x0a | 0x18 => {
+            let count = if form == 0x0a { number(b, mut i, 1)? } else if form == 0x03 { number(b, mut i, 2)? } else if form == 0x04 { number(b, mut i, 4)? } else { long_number(b, mut i)? }
+            if !inside(i, count, b.len()) { fail Cut {} }
+            i += count
+            0
+        },
+        // It says itself which form it has.
+        0x16 => {
+            let real = long_number(b, mut i)?
+            if real == 0x16 || real == 0x21 { fail Cut {} }
+            return read_field(b, mut i, real, 0, unit)?
+        },
+        _ => fail Cut {},
+    }
+    Raw { form, value: v }
+}
+
+@overflow(wrap)
+fn Dwarf.name_of_field(mut d: Dwarf, b: [u8], field: Raw, unit: Unit) -> u32 {
+    let (text, at) = match field.form {
+        0x0e => (IN_STR, field.value),
+        0x1f => (IN_LINE_STR, field.value),
+        0x1a | 0x25 | 0x26 | 0x27 | 0x28 => (IN_STR, number_at(d.shared.str_offs, unit.str_base + field.value * 4, 4) ?? return 0),
+        0x08 => {
+            if field.value >= b.len() { return 0 }
+            let at = d.own.len()
+            d.own.push_bytes(b[field.value..std.bytes.find_byte(b, field.value, b.len(), 0)])
+            d.own.push_byte(0)
+            (IN_OWN, at)
+        },
+        _ => return 0,
+    }
+    if at > LAST_NAME { 0 } else { text | at.to_u32() }
+}
+
+fn Dwarf.text_of(d: Dwarf, name: u32) -> str {
+    let at = name.to_u64() & LAST_NAME
+    match name >> 30 {
+        1 => text_from(d.shared.str, at),
+        2 => text_from(d.shared.line_str, at),
+        3 => text_from(d.own.view_of(), at),
+        _ => "",
+    }
+}
+
+@overflow(wrap)
+fn Dwarf.address_of(d: Dwarf, field: Raw, unit: Unit) -> Option<u64> {
+    match field.form {
+        0x01 => .Some(field.value),
+        0x1b | 0x29 | 0x2a | 0x2b | 0x2c => (try number_at(d.shared.addr, unit.addr_base + field.value * unit.wide, unit.wide)).ok(),
+        _ => .None,
+    }
+}
+
+/// The addresses of an entry, counted from the start of the file. Code that the linker left out has none.
+@overflow(wrap)
+fn Dwarf.parts_of(d: Dwarf, f: Fields, unit: Unit) -> Vec<(u32, u32)> fails { Cut } {
+    let out: Vec<(u32, u32)> = []
+    if f.ranges.form != 0 {
+        if unit.version >= 5 { d.read_ranges(f.ranges, unit, mut out)? } else { d.read_old_ranges(f.ranges.value, unit, mut out)? }
+        return out
+    }
+    let low = d.address_of(f.low, unit) ?? return out
+    if f.high.form == 0 { return out }
+    d.add_part(low, d.address_of(f.high, unit) ?? low + f.high.value, mut out)
+    out
+}
+
+@overflow(wrap)
+fn Dwarf.add_part(d: Dwarf, from: u64, to: u64, mut out: Vec<(u32, u32)>) { if from != 0 && from >= d.base && to > from && to - d.base < NOWHERE.to_u64() { out.push(((from - d.base).to_u32(), (to - d.base).to_u32())) } }
+
+@overflow(wrap)
+fn Dwarf.read_ranges(d: Dwarf, field: Raw, unit: Unit, mut out: Vec<(u32, u32)>) fails { Cut } {
+    let b = d.shared.rnglists.view_of()
+    let i = if field.form == 0x23 { unit.rnglists_base + number_at(b, unit.rnglists_base + field.value * 4, 4)? } else { field.value }
+    let low = unit.low
+    let by_number = 0x1bu64
+    for _ in 0..MOST_PARTS {
+        match number(b, mut i, 1)? {
+            0 => return,
+            1 => { low = d.address_of(Raw { form: by_number, value: long_number(b, mut i)? }, unit) ?? fail Cut {} },
+            2 => {
+                let from = d.address_of(Raw { form: by_number, value: long_number(b, mut i)? }, unit) ?? fail Cut {}
+                let to = d.address_of(Raw { form: by_number, value: long_number(b, mut i)? }, unit) ?? fail Cut {}
+                d.add_part(from, to, mut out)
+            },
+            3 => {
+                let from = d.address_of(Raw { form: by_number, value: long_number(b, mut i)? }, unit) ?? fail Cut {}
+                d.add_part(from, from + long_number(b, mut i)?, mut out)
+            },
+            4 => {
+                let from = long_number(b, mut i)?
+                let to = long_number(b, mut i)?
+                if low != 0 { d.add_part(low + from, low + to, mut out) } else { d.add_part(from, to, mut out) }
+            },
+            5 => { low = number(b, mut i, unit.wide)? },
+            6 => {
+                let from = number(b, mut i, unit.wide)?
+                d.add_part(from, number(b, mut i, unit.wide)?, mut out)
+            },
+            7 => {
+                let from = number(b, mut i, unit.wide)?
+                d.add_part(from, from + long_number(b, mut i)?, mut out)
+            },
+            _ => fail Cut {},
+        }
+    }
+}
+
+@overflow(wrap)
+fn Dwarf.read_old_ranges(d: Dwarf, at: u64, unit: Unit, mut out: Vec<(u32, u32)>) fails { Cut } {
+    let i = at
+    let low = unit.low
+    for _ in 0..MOST_PARTS {
+        let from = number(d.shared.ranges, mut i, unit.wide)?
+        let to = number(d.shared.ranges, mut i, unit.wide)?
+        if from == 0 && to == 0 { return }
+        if from == std.u64.MAX || (unit.wide == 4 && from == 0xffff_ffff) { low = to } else { d.add_part(low + from, low + to, mut out) }
+    }
+}
+
+// Lines
+
+/// Longer is no real program, and all of it is in memory.
+const MOST_PROGRAM: u64 = 268_435_456
+
+/// Adds the lines of a unit, and returns its files.
+@overflow(wrap)
+fn Dwarf.read_lines(mut d: Dwarf, mut lines: Pieces, programs: Section, at: u64, folder: str) -> Vec<u32> needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+    if !inside(at, 4, programs.size) { fail Cut {} }
+    let size = std.bytes.load_u32_le(lines.bytes(programs.at + at, 4)?, 0).to_u64()
+    if size > MOST_PROGRAM || !inside(at + 4, size, programs.size) { fail Cut {} }
+    let b = lines.bytes(programs.at + at + 4, size)?
+    let i: u64 = 0
+    let version = number(b, mut i, 2)?
+    if version < 2 || version > 5 { fail Cut {} }
+    let wide: u64 = 8
+    if version == 5 {
+        wide = number(b, mut i, 1)?
+        i += 1
+    }
+    let begin = number(b, mut i, 4)?
+    begin += i
+    let least = number(b, mut i, 1)?
+    if version >= 4 { i += 1 }
+    i += 1
+    let line_base = long_byte(number(b, mut i, 1)?)
+    let line_range = number(b, mut i, 1)?
+    let opcode_base = number(b, mut i, 1)?
+    if line_range == 0 || opcode_base == 0 { fail Cut {} }
+    let lengths = i
+    i += opcode_base - 1
+    let files = if version == 5 { d.new_files(b, mut i, wide, folder)? } else { d.old_files(b, mut i, folder)? }
+    let address: u64 = 0
+    let file: u64 = 1
+    let line: i64 = 1
+    // Whether the code is still there after linking.
+    let kept = false
+    let last = Row { at: NOWHERE, file: NOWHERE, line: 0 }
+    i = begin
+    while i < b.len() {
+        let op = number(b, mut i, 1)?
+        let adds = false
+        if op >= opcode_base {
+            let n = op - opcode_base
+            address += n / line_range * least
+            line += line_base + (n % line_range).to_i64()
+            adds = true
+        } else {
+            match op {
+                0 => {
+                    let length = long_number(b, mut i)?
+                    let next = i + length
+                    if length == 0 || !inside(i, length, b.len()) { fail Cut {} }
+                    match b[i] {
+                        1 => {
+                            if kept { d.add_row(address, NOWHERE, 0, mut last) }
+                            address = 0
+                            file = 1
+                            line = 1
+                            kept = false
+                        },
+                        2 => {
+                            address = number_at(b, i + 1, std.num.min(length - 1, 8))?
+                            kept = address != 0 && address >= d.base && address - d.base < NOWHERE.to_u64()
+                        },
+                        _ => {},
+                    }
+                    i = next
+                },
+                1 => { adds = true },
+                2 => { address += long_number(b, mut i)? * least },
+                3 => { line += long_signed(b, mut i)? },
+                4 => { file = long_number(b, mut i)? },
+                8 => { address += (255 - opcode_base) / line_range * least },
+                9 => { address += number(b, mut i, 2)? },
+                // Columns, and what only matters to a debugger.
+                _ => for _ in 0..number_at(b, lengths + op - 1, 1)? { let _ = long_number(b, mut i)? },
+            }
+        }
+        if adds && kept { d.add_row(address, files.get_view(file) ?? NOWHERE, std.num.clamp(line, 0, 0x7fff_ffff).to_u32(), mut last) }
+    }
+    files
+}
+
+fn long_byte(n: u64) -> i64 { if n < 128 { n.to_i64() } else { n.to_i64() - 256 } }
+
+/// Most rows differ only in their column, and don't count.
+@overflow(wrap)
+fn Dwarf.add_row(mut d: Dwarf, address: u64, file: u32, line: u32, mut last: Row) {
+    if address < d.base || address - d.base >= NOWHERE.to_u64() { return }
+    let row = Row { at: (address - d.base).to_u32(), file, line }
+    if row.file == last.file && row.line == last.line && row.at >= last.at { return }
+    d.rows.push(row)
+    last = row
+}
+
+fn Dwarf.file_number(mut d: Dwarf, path: str) -> u32 {
+    if d.file_numbers.get_view(path) is .Some(n) { return n }
+    let n = d.files.len().to_u32()
+    d.files.push(path.clone())
+    d.file_numbers.insert(path.clone(), n)
+    n
+}
+
+/// Files are counted from 1, and folder 0 is the one it was compiled in.
+@overflow(wrap)
+fn Dwarf.old_files(mut d: Dwarf, b: [u8], mut i: u64, folder: str) -> Vec<u32> fails { Cut } {
+    let folders: Vec<str> = [folder.clone()]
+    loop {
+        let name = text_from(b, i)
+        i = std.bytes.find_byte(b, std.num.min(i, b.len()), b.len(), 0) + 1
+        if i > b.len() { fail Cut {} }
+        if name.is_empty() { break }
+        folders.push(path_in(folder, name))
+    }
+    let files: Vec<u32> = [NOWHERE]
+    loop {
+        let name = text_from(b, i)
+        i = std.bytes.find_byte(b, std.num.min(i, b.len()), b.len(), 0) + 1
+        if i > b.len() { fail Cut {} }
+        if name.is_empty() { return files }
+        let at = long_number(b, mut i)?
+        let _ = long_number(b, mut i)?
+        let _ = long_number(b, mut i)?
+        files.push(d.file_number(shown_path(folder, path_in(folder_of(folders, at), name))))
+        if files.len() > MOST_FILES { fail Cut {} }
+    }
+}
+
+/// Files are counted from 0, and the first folder is the one it was compiled in.
+fn Dwarf.new_files(mut d: Dwarf, b: [u8], mut i: u64, wide: u64, folder: str) -> Vec<u32> fails { Cut } {
+    let folders: Vec<str> = []
+    for (name, _) in d.new_entries(b, mut i, wide)? { folders.push(path_in(folder, name)) }
+    let files: Vec<u32> = []
+    for (name, at) in d.new_entries(b, mut i, wide)? { files.push(d.file_number(shown_path(folder, path_in(folder_of(folders, at), name)))) }
+    files
+}
+
+/// The list says itself what its entries look like: a name, the number of a folder, and more that doesn't count.
+fn Dwarf.new_entries(mut d: Dwarf, b: [u8], mut i: u64, wide: u64) -> Vec<(str, u64)> fails { Cut } {
+    let unit = Unit { at: 0, version: 5, wide, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, files: [] }
+    let shape: Vec<(u64, u64)> = []
+    for _ in 0..number(b, mut i, 1)? {
+        let kind = long_number(b, mut i)?
+        shape.push((kind, long_number(b, mut i)?))
+    }
+    let count = long_number(b, mut i)?
+    // Each takes at least a byte.
+    if count > b.len() || (count > 0 && shape.is_empty()) { fail Cut {} }
+    let out: Vec<(str, u64)> = []
+    for _ in 0..count {
+        let name = ""
+        let folder: u64 = 0
+        for (kind, form) in shape {
+            let raw = read_field(b, mut i, form, 0, unit)?
+            if kind == 1 { name = if raw.form == 0x08 { text_from(b, raw.value) } else { d.text_of(d.name_of_field([], raw, unit)) } }
+            if kind == 2 { folder = raw.value }
+        }
+        out.push((name, folder))
+    }
+    out
+}
+
+fn folder_of(folders: [str], at: u64) -> str { if at < folders.len() { folders[at].clone() } else { "" } }
+
+fn path_in(folder: str, name: str) -> str { if name.starts_with("/") || folder.is_empty() || (name.len() > 1 && std.bytes.of_str(name)[1] == ':') { name.clone() } else if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+/// Without the folder that the build was in, which is another one on every computer.
+fn shown_path(folder: str, path: str) -> str {
+    let shown = if !folder.is_empty() && path.starts_with("$folder/") { path[folder.len() + 1..].clone() } else { path.clone() }
+    // Swift and others name a file that isn't there for code that they made up.
+    if shown.contains("<compiler-generated>") { return "" }
+    short(shown)
+}

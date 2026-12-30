@@ -196,21 +196,26 @@ test "a function is found in every block of names" {
     }
 }
 
+fn seek(mut places: Places, project: i64, column: u64, now: i64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    let shown: Vec<Spot> = []
+    places.look(project, .Script { map: 1, line: 0, column }, now, .Group, mut shown)?
+}
+
 test "made-up places can't take all the time, nor anything from other projects" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         begin()?
         let _ = upload(DEBUG_ID)?
         let places = Places.new()
-        assert places.find(2, 1, 0, 0, 1_000)?.is_some()
-        for n in 0..MOST_LOOKUPS { assert places.find(1, 1, 0, n, 1_000)?.is_some() }
-        assert places.find(1, 1, 0, 90_000, 1_999)?.is_none()
+        assert seek(mut places, 2, 0, 1_000)?.len() == 1
+        for n in 0..MOST_LOOKUPS { assert seek(mut places, 1, n, 1_000)?.len() == 1 }
+        assert seek(mut places, 1, 90_000, 1_999)?.is_empty()
         // One that is known still works, and so do the other project and the next second.
-        assert places.find(1, 1, 0, 5, 1_999)?.is_some()
-        assert places.find(2, 1, 0, 1, 1_999)?.is_some()
-        assert places.find(1, 1, 0, 90_000, 2_000)?.is_some()
+        assert seek(mut places, 1, 5, 1_999)?.len() == 1
+        assert seek(mut places, 2, 1, 1_999)?.len() == 1
+        assert seek(mut places, 1, 90_000, 2_000)?.len() == 1
         // Far more than is remembered. The other project's are not what is forgotten.
         for n in 0..8_000u64 {
-            let _ = places.find(1, 1, 0, 100_000 + n, 3_000 + n.to_i64() * 5)?
+            let _ = seek(mut places, 1, 100_000 + n, 3_000 + n.to_i64() * 5)?
             assert places.size <= MAX_PLACES
         }
         let theirs = places.shelves.remove(2i64) ?? Shelf { known: Map.new(), size: 0 }
@@ -307,8 +312,8 @@ test "the right block is read for the places at its ends" {
         let _ = upload(DEBUG_ID, "{\"sources\":[\"a.js\"],\"mappings\":\"$many\"}")?
         for i in [0u64, 4_095, 4_096, 8_191, 8_192, 9_999] {
             for right in 0u64..2 {
-                let .Some(written) = look_up(1, 0, i * 2 + right)? else { fail Damaged {} }
-                assert written.line == i
+                let written = look_up(.Script { map: 1, line: 0, column: i * 2 + right })?
+                assert written.len() == 1 && written[0].line == i + 1
             }
         }
     }

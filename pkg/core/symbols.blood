@@ -1,0 +1,402 @@
+namespace hematoma.core
+
+// Turns the addresses in a crash of native code back into functions and lines. What a compiler wrote about them is read
+// once, when it is uploaded. It is kept in blocks of a few functions each, in the same table as the blocks of source
+// maps, so that looking up an address unpacks one block.
+
+/// Functions in one block.
+const FUNCTIONS: u64 = 64
+/// Blocks of functions that have a name but no lines come after all others.
+const ONLY_NAMED: u64 = 1 << 33
+const MAX_SYMBOLS: u64 = 16_777_216
+
+/// Returns what is not as good as it could be, or "".
+fn add_symbols(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i64, stops: () -> bool) -> str needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+    let info = open_pieces(project, hashes)?
+    // The two parts that are read side by side are far apart, and each has a piece of its own in memory.
+    let lines = open_pieces(project, hashes)?
+    let object = open_object(mut info)?
+    let any_lines = object.sections.get_view("debug_info").is_some()
+    // An app and what the compiler wrote about it have the same id, and both can be uploaded.
+    if !any_lines && sql"SELECT 1 FROM maps m JOIN map_blocks b ON b.map = m.id WHERE m.project = $project AND m.debug = $debug AND b.at < ${ONLY_NAMED.to_i64()} LIMIT 1".scalar_opt<i64>()?.is_some() { return "" }
+    let blocks: Vec<Block> = []
+    let covered: Vec<Span> = []
+    let damaged: u64 = 0
+    if any_lines {
+        let d = read_dwarf(object, mut info, mut lines, stops)?
+        damaged = d.damaged
+        d.write(mut blocks, mut covered)
+    }
+    write_named(object, object.functions(mut info)?, object_names(object, mut info)?, covered, mut blocks)
+    if blocks.is_empty() { fail BadUpload { why: "It has no names of functions" } }
+    sql.tx_write { mut tx: sql.Tx =>
+        let (id, before) = begin_map(tx, project, debug, name, now)?
+        for block in blocks { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${block.at.to_i64()}, ${block.body})")? }
+        for text in before { remove_unused_text(tx, text.id)? }
+    }?
+    if damaged > 0 { "$damaged parts of its debug information could not be read" } else if any_lines { "" } else { "It has no debug information, so its errors show functions but no lines" }
+}
+
+fn object_names(o: ObjectFile, mut file: Pieces) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } { file.bytes(o.names.at, o.names.size)? }
+
+/// Addresses that a function has.
+@derive(Copy)
+struct Span {
+    from: u32
+    to: u32
+}
+
+/// A block that is being written. The texts it uses come first, and the rest has their numbers.
+struct Sheet {
+    first: u64
+    count: u64
+    /// The end of the function before.
+    at: u32
+    texts: Vec<str>
+    numbers: Map<str, u64>
+    body: std.bytes.Bytes
+}
+
+fn Sheet.new() -> Sheet { Sheet { first: 0, count: 0, at: 0, texts: [], numbers: Map.new(), body: std.bytes.Bytes.new() } }
+
+fn Sheet.number(mut s: Sheet, text: str) -> i64 {
+    if s.numbers.get_view(text) is .Some(n) { return n.to_i64() }
+    let n = s.texts.len()
+    s.texts.push(text.clone())
+    s.numbers.insert(text.clone(), n)
+    n.to_i64()
+}
+
+/// The first of what `Sheet.put` writes for a function. What follows are the lines, and what was copied into it.
+fn Sheet.begin(mut s: Sheet, from: u32, to: u32, name: str) {
+    if s.count == 0 { s.first = from.to_u64() }
+    s.count += 1
+    s.put(from - s.at)
+    s.put(to - from)
+    let n = s.number(name)
+    put_number(mut s.body, n)
+    s.at = to
+}
+
+fn Sheet.put(mut s: Sheet, n: u32) { put_number(mut s.body, n.to_i64()) }
+
+fn Sheet.end(mut s: Sheet, after: u64, mut blocks: Vec<Block>) {
+    if s.count == 0 { return }
+    let out = std.bytes.Bytes.new()
+    put_number(mut out, s.texts.len().to_i64())
+    for text in s.texts {
+        put_number(mut out, text.len().to_i64())
+        out.push_str(text)
+    }
+    out.push_bytes(s.body)
+    blocks.push(Block { at: s.first + after, body: std.compress.zstd.compress(out) })
+    s = Sheet.new()
+}
+
+/// Writes all functions in the order of their addresses.
+fn Dwarf.write(mut d: Dwarf, mut blocks: Vec<Block>, mut covered: Vec<Span>) {
+    // If one ends where the next begins, the end comes first.
+    std.slice.sort_by(mut d.rows) { x, y => if x.at != y.at { std.Ord.cmp(x.at, y.at) } else { std.Ord.cmp(y.file == NOWHERE, x.file == NOWHERE) } }
+    std.slice.sort_by(mut d.code) { x, y => if x.from != y.from { std.Ord.cmp(x.from, y.from) } else { std.Ord.cmp(y.to, x.to) } }
+    let sheet = Sheet.new()
+    let row: u64 = 0
+    for f in d.code {
+        // The linker folds functions that are the same into one, which then has several names.
+        if f.from < sheet.at || (covered.len() > 0 && f.from < covered[covered.len() - 1].to) { continue }
+        if sheet.count == 0 { sheet.at = 0 }
+        sheet.begin(f.from, f.to, d.name_of(f.name))
+        covered.push(Span { from: f.from, to: f.to })
+        while row < d.rows.len() && d.rows[row].at <= f.from { row += 1 }
+        // The one that began before it still counts.
+        let first = if row > 0 { row - 1 } else { 0 }
+        let end = first
+        while end < d.rows.len() && d.rows[end].at < f.to { end += 1 }
+        put_number(mut sheet.body, (end - first).to_i64())
+        let at = f.from
+        let line: i64 = 0
+        for i in first..end {
+            let r = d.rows[i]
+            let from = std.num.max(r.at, f.from)
+            sheet.put(from - at)
+            let file = sheet.number(d.file_name(r.file))
+            put_number(mut sheet.body, file)
+            put_number(mut sheet.body, r.line.to_i64() - line)
+            at = from
+            line = r.line.to_i64()
+        }
+        let copies: Vec<Copied> = []
+        for i in f.first..f.last {
+            let c = d.copies[i.to_u64()]
+            if c.from < f.to && c.to > f.from { copies.push(Copied { from: std.num.max(c.from, f.from), to: std.num.min(c.to, f.to), ..c }) }
+        }
+        put_number(mut sheet.body, copies.len().to_i64())
+        for c in copies {
+            sheet.put(c.from - f.from)
+            sheet.put(c.to - c.from)
+            sheet.put(c.depth)
+            let name = sheet.number(d.name_of(c.name))
+            let file = sheet.number(d.file_name(c.file))
+            put_number(mut sheet.body, name)
+            put_number(mut sheet.body, file)
+            sheet.put(c.line)
+        }
+        if sheet.count == FUNCTIONS { sheet.end(0, mut blocks) }
+    }
+    sheet.end(0, mut blocks)
+}
+
+fn Dwarf.file_name(d: Dwarf, n: u32) -> str { if n.to_u64() < d.files.len() { d.files[n.to_u64()].clone() } else { "" } }
+
+/// Functions of libraries that came without debug information, between those that are `covered`.
+fn write_named(o: ObjectFile, all: [Symbol], names: [u8], covered: [Span], mut blocks: Vec<Block>) {
+    let sheet = Sheet.new()
+    let next: u64 = 0
+    for i in 0..all.len() {
+        let from = all[i].from
+        // Several names for one place are the same function.
+        if i > 0 && all[i - 1].from == from { continue }
+        while next < covered.len() && covered[next].to <= from { next += 1 }
+        if next < covered.len() && covered[next].from <= from { continue }
+        let k = i + 1
+        while k < all.len() && all[k].from == from { k += 1 }
+        let to = if k < all.len() { all[k].from } else { from + std.num.min(NOWHERE - 1 - from, 4_096) }
+        if all[i].size > 0 { to = std.num.min(to, from + std.num.min(all[i].size, NOWHERE - from)) }
+        if next < covered.len() { to = std.num.min(to, covered[next].from) }
+        if to <= from { continue }
+        if sheet.count == 0 { sheet.at = 0 }
+        let name = text_from(names, all[i].name.to_u64())
+        // Mach-O puts an underscore before every name.
+        sheet.begin(from, to, readable_symbol(if !o.elf && name.starts_with("_") { name[1..].clone() } else { name }))
+        sheet.put(0)
+        sheet.put(0)
+        if sheet.count == FUNCTIONS { sheet.end(ONLY_NAMED, mut blocks) }
+    }
+    sheet.end(ONLY_NAMED, mut blocks)
+}
+
+// Names
+
+/// "shop::Cart::total" for C++ and Rust, "Cart.total" for Swift.
+fn Dwarf.name_of(d: Dwarf, at: u32) -> str {
+    let link: u32 = 0
+    let next = at
+    // One that was copied points to where it is described, and that to where it is declared.
+    for _ in 0..8u64 {
+        if next == 0 { break }
+        let found = std.slice.binary_search_by(d.named) { n => std.Ord.cmp(n.at, next) } ?? break
+        let n = d.named[found]
+        if link == 0 { link = n.link }
+        let name = d.text_of(n.name)
+        if !name.is_empty() {
+            // Objective-C has the class in the name.
+            if name.starts_with("-[") || name.starts_with("+[") { return short(name) }
+            return short(d.with_scope(name, n.scope, if is_swift(d.text_of(link)) { "." } else { "::" }))
+        }
+        next = n.more
+    }
+    if link == 0 { "" } else { short(readable_symbol(d.text_of(link))) }
+}
+
+fn Dwarf.with_scope(d: Dwarf, name: str, scope: u32, mark: str) -> str {
+    let all = name.clone()
+    let at = scope
+    for _ in 0..16u64 {
+        if at == NOWHERE { break }
+        let s = d.scopes[at.to_u64()]
+        let outer = d.text_of(s.name)
+        if !outer.is_empty() { all = "$outer$mark$all" }
+        at = s.outer
+    }
+    all
+}
+
+fn is_swift(link: str) -> bool { link.starts_with("$$s") || link.starts_with("$$S") || link.starts_with("_$$s") }
+
+/// The names in a mangled one, if they are easy to take out. Otherwise it stays as it is, and tools for it understand it.
+fn readable_symbol(symbol: str) -> str {
+    let found = if is_swift(symbol) { swift_names(symbol) } else if symbol.starts_with("_ZN") { cpp_names(symbol) } else { "" }
+    if found.is_empty() { short(symbol) } else { short(found) }
+}
+
+/// `_ZN4shop4Cart5totalEv` is `shop::Cart::total`. With templates in it, it takes far more than this.
+fn cpp_names(symbol: str) -> str {
+    let b = std.bytes.of_str(symbol)
+    let i: u64 = 3
+    while i < b.len() && (b[i] == 'K' || b[i] == 'V' || b[i] == 'r' || b[i] == 'R' || b[i] == 'O') { i += 1 }
+    let names: Vec<str> = []
+    if i + 1 < b.len() && b[i] == 'S' && b[i + 1] == 't' {
+        names.push("std")
+        i += 2
+    }
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        let count = small_number(b, mut i)
+        if count == 0 || !inside(i, count, b.len()) { return "" }
+        let name = std.text.from_utf8_lossy(b[i..i + count])
+        i += count
+        // Rust ends with a hash.
+        if name.len() == 17 && name.starts_with("h") && i < b.len() && b[i] == 'E' { break }
+        names.push(if name.starts_with("_GLOBAL__N_") { "(anonymous namespace)" } else { name })
+    }
+    if names.is_empty() || i >= b.len() { return "" }
+    if i + 1 < b.len() && (b[i] == 'C' || b[i] == 'D') {
+        let class = names[names.len() - 1].clone()
+        names.push(if b[i] == 'C' { class } else { "~$class" })
+        i += 2
+    }
+    if i >= b.len() || b[i] != 'E' { return "" }
+    std.text.join(names, "::")
+}
+
+fn small_number(b: [u8], mut i: u64) -> u64 {
+    let n: u64 = 0
+    while i < b.len() && n < 100_000 && std.text.is_ascii_digit(b[i]) {
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
+/// `$s4shop4CartV5totalSiyF` is `Cart.total`. The module is left out.
+fn swift_names(symbol: str) -> str {
+    let b = std.bytes.of_str(symbol)
+    let i: u64 = if symbol.starts_with("_") { 3 } else { 2 }
+    let names: Vec<str> = []
+    let words: Vec<str> = []
+    // The module of the standard library.
+    if i < b.len() && b[i] == 's' {
+        names.push("Swift")
+        i += 1
+    } else if i + 1 < b.len() && b[i] == 'S' {
+        // Types that nearly every program has are one letter.
+        let type_name = match b[i + 1] { 'a' => "Array", 'D' => "Dictionary", 'h' => "Set", 'S' => "String", 'i' => "Int", 'q' => "Optional", _ => return "" }
+        names.push("Swift")
+        names.push(type_name)
+        i += 2
+    }
+    while i < b.len() {
+        if std.text.is_ascii_digit(b[i]) {
+            let name = swift_name(b, mut i, mut words)
+            if name.is_empty() { return "" }
+            names.push(name)
+            continue
+        }
+        // A class, an enum, a structure or a protocol, and an extension of one.
+        if names.len() >= 2 && (b[i] == 'C' || b[i] == 'O' || b[i] == 'V' || b[i] == 'P' || b[i] == 'E') { i += 1 } else { break }
+    }
+    if names.len() < 2 { return "" }
+    let all = names[1].clone()
+    for i in 2..names.len() { all = "$all.${names[i]}" }
+    if symbol.contains("U_") || symbol.contains("U0_") || symbol.contains("U1_") { "closure in $all" } else { all }
+}
+
+/// A name can take words of the names before it instead of repeating them: a letter is a word, and the last one a capital.
+fn swift_name(b: [u8], mut i: u64, mut words: Vec<str>) -> str {
+    let name = ""
+    let shortened = b[i] == '0'
+    if shortened { i += 1 }
+    loop {
+        while shortened && i < b.len() && std.text.is_ascii_alpha(b[i]) {
+            let last = std.text.is_ascii_upper(b[i])
+            let n = (b[i] - (if last { 'A' } else { 'a' })).to_u64()
+            i += 1
+            if n >= words.len() { return "" }
+            name.push(words[n])
+            if last { shortened = false }
+        }
+        if i < b.len() && b[i] == '0' {
+            i += 1
+            break
+        }
+        let count = small_number(b, mut i)
+        if count == 0 || !inside(i, count, b.len()) { return "" }
+        let part = b[i..i + count]
+        i += count
+        add_words(part, mut words)
+        name.push(std.text.from_utf8_lossy(part))
+        if !shortened { break }
+    }
+    name
+}
+
+fn add_words(name: [u8], mut words: Vec<str>) {
+    let from: Option<u64> = .None
+    for i in 0..name.len() + 1 {
+        let ends = i == name.len() || name[i] == '_' || (i > 0 && std.text.is_ascii_upper(name[i]) && !std.text.is_ascii_upper(name[i - 1]))
+        if from is .Some(start) && ends {
+            if i - start >= 2 && words.len() < 26 { words.push(std.text.from_utf8_lossy(name[start..i])) }
+            from = .None
+        }
+        if from.is_none() && i < name.len() && name[i] != '_' && !std.text.is_ascii_digit(name[i]) { from = .Some(i) }
+    }
+}
+
+// Looking one up
+
+/// The functions an address is in: the one that was called first comes first, and after it those copied into it.
+fn find_symbols(tx: sql.Tx, map: i64, at: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    if at >= NOWHERE.to_u64() { return [] }
+    for after in [0u64, ONLY_NAMED] {
+        let place = (at + after).to_i64()
+        if tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at <= $place AND at >= ${after.to_i64()} ORDER BY at DESC LIMIT 1")? is .Some(block) {
+            let found = symbols_at(std.compress.zstd.decompress(block.body, MAX_SYMBOLS) ?? fail Damaged {}, at.to_u32())?
+            if !found.is_empty() { return found }
+        }
+    }
+    []
+}
+
+fn symbols_at(b: [u8], at: u32) -> Vec<Written> fails { Damaged } {
+    let i: u64 = 0
+    let texts: Vec<str> = []
+    for _ in 0..take_number(b, mut i)? {
+        let count = take_number(b, mut i)?.to_u64()
+        if !inside(i, count, b.len()) { fail Damaged {} }
+        texts.push(std.text.from_utf8_lossy(b[i..i + count]))
+        i += count
+    }
+    let from: i64 = 0
+    let place = at.to_i64()
+    while i < b.len() {
+        from += take_number(b, mut i)?
+        let to = from + take_number(b, mut i)?
+        let here = place >= from && place < to
+        let out: Vec<Written> = [Written { file: "", line: 0, column: 0, function: .Some(text_number(texts, take_number(b, mut i)?)?), context: "", module: "" }]
+        let row = from
+        let line: i64 = 0
+        let file = ""
+        let last: i64 = 0
+        for _ in 0..take_number(b, mut i)? {
+            row += take_number(b, mut i)?
+            let name = take_number(b, mut i)?
+            line += take_number(b, mut i)?
+            if here && row <= place {
+                file = text_number(texts, name)?
+                last = line
+            }
+        }
+        // They are in the order they were copied: what is inside of another one comes after it.
+        for _ in 0..take_number(b, mut i)? {
+            let start = from + take_number(b, mut i)?
+            let end = start + take_number(b, mut i)?
+            let depth = take_number(b, mut i)?
+            let name = take_number(b, mut i)?
+            let caller = take_number(b, mut i)?
+            let called = take_number(b, mut i)?
+            if !here || place < start || place >= end || depth != out.len().to_i64() { continue }
+            let before = out.len() - 1
+            out[before].file = text_number(texts, caller)?
+            out[before].line = called.to_u64()
+            out.push(Written { file: "", line: 0, column: 0, function: .Some(text_number(texts, name)?), context: "", module: "" })
+        }
+        if here {
+            let innermost = out.len() - 1
+            out[innermost].file = file
+            out[innermost].line = last.to_u64()
+            return out
+        }
+        from = to
+    }
+    []
+}
+
+fn text_number(texts: [str], n: i64) -> str fails { Damaged } { if n >= 0 && n.to_u64() < texts.len() { texts[n.to_u64()].clone() } else { fail Damaged {} } }

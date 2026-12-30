@@ -1,6 +1,7 @@
 namespace hematoma.app
 
-// The part of Sentry's API that `sentry-cli` and the plugins of bundlers use to upload source maps. The key says
+// The part of Sentry's API that `sentry-cli` and the plugins of bundlers use to upload source maps, and what compilers
+// write about native code. The key says
 // which project it is, so the names of the organization and the project in a request don't matter.
 
 /// A piece, and the lines around it in the form.
@@ -35,7 +36,7 @@ struct Assembled {
     detail: Option<str>
 }
 
-fn assembled(state: str, missing: Vec<str> = [], detail: Option<str> = .None) -> http.Response { http.Response.json(200, Assembled { state: state.clone(), missingChunks: missing.clone(), detail: detail.clone() }) }
+fn assembled(state: str, missing: Vec<str> = [], detail: Option<str> = .None) -> Assembled { Assembled { state: state.clone(), missingChunks: missing.clone(), detail: detail.clone() } }
 
 fn upload_maps(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let .Some(project) = hematoma.core.project_of_upload_key(bearer(req) ?? "")? else { return .Reply(refused(401, "The key for uploading source maps is missing or wrong")) }
@@ -59,9 +60,10 @@ fn upload_maps(route: u32, req: http.Request) -> Next needs { sql.Db, std.sys.Cl
             hashAlgorithm: "sha1",
             compression: ["gzip"],
             // Version 2 of `sentry-cli`, which the plugins use, uploads bundles only to a server that takes the first too.
-            accept: ["release_files", "artifact_bundles", "artifact_bundles_v2"],
+            accept: ["release_files", "artifact_bundles", "artifact_bundles_v2", "debug_files", "proguard"],
         })),
         CHUNK => take_chunk(project, req),
+        ASSEMBLE_FILES => assemble_files(project, req)?,
         _ => assemble(project, req)?,
     }
 }
@@ -97,29 +99,74 @@ fn file_in_form(form: [u8], content_type: str) -> Option<(u64, u64, str)> {
     .Some((from, to, if head.contains("name=\"file_gzip\"") { "file_gzip" } else { "file" }))
 }
 
+/// A bundle of source maps.
 fn assemble(project: i64, req: http.Request) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let root = std.json.Cursor.new(req.body_bytes())
-    let hash = std.enc.hex_decode_vec(root.str_or("checksum", "") ?? "") ?? []
+    let wanted = Wanted { new: [], told: [] }
+    let answer = try { wanted.ask(project, root, root.str_or("checksum", "") ?? "", .None, "")? } catch { BadAsk { why } => return .Reply(refused(400, why)), _ => ? }
+    wanted.next(project, http.Response.json(200, answer))
+}
+
+/// Files with debug information, by their SHA-1. `sentry-cli` asks for all of them at once.
+fn assemble_files(project: i64, req: http.Request) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let all = std.json.Cursor.new(req.body_bytes())
+    let wanted = Wanted { new: [], told: [] }
+    let answers: Map<str, Assembled> = Map.new()
+    while (all.next_field() ?? .None) is .Some(field) {
+        let checksum = field.key_str() ?? continue
+        let name = field.value.str_or("name", "") ?? ""
+        let id = if hematoma.core.is_mapping(name) { name.replace("/proguard/", "").replace("proguard/", "").replace(".txt", "") } else { field.value.str_or("debug_id", "") ?? "" }
+        let .Some(debug) = hematoma.core.uuid_of(id) else {
+            answers.insert(checksum, assembled("error", [], .Some("It has no debug id")))
+            continue
+        }
+        let answer = try { wanted.ask(project, field.value, checksum, .Some(debug), name)? } catch { BadAsk { why } => return .Reply(refused(400, why)), _ => ? }
+        answers.insert(checksum, answer)
+        if answers.len() > MOST_FILES { return .Reply(refused(400, "One request can be about at most $MOST_FILES files")) }
+    }
+    wanted.next(project, http.Response.json(200, answers))
+}
+
+const MOST_FILES: u64 = 1_000
+
+struct BadAsk { why: str }
+
+/// What a request changes.
+struct Wanted {
+    new: Vec<hematoma.core.NewUpload>
+    told: Vec<Vec<u8>>
+}
+
+fn Wanted.next(a: Wanted, project: i64, answer: http.Response) -> Next { if a.new.is_empty() && a.told.is_empty() { .Reply(answer.clone()) } else { .Change(.BeginUploads { project, new: a.new.clone(), told: a.told.clone(), answer: answer.clone() }) } }
+
+fn Wanted.ask(mut a: Wanted, project: i64, about: std.json.Cursor, checksum: str, debug: Option<Vec<u8>>, name: str) -> Assembled needs { sql.Db, std.sys.Clock } fails { sql.Error, BadAsk } {
+    let hash = std.enc.hex_decode_vec(checksum) ?? []
     let chunks: Vec<Vec<u8>> = []
-    if (root.opt_field("chunks") ?? .None) is .Some(found) {
+    if (about.opt_field("chunks") ?? .None) is .Some(found) {
         let all = found
         while (all.next_elem() ?? .None) is .Some(chunk) {
-            let name = std.enc.hex_decode_vec(chunk.as_str() ?? "") ?? []
-            if name.len() != SHA1 || chunks.len() >= hematoma.core.MOST_CHUNKS { return .Reply(refused(400, "An upload can have at most ${hematoma.core.MOST_CHUNKS} pieces, each named by its SHA-1")) }
-            chunks.push(name)
+            let part = std.enc.hex_decode_vec(chunk.as_str() ?? "") ?? []
+            if part.len() != SHA1 || chunks.len() >= hematoma.core.MOST_CHUNKS { fail BadAsk { why: "An upload can have at most ${hematoma.core.MOST_CHUNKS} pieces, each named by its SHA-1" } }
+            chunks.push(part)
         }
     }
-    if hash.len() != SHA1 || chunks.is_empty() { return .Reply(refused(400, "The checksum or the list of pieces is missing")) }
+    if hash.len() != SHA1 || chunks.is_empty() { fail BadAsk { why: "The checksum or the list of pieces is missing" } }
     match hematoma.core.upload_status(project, hash, chunks, now_ms())? {
         .Missing(missing) => {
             let names: Vec<str> = []
             for chunk in missing { names.push(std.enc.hex_str(chunk)) }
-            .Reply(assembled("not_found", names))
+            assembled("not_found", names)
         },
-        .Reading => .Reply(assembled("assembling")),
-        .Done => .Reply(assembled("ok")),
-        .Failed(why) => .Change(.TellFailure { project, hash, why }),
-        .Complete => .Change(.BeginUpload { project, hash, chunks }),
+        .Reading => assembled("assembling"),
+        .Done => assembled("ok"),
+        .Failed(why) => {
+            a.told.push(hash)
+            assembled("error", [], .Some(why))
+        },
+        .Complete => {
+            a.new.push(hematoma.core.NewUpload { hash, chunks, debug: debug.clone(), name: name.clone() })
+            assembled("created")
+        },
     }
 }
 

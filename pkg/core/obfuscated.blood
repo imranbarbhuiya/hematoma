@@ -1,0 +1,197 @@
+namespace hematoma.core
+
+// R8 and ProGuard give the classes and methods of an Android app short names, and write down which is which. That text
+// is kept as it is, sorted by the short names and without the fields, so that a crash needs a small part of it.
+
+/// Of the text, before a new block begins.
+const CLASSES: u64 = 32_768
+/// Where the list of the first class of each block is.
+const DIRECTORY: i64 = 0
+const MAX_CLASSES: u64 = 67_108_864
+
+@derive(Copy)
+struct ClassPart {
+    from: u64
+    to: u64
+}
+
+fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i64) needs { sql.Db } fails { sql.Error, BadUpload } {
+    let file = open_pieces(project, hashes)?
+    if file.size > MAX_MAP { fail BadUpload { why: "It is bigger than ${MAX_MAP / 1_048_576} MiB" } }
+    let all = file.bytes(0, file.size)?
+    let classes: Vec<(str, ClassPart)> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        if all[at] != ' ' && all[at] != '#' {
+            if classes.len() > 0 {
+                let last = classes.len() - 1
+                classes[last].1.to = at
+            }
+            if class_names(std.text.from_utf8_lossy(all[at..end])) is .Some((_, given)) { classes.push((given, ClassPart { from: at, to: all.len() })) }
+        }
+        at = end + 1
+    }
+    if classes.is_empty() { fail BadUpload { why: "It names no classes" } }
+    std.slice.sort_by(mut classes) { x, y => std.Ord.cmp(x.0, y.0) }
+    let blocks: Vec<Vec<u8>> = []
+    let first: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    for (given, part) in classes {
+        if out.len() >= CLASSES {
+            blocks.push(std.compress.zstd.compress(out))
+            out.truncate(0)
+        }
+        if out.is_empty() { first.push(given.clone()) }
+        let i = part.from
+        while i < part.to {
+            let end = std.bytes.find_byte(all, i, part.to, '\n')
+            let line = all[i..end]
+            // Methods have parentheses. Of the notes only the name of the file counts.
+            if all[i] != ' ' && all[i] != '#' || (all[i] == ' ' && std.bytes.find_byte(line, 0, line.len(), '(') < line.len()) || std.bytes.find(line, 0, line.len(), "\"sourceFile\"") < line.len() {
+                out.push_bytes(line)
+                out.push_byte('\n')
+            }
+            i = end + 1
+        }
+    }
+    blocks.push(std.compress.zstd.compress(out))
+    sql.tx_write { mut tx: sql.Tx =>
+        let (id, before) = begin_map(tx, project, debug, name, now)?
+        let list = std.compress.zstd.compress(std.bytes.of_str(std.text.join(first, "\n")))
+        let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, $DIRECTORY, $list)")?
+        for i in 0..blocks.len() { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${i.to_i64() + 1}, ${blocks[i]})")? }
+        for text in before { remove_unused_text(tx, text.id)? }
+    }?
+}
+
+/// "com.shop.Cart -> a.b:" has the real name and the short one.
+fn class_names(line: str) -> Option<(str, str)> {
+    let row = line.trim_end()
+    let at = row.find(" -> ") ?? return .None
+    if !row.ends_with(":") || at + 5 > row.len() { return .None }
+    .Some((row[..at].clone(), row[at + 4..row.len() - 1].clone()))
+}
+
+/// The lines about a class, with its name in the first.
+fn class_text(tx: sql.Tx, map: i64, given: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Damaged } {
+    let .Some(list) = tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at = $DIRECTORY")? else { return [] }
+    let number: i64 = 0
+    for first in std.text.from_utf8_lossy(std.compress.zstd.decompress(list.body, MAX_CLASSES) ?? fail Damaged {}).lines() {
+        if std.Ord.cmp(first.clone(), given) is .Greater { break }
+        number += 1
+    }
+    let .Some(block) = tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at = $number AND at > $DIRECTORY")? else { return [] }
+    let out: Vec<str> = []
+    for line in std.text.from_utf8_lossy(std.compress.zstd.decompress(block.body, MAX_CLASSES) ?? fail Damaged {}).lines() {
+        let begins = !line.starts_with(" ") && !line.starts_with("#")
+        if begins && !out.is_empty() { break }
+        if begins && line.ends_with(" -> $given:") || !out.is_empty() { out.push(line.clone()) }
+    }
+    out
+}
+
+/// The real name of a class, or "".
+fn find_class(tx: sql.Tx, map: i64, given: str) -> str needs { sql.Db } fails { sql.Error, Damaged } {
+    let lines = class_text(tx, map, given)?
+    if lines.is_empty() { return "" }
+    if class_names(lines[0]) is .Some((real, _)) { real } else { "" }
+}
+
+/// A line of a method: "    1:3:int total(int):10:12 -> a". The first two are lines of the app, and the last two of the source.
+struct Method {
+    from: u64
+    to: u64
+    /// Of another class if it was copied from there.
+    class: str
+    name: str
+    first: u64
+    last: u64
+    given: str
+}
+
+fn method_in(line: str) -> Option<Method> {
+    let row = line.trim().clone()
+    let arrow = row.find(" -> ") ?? return .None
+    let m = Method { from: 0, to: 0, class: "", name: "", first: 0, last: 0, given: row[arrow + 4..].clone() }
+    let rest = row[..arrow].clone()
+    let numbers: Vec<u64> = []
+    while numbers.len() < 2 {
+        let colon = rest.find(":") ?? break
+        numbers.push(std.num.parse_u64(rest[..colon]) ?? break)
+        rest = rest[colon + 1..].clone()
+    }
+    if numbers.len() == 2 {
+        m.from = numbers[0]
+        m.to = numbers[1]
+    }
+    let open = rest.find("(") ?? return .None
+    let close = rest.find(")") ?? return .None
+    let space = rest.find(" ") ?? return .None
+    if space > open || close < open { return .None }
+    let name = rest[space + 1..open].clone()
+    if last_dot(name) is .Some(dot) {
+        m.class = name[..dot].clone()
+        name = name[dot + 1..].clone()
+    }
+    m.name = name
+    let ends: Vec<u64> = []
+    let after_it = rest[close + 1..].clone()
+    for part in after_it.split(":") { if !part.is_empty() { ends.push(std.num.parse_u64(part) ?? continue) } }
+    if ends.len() > 0 {
+        m.first = ends[0]
+        m.last = ends[ends.len() - 1]
+    }
+    .Some(m)
+}
+
+/// What a method with a short name is. If others were copied into it at this line, the first is the one that was called first.
+fn find_methods(tx: sql.Tx, map: i64, given_class: str, given: str, line: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    let lines = class_text(tx, map, given_class)?
+    if lines.is_empty() { return [] }
+    let .Some((class, _)) = class_names(lines[0]) else { return [] }
+    let file = ""
+    let exact: Vec<Method> = []
+    let any: Vec<Method> = []
+    for i in 1..lines.len() {
+        if lines[i].starts_with("#") {
+            if lines[i].contains("\"sourceFile\"") { file = text(std.json.Cursor.new(std.bytes.of_str(lines[i][1..].trim())), "fileName") }
+            continue
+        }
+        let .Some(m) = method_in(lines[i]) else { continue }
+        if m.given != given { continue }
+        if m.to > 0 && line >= m.from && line <= m.to {
+            // Another range that has the line is another method with the same short name.
+            if exact.is_empty() || (exact[0].from == m.from && exact[0].to == m.to) { exact.push(m) }
+        } else if m.to == 0 || line == 0 { any.push(m) }
+    }
+    let real: Vec<Method> = if !exact.is_empty() { exact } else {
+        // Without a line it is only known if there is one.
+        let name = if any.is_empty() { "" } else { any[0].name.clone() }
+        let same = true
+        for m in any { if m.name != name { same = false } }
+        if any.is_empty() || !same { [Method { from: 0, to: 0, class: "", name: given.clone(), first: 0, last: 0, given: "" }] } else {
+            any.truncate(1)
+            any
+        }
+    }
+    let out: Vec<Written> = []
+    for i in 0..real.len() {
+        let m = real[real.len() - 1 - i]
+        let at = if m.first == 0 { line } else if m.last > m.first { std.num.min(m.first + (line - std.num.min(line, m.from)), m.last) } else { m.first }
+        let own = m.class.is_empty() || m.class == class
+        let module = if own { class.clone() } else { m.class.clone() }
+        out.push(Written { file: if own && !file.is_empty() { file.clone() } else { file_of_class(module) }, line: at, column: 0, function: .Some(m.name.clone()), context: "", module })
+    }
+    out
+}
+
+fn last_dot(name: str) -> Option<u64> { (try name.rfind(".")).ok() }
+
+/// Java wants the file to have the name of the class, and Kotlin makes a class of the name of a file.
+fn file_of_class(class: str) -> str {
+    let name = if last_dot(class) is .Some(dot) { class[dot + 1..].clone() } else { class.clone() }
+    let inner = name.find("$$") ?? 0
+    if inner > 0 { name = name[..inner].clone() }
+    if name.ends_with("Kt") && name.len() > 2 { "${name[..name.len() - 2]}.kt" } else { "$name.java" }
+}
