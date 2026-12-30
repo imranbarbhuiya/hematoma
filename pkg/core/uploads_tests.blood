@@ -13,17 +13,17 @@ fn piece(n: u64, project: i64 = 1) -> bool needs { sql.Db } fails { sql.Error } 
 fn ask_for(name: u64, pieces: Vec<u64>) needs { sql.Db } fails { sql.Error } {
     let hashes: Vec<Vec<u8>> = []
     for n in pieces { hashes.push(hash_of(n)) }
-    let _ = sql.tx_write { mut tx: sql.Tx => begin_upload(tx, 1, hash_of(name), hashes, 0)? }?
+    let _ = sql.tx_write { mut tx: sql.Tx => begin_upload(tx, 1, NewUpload { hash: hash_of(name), chunks: hashes }, 0)? }?
 }
 
 test "pieces that nobody asks for are limited" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         begin()?
         for n in 0..MOST_WAITING.to_u64() { assert piece(n)? }
-        assert !piece(1_000)?
+        assert !piece(10_000)?
         // One that is here already needs no room.
         assert piece(5)?
-        assert piece(1_000, 2)?
+        assert piece(10_000, 2)?
     }
 }
 

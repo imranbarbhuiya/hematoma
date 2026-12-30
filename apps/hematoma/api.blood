@@ -69,6 +69,7 @@ const STATUS: u32 = 65
 const BACK_UP: u32 = 66
 const METRICS: u32 = 67
 const PEOPLE: u32 = 68
+const ASSEMBLE_FILES: u32 = 70
 
 const DAY_MS: i64 = 24 * 3_600_000
 
@@ -94,6 +95,8 @@ pub layer Routes(wires: view Wires): http.Exchange {
         b.add_with_plan(.Get, "$sentry/chunk-upload/", UPLOAD_OPTIONS, small)?
         b.add_with_plan(.Post, "$sentry/chunk-upload/", CHUNK, http.BodyPlan.Worker { max_bytes: .Some(MAX_FORM) })?
         b.add_with_plan(.Post, "$sentry/artifactbundle/assemble/", ASSEMBLE, small)?
+        // The names of all pieces of all files are in one request.
+        b.add_with_plan(.Post, "/api/0/projects/{organization}/{project}/files/difs/assemble/", ASSEMBLE_FILES, large)?
         b.add_with_plan(.Post, "$sentry/releases/", RELEASE, large)?
         b.add_with_plan(.Put, "$sentry/releases/{release}/", RELEASE + 100, large)?
         b.add_with_plan(.Post, "/v1/projects/{id}/upload-key", ADD_UPLOAD_KEY, small)?
@@ -197,7 +200,7 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
     match route {
         ENVELOPE | STORE | REPORT => take_errors(mut places, mut last, wires, route, req)?,
         PREFLIGHT => .Reply(http.Response.no_content()),
-        ORGANIZATION | RELEASE | UPLOAD_OPTIONS | CHUNK | ASSEMBLE => upload_maps(route, req)?,
+        ORGANIZATION | RELEASE | UPLOAD_OPTIONS | CHUNK | ASSEMBLE | ASSEMBLE_FILES => upload_maps(route, req)?,
         PAGE => .Reply(asset(wires.assets.page, "text/html; charset=utf-8")),
         SCRIPT => .Reply(asset(wires.assets.script, "text/javascript; charset=utf-8")),
         STYLE => .Reply(asset(wires.assets.style, "text/css; charset=utf-8")),

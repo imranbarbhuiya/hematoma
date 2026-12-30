@@ -25,8 +25,8 @@ enum Change {
     Connect { code: str, name: str, token: str, address: str }
     DeleteAgent(i64)
     AddChunk { project: i64, hash: Vec<u8>, body: Vec<u8> }
-    BeginUpload { project: i64, hash: Vec<u8>, chunks: Vec<Vec<u8>> }
-    TellFailure { project: i64, hash: Vec<u8>, why: str }
+    /// What is there to be read, and the failures that the build is told about now.
+    BeginUploads { project: i64, new: Vec<hematoma.core.NewUpload>, told: Vec<Vec<u8>>, answer: http.Response }
     Hide { project: i64, names: Vec<str>, usual: bool }
     /// `token` is None to keep the one there is.
     SetGithub { project: i64, token: Option<str>, sync: bool }
@@ -418,14 +418,13 @@ fn perform(mut writer: hematoma.core.Writer, wires: Wires, tx: sql.Tx, act: Act,
             http.Response.json(if counts == key { 201 } else { 200 }, UploadKey { env: "SENTRY_URL=$base SENTRY_AUTH_TOKEN=$counts SENTRY_ORG=hematoma SENTRY_PROJECT=$project", key: counts })
         },
         .AddChunk { project, hash, body } => if hematoma.core.add_chunk(tx, project, hash, body, now)? { http.Response.text(200, "") } else { refused(429, "Too many pieces of other uploads are waiting. They are deleted after a day") },
-        .BeginUpload { project, hash, chunks } => {
-            outcome.uploaded = true
-            hematoma.core.begin_upload(tx, project, hash, chunks, now)?
-            assembled("created")
-        },
-        .TellFailure { project, hash, why } => {
-            hematoma.core.failure_told(tx, project, hash)?
-            assembled("error", [], .Some(why.clone()))
+        .BeginUploads { project, new, told, answer } => {
+            for upload in new {
+                outcome.uploaded = true
+                hematoma.core.begin_upload(tx, project, upload, now)?
+            }
+            for hash in told { hematoma.core.failure_told(tx, project, hash)? }
+            answer.clone()
         },
         .SignIn(answer) => {
             by.log(tx, .Server, "signed_in", "signed in", "", now)?

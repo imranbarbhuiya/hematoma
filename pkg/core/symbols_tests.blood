@@ -1,0 +1,204 @@
+namespace hematoma.core
+
+// One small program, as compilers for Apple's systems and for Linux write about it:
+//
+//  1 namespace shop {                                            11   return price(cents, items);
+//  2 struct Cart {                                               12 }
+//  3   int items;                                                13 }
+//  4   int total();                                              14 extern "C" int start() {
+//  5 };                                                          15   shop::Cart cart = {3};
+//  6 static inline ... int price(int all, int n) {               16   return cart.total() + 1;
+//  7   return all / n;                                           17 }
+//  8 }
+//  9 __attribute__((noinline)) int Cart::total() {
+// 10   volatile int cents = 100;
+
+/// clang++ -arch arm64 -O2 -g -ffile-prefix-map=$PWD=/build -fdebug-compilation-dir=/build, linked with -shared, and dsymutil.
+const APPLE: str = "H4sIAAAAAAAC/+1aXWgcVRQ+d342m539mWSL2d1Yu9EUW6n70yb9scU2NKndZBNjG2wqlHWyO2mnbmaXmUm0NZpSFXysoFIQ8UEQfOiLb774VhCkhCIKSqEVxOalCBakVFHPnbmT3Wa3sq/i/eDsuefce7577sy9w+y9s3r/zl9hAAKIEEoA5ZYE6+hHSaAEP/x6ZvxmPvW2/f6FbP725Z3M7waK/Z4gBOYH1SunUadRJ1HWUEqlmbHZGWjFIWgLmYnA7FLJ0V9zGvUtfKKnik0uoZlQggvNZqm0aL5qmJWSYc7X2vAVGd/LD+PbADrOoy5PsTA1MTZamNkwPvVB7buJfy2beM6IlGf0xMixI42K6Q08aU8ty57uYpcgtD6+ij63eLpUNUzds9vznYMH+R4Gn0+zNPO0brfwnWN8Od/ukK9aK1cN27E38n3O+B717U7zq1SsduO9yvi2+XaHfGx6tPDdYXy3fLvT/ObmLH2ple/aC2zdsclwbaAzPtuxoF1+a8c83cv41h7vmK9Um59vuR/3j3van9b3n+jw/uL8c0k38E0xok2+PdgZn6kt4OxrHW+F8SXYeCuD/75eOTg4ODg4ODg4OP5PoO/GMdL435xkdlpsvHG/NDVkn6nVhw5rljPs1BytOrYE+DKPJr+AHBwcHBwcHBwcHBwcHBz/ASwCPV8Pwh7UhJA/ohGq2Gk0FrZ4B/xkixCTHyP0dBlOfRkq/fLzwo4b3ZPqpVPi79At+LsHEqRkNfTWhNwXGJejgSOyqEzJ8I4cDd2VY9R7ET3jQhiZd4B/MBf0Ytsc3DcjwRIFNzUJEmRaSqSlT8n0JzDo1zGOTUz7mxgHmL7htiNBj2MAiCCyzpGwyFIRZDHQBQGNOoNMd3saZDkkgRBQNC/hrnAEJFoO6h5Ld1SWQiNYUNxzdFJ7nTrpEXE4jD+xH/EnIrwXViH0HRajT9JG7tcWSihGZumheYyc3OtyqQK9RGShB6KaF7bcCzFK3nOW9t5LptEFEKe1bqdAesjWVFwWUxeXU7+upKw+ta8/9dNKsqe/N2D34dD2ETGFoRlipsTUM8p+paBidXoAb7Ikg+/CccbJbkVMKQp1AAQiWFdQqbEXza7m+APJygAcTCINXgYZCuoQFroHMeBZRcHGoRhQRiVDaBa3V5KHEpX4+eR+5Tn0hmUQ+ig1DYoMgZBo5BDdTPIqjZlVTionkCmGjRN5rFE9rkOJ80m/OUug5yhZib/RD9BbwLZv4pyJD7vdA4zU61U9Xa5q5un0km7ZRs1M78xncplcepvrfXpnPpfLDGd2ZXZtB9sqZ8ua5WTK9TpkaaxR1hyMsbOz5VpFz2j1evZwzXR007Gzo/qSXq3VdSs7XdWc+Zq1YGcntfLzx2czdeZoanN8dGK92q68Ak3F7NyiUa0A3W0Df9utOFy3jLI+ZhjgFkCrVsEEuhkHhqMv2NB+g87VYJgOOGcMG8o0U/A27ejI3A8/ZG+dQ5YuEpSPUD5DuYLyBcpVlG9QVlGuo3zPFtFvKPdQ/nSfGjgjUCIofv7NVw+XI2n05CPIZDvTxeKLk7k9uRywduL6uvRiA8ymT6DchXeVy11Pqd136+q3BU0t7vvhK/1m/u9V6YPlg2sfL99jmdMsaWY32Gius5EB46Pz4hHwvi2hn0XQ9bab9j8oxiWcTcJm1HG6Xjxbinu2vM+zgbjPAeES4wLxrPt7pVFu1EkjjB3krSyHfwCy9P39fCUAAA=="
+/// g++ 14 -O2 -g -gz=none -ffile-prefix-map=$PWD=/build -shared -fPIC -nostdlib, for arm64. DWARF 5.
+const LINUX: str = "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"
+/// The same with -gdwarf-4.
+const LINUX_OLD: str = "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"
+
+const NATIVE_ID: str = "0896c854-4adf-311a-8473-94802f31e798"
+
+fn unpacked(file: str) -> Vec<u8> fails { Damaged } { std.compress.gzip.decompress(std.enc.base64_decode_vec(file, .Standard) ?? fail Damaged {}, 1_000_000) ?? fail Damaged {} }
+
+/// The hashes of its pieces.
+fn wait_as_pieces(file: [u8]) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    let hashes: Vec<u8> = []
+    let at: u64 = 0
+    while at < file.len() {
+        let piece = std.slice.to_vec(file[at..std.num.min(at + CHUNK, file.len())])
+        let hash = std.slice.to_vec(std.crypto.sha1(piece))
+        hashes.push_bytes(hash)
+        at += piece.len()
+        let _ = sql.tx_write { mut tx: sql.Tx => add_chunk(tx, 1, hash, piece, 0)? }?
+    }
+    hashes
+}
+
+fn add_native(file: [u8]) -> str needs { sql.Db } fails { sql.Error, BadUpload, Stopped } { add_symbols(1, uuid_of(NATIVE_ID) ?? [], "Shop", wait_as_pieces(file)?, 1_000) { false }? }
+
+/// What an address is, the innermost function first.
+fn told(at: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } {
+    let out = ""
+    for w in look_up(.Native { map: 1, at })? { out = "${w.function ?? "?"} ${w.file}:${w.line}${with_mark(" < ", out)}" }
+    out
+}
+
+test "an address is the function and the line it was written in" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        std.test.assert_eq_str("no note", add_native(unpacked(APPLE)?)?, "")
+        std.test.assert_eq_str("the start", told(0x300)?, "shop::Cart::total src/cart.cpp:9")
+        std.test.assert_eq_str("copied in", told(0x314)?, "shop::price src/cart.cpp:7 < shop::Cart::total src/cart.cpp:11")
+        std.test.assert_eq_str("after it", told(0x318)?, "shop::Cart::total src/cart.cpp:11")
+        std.test.assert_eq_str("another one", told(0x33c)?, "start src/cart.cpp:16")
+        for at in [0u64, 0x2ff, 0x34c, 0xffff_ffff, std.u64.MAX] { std.test.assert_eq_str("nothing at $at", told(at)?, "") }
+    }
+}
+
+test "both forms that Linux has are read" {
+    for file in [LINUX, LINUX_OLD] {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+            begin()?
+            std.test.assert_eq_str("no note", add_native(unpacked(file)?)?, "")
+            std.test.assert_eq_str("copied in", told(0x2e8)?, "shop::price src/cart.cpp:7 < shop::Cart::total src/cart.cpp:11")
+            std.test.assert_eq_str("another one", told(0x314)?, "start src/cart.cpp:16")
+        }
+    }
+}
+
+test "the frames of a crash become those that were written" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let _ = add_native(unpacked(APPLE)?)?
+        // The first called the second, so it has the address after the call.
+        let sent = """
+            {"exception":{"values":[{"type":"SIGFPE","stacktrace":{"frames":[{"instruction_addr":"0x180001000","package":"/usr/lib/dyld","function":"main"},{"instruction_addr":"0x104a0033c","package":"/app/Shop","in_app":true},{"instruction_addr":"0x104a00314","package":"/app/Shop","in_app":true}]}}]},"debug_meta":{"images":[{"type":"macho","debug_id":"$NATIVE_ID","image_addr":"0x104a00000","image_size":16384}]}}
+            """
+        let places = Places.new()
+        let .Some(better) = make_readable(mut places, 1, std.bytes.of_str(sent.trim()), 5_000)? else { fail Damaged {} }
+        let expected = "\"frames\":[{\"instruction_addr\":\"0x180001000\",\"package\":\"/usr/lib/dyld\",\"function\":\"main\"},{\"filename\":\"src/cart.cpp\",\"lineno\":16,\"in_app\":true,\"function\":\"start\",\"instruction_addr\":\"0x104a0033c\",\"package\":\"/app/Shop\"},{\"filename\":\"src/cart.cpp\",\"lineno\":11,\"in_app\":true,\"function\":\"shop::Cart::total\",\"instruction_addr\":\"0x104a00314\",\"package\":\"/app/Shop\"},{\"filename\":\"src/cart.cpp\",\"lineno\":7,\"in_app\":true,\"function\":\"shop::price\","
+        let got = std.text.from_utf8(better.body)?
+        assert got.contains(expected)
+        std.test.assert_eq_str("the place", read_report(better.body)?.place, "shop::price in src/cart.cpp")
+    }
+}
+
+test "the app itself doesn't take the place of what the compiler wrote about it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let whole = unpacked(APPLE)?
+        let _ = add_native(whole)?
+        // Without its debug information, as the names of the sections say.
+        let bare = whole.clone()
+        let i = std.bytes.find(bare, 0, bare.len(), "__debug_info")
+        for k in i + 16..i + 32 { bare[k] = 0 }
+        assert add_native(bare)?.is_empty()
+        std.test.assert_eq_str("still a line", told(0x318)?, "shop::Cart::total src/cart.cpp:11")
+        // Alone it says at least the functions.
+        let _ = sql.tx_write { mut tx: sql.Tx => remove_map(tx, 1)? }?
+        assert add_native(bare)?.contains("no lines")
+        assert look_up(.Native { map: 2, at: 0x318 })?[0].function == .Some("shop::Cart::total")
+    }
+}
+
+test "a damaged file is refused or read in part, and nothing breaks" {
+    let seed: u64 = 1
+    for file in [APPLE, LINUX, LINUX_OLD] {
+        let good = unpacked(file)?
+        let used: Vec<u64> = []
+        for i in 0..good.len() { if good[i] != 0 { used.push(i) } }
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+            begin()?
+            for _ in 0..400u64 {
+                let bad = good.clone()
+                for _ in 0..4u64 {
+                    seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6_364_136_223_846_793_005), 1_442_695_040_888_963_407)
+                    bad[used[(seed >> 33) % used.len()]] = (seed >> 25 & 255).to_u8()
+                }
+                let _ = try { add_native(bad)? } catch { BadUpload { why } => why, _ => ? }
+                for id in sql"SELECT id FROM maps".query_as<Id>()? { for at in [0x300u64, 0x314, 0x33c] { let _ = look_up(.Native { map: id.id, at })? } }
+                let _ = sql.tx_write { mut tx: sql.Tx => tx.exec(sql"DELETE FROM chunks")? }?
+            }
+        }
+    }
+}
+
+test "names are taken out of mangled ones, or stay as they are" {
+    for (symbol, name) in [
+        ("_ZN4shop4Cart5totalEv", "shop::Cart::total"),
+        ("_ZNK4shop4Cart5totalEv", "shop::Cart::total"),
+        ("_ZN4shop4CartC2Ei", "shop::Cart::Cart"),
+        ("_ZN4shop4CartD1Ev", "shop::Cart::~Cart"),
+        ("_ZNSt12out_of_rangeC1EPKc", "std::out_of_range::out_of_range"),
+        ("_ZN4core9panicking5panic17h0123456789abcdefE", "core::panicking::panic"),
+        ("_ZNSt6vectorIiSaIiEE2atEm", "_ZNSt6vectorIiSaIiEE2atEm"),
+        ("$$s4shop4CartV5totalSiyF", "Cart.total"),
+        ("$$s4shop4CartC5totalSiyFS2iXEfU_", "closure in Cart.total"),
+        ("$$ss22_ContiguousArrayBufferV18_initStorageHeader5count8capacityySi_SitF", "_ContiguousArrayBuffer._initStorageHeader.count.capacity"),
+        ("$$sSa13_adoptStorage_5count", "Array._adoptStorage"),
+        ("_ZN999999999999999999999shop", "_ZN999999999999999999999shop"),
+        ("$$s01", "$$s01"),
+        ("-[Cart total:]", "-[Cart total:]"),
+        ("start", "start"),
+    ] { std.test.assert_eq_str(symbol, readable_symbol(symbol), name) }
+}
+
+const MAPPING: str = """
+# compiler: R8
+com.shop.Cart -> a.b:
+# {"id":"sourceFile","fileName":"Cart.kt"}
+    int count -> a
+    1:3:int total(int):20:22 -> a
+    4:4:int com.shop.Price.of(int):7:7 -> a
+    4:4:int total(int):24 -> a
+    5:9:void clear():30:34 -> a
+    int size() -> c
+com.shop.MainActivity$$1 -> a.c:
+    1:2:void onClick(android.view.View):51:52 -> onClick
+com.shop.EmptyCart -> a.a:
+"""
+
+fn java(class: str, name: str, line: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } {
+    let out = ""
+    for w in look_up(.Method { map: 1, class: class.clone(), name: name.clone(), line })? { out = "${w.module} ${w.function ?? "?"} ${w.file}:${w.line}${with_mark(" < ", out)}" }
+    out
+}
+
+test "short names of an Android app become the real ones" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(MAPPING))?, 1_000)?
+        for (class, name, line, real) in [
+            ("a.b", "a", 2u64, "com.shop.Cart total Cart.kt:21"),
+            ("a.b", "a", 4, "com.shop.Price of Price.java:7 < com.shop.Cart total Cart.kt:24"),
+            ("a.b", "a", 9, "com.shop.Cart clear Cart.kt:34"),
+            ("a.b", "c", 0, "com.shop.Cart size Cart.kt:0"),
+            // Two methods have this name, and only a line would say which.
+            ("a.b", "a", 0, "com.shop.Cart a Cart.kt:0"),
+            ("a.c", "onClick", 1, "com.shop.MainActivity$$1 onClick MainActivity.java:51"),
+            ("a.d", "a", 1, ""),
+            ("a", "a", 1, ""),
+        ] { std.test.assert_eq_str("$class.$name:$line", java(class, name, line)?, real) }
+        let places = Places.new()
+        let sent = "{\"exception\":{\"values\":[{\"module\":\"a\",\"type\":\"a\",\"stacktrace\":{\"frames\":[{\"module\":\"a.c\",\"function\":\"onClick\",\"filename\":\"SourceFile\",\"lineno\":2}]},\"value\":\"no\"}]},\"debug_meta\":{\"images\":[{\"type\":\"proguard\",\"uuid\":\"$NATIVE_ID\"}]}}"
+        let .Some(better) = make_readable(mut places, 1, std.bytes.of_str(sent), 5_000)? else { fail Damaged {} }
+        let got = std.text.from_utf8(better.body)?
+        assert got.starts_with("{\"exception\":{\"values\":[{\"module\":\"com.shop\",\"type\":\"EmptyCart\",\"stacktrace\":{\"frames\":[{\"filename\":\"MainActivity.java\",\"lineno\":52,")
+        assert got.contains("},\"value\":\"no\"}]}")
+    }
+}
+
+test "a class is found in every block of names" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        begin()?
+        let lines: Vec<str> = []
+        for n in 0u64..3_000 { lines.push("com.shop.Class$n -> x${n * 7 % 3_000}:\n    1:1:void run():$n:$n -> a") }
+        add_mapping(1, uuid_of(NATIVE_ID) ?? [], "mapping.txt", wait_as_pieces(std.bytes.of_str(std.text.join(lines, "\n")))?, 1_000)?
+        assert sql"SELECT COUNT(*) FROM map_blocks".scalar<i64>()? >= 5
+        for n in 1u64..3_000 { std.test.assert_eq_str("class $n", java("x${n * 7 % 3_000}", "a", 1)?, "com.shop.Class$n run Class$n.java:$n") }
+    }
+}

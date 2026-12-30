@@ -1,0 +1,268 @@
+namespace hematoma.core
+
+// The files that compilers put the names and lines of native code into: Mach-O for Apple's systems, inside a dSYM, and
+// ELF for Linux and Android. They can be hundreds of megabytes, so only the parts that count are taken out. A number in
+// one can be anything, and nothing here may trust it.
+
+/// A file that waits in pieces in the database.
+struct Pieces {
+    project: i64
+    /// Their SHA-1s, joined.
+    hashes: Vec<u8>
+    size: u64
+    /// The piece that was read last, because the next read is mostly in the same one.
+    held: Vec<u8>
+    held_at: u64
+}
+
+fn open_pieces(project: i64, hashes: Vec<u8>) -> Pieces needs { sql.Db } fails { sql.Error, BadUpload } {
+    let pieces = Pieces { project, hashes: hashes.clone(), size: 0, held: [], held_at: std.u64.MAX }
+    let count = hashes.len() / 20
+    for i in 0..count {
+        let hash = std.slice.to_vec(hashes[i * 20..i * 20 + 20])
+        let size = sql"SELECT length(body) FROM chunks WHERE project = $project AND hash = $hash".scalar_opt<i64>()? ?? fail BadUpload { why: "A part of it is gone. Upload it again" }
+        if i + 1 < count && size.to_u64() != CHUNK { fail BadUpload { why: "Its parts have the wrong size" } }
+        pieces.size += size.to_u64()
+    }
+    pieces
+}
+
+fn Pieces.bytes(mut p: Pieces, from: u64, count: u64) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
+    if !inside(from, count, p.size) { fail BadUpload { why: "It is cut off" } }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let at = from
+    while at < from + count {
+        let i = at / CHUNK
+        if p.held_at != i {
+            let hash = std.slice.to_vec(p.hashes[i * 20..i * 20 + 20])
+            // Or the old one and the new one would be in memory together.
+            p.held = []
+            p.held = (sql"SELECT body FROM chunks WHERE project = ${p.project} AND hash = $hash".query_opt<Body>()? ?? fail BadUpload { why: "A part of it is gone. Upload it again" }).body
+            p.held_at = i
+        }
+        let skip = at % CHUNK
+        let take = std.num.min(CHUNK - skip, from + count - at)
+        if skip + take > p.held.len() { fail BadUpload { why: "It is cut off" } }
+        out.push_bytes(p.held[skip..skip + take])
+        at += take
+    }
+    out
+}
+
+fn inside(from: u64, count: u64, size: u64) -> bool { count <= size && from <= size - count }
+
+/// Something ends too early, or points to where nothing is.
+@derive(Copy)
+struct Cut {}
+
+/// A number of up to eight bytes, the lowest first.
+@overflow(wrap)
+fn number(b: [u8], mut i: u64, count: u64) -> u64 fails { Cut } {
+    if !inside(i, count, b.len()) { fail Cut {} }
+    let n: u64 = 0
+    for k in 0..count { n |= b[i + k].to_u64() << (k * 8) }
+    i += count
+    n
+}
+
+fn number_at(b: [u8], at: u64, count: u64) -> u64 fails { Cut } {
+    let i = at
+    number(b, mut i, count)?
+}
+
+/// Seven bits in each byte, the lowest first.
+@overflow(wrap)
+fn long_number(b: [u8], mut i: u64) -> u64 fails { Cut } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while i < b.len() && shift < 70 {
+        let c = b[i].to_u64()
+        i += 1
+        if shift < 64 { n |= (c & 127) << shift }
+        if c < 128 { return n }
+        shift += 7
+    }
+    fail Cut {}
+}
+
+@overflow(wrap)
+fn long_signed(b: [u8], mut i: u64) -> i64 fails { Cut } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while i < b.len() && shift < 70 {
+        let c = b[i].to_u64()
+        i += 1
+        if shift < 64 { n |= (c & 127) << shift }
+        shift += 7
+        if c < 128 {
+            if c & 64 != 0 && shift < 64 { n |= 0u64 - (1u64 << shift) }
+            return n.to_i64()
+        }
+    }
+    fail Cut {}
+}
+
+/// Up to the zero byte that ends it.
+fn text_from(b: [u8], from: u64) -> str {
+    if from >= b.len() { return "" }
+    let to = std.bytes.find_byte(b, from, b.len(), 0)
+    std.text.from_utf8_lossy(b[from..std.num.min(to, from + LONGEST_SYMBOL)])
+}
+
+/// A name of C++ with all its templates can have thousands of letters.
+const LONGEST_SYMBOL: u64 = 4_000
+
+@derive(Copy)
+struct Section {
+    at: u64
+    size: u64
+}
+
+struct ObjectFile {
+    /// The address that the start of the file has in the file. Every address is counted from here.
+    base: u64
+    /// By their names without what the format puts in front, and cut to the 14 letters that Mach-O has room for.
+    sections: Map<str, Section>
+    /// The table of symbols, how long an entry is, and the text of the names.
+    symbols: Section
+    symbol: u64
+    names: Section
+    /// The number of each section with code, from 1.
+    code: Vec<u64>
+    elf: bool
+}
+
+const NO_SECTION: Section = Section { at: 0, size: 0 }
+const MOST_SECTIONS: u64 = 10_000
+
+fn open_object(mut file: Pieces) -> ObjectFile needs { sql.Db } fails { sql.Error, BadUpload } {
+    let head = file.bytes(0, std.num.min(file.size, 64))?
+    if head.len() < 64 { fail BadUpload { why: "It is no file with debug information" } }
+    let first = std.bytes.load_u32_le(head, 0)
+    let object = try { if first == 0xfeed_facf { open_macho(mut file, head)? } else if first == 0x464c_457f && head[4] == 2 && head[5] == 1 { open_elf(mut file, head)? } else { fail BadUpload { why: "Only 64-bit files for Apple's systems, Linux and Android can be read" } } } catch {
+        Cut {} => fail BadUpload { why: "It is cut off or damaged" },
+        _ => ?
+    }
+    object
+}
+
+fn Section.checked(s: Section, size: u64) -> Section fails { Cut } { if inside(s.at, s.size, size) { s } else { fail Cut {} } }
+
+@overflow(wrap)
+fn open_macho(mut file: Pieces, head: [u8]) -> ObjectFile needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+    let o = ObjectFile { base: 0, sections: Map.new(), symbols: NO_SECTION, symbol: 16, names: NO_SECTION, code: [], elf: false }
+    let commands = file.bytes(32, number_at(head, 20, 4)?)?
+    let at: u64 = 0
+    let count: u64 = 0
+    for _ in 0..number_at(head, 16, 4)? {
+        let kind = number_at(commands, at, 4)?
+        let size = number_at(commands, at + 4, 4)?
+        if size < 8 || !inside(at, size, commands.len()) { fail Cut {} }
+        // LC_SEGMENT_64
+        if kind == 0x19 {
+            if text_from(commands[at..at + size], 8) == "__TEXT" { o.base = number_at(commands, at + 24, 8)? }
+            for i in 0..number_at(commands, at + 64, 4)? {
+                let s = at + 72 + i * 80
+                if s + 80 > at + size { fail Cut {} }
+                count += 1
+                let name = fixed_text(commands[s..s + 16])
+                let segment = fixed_text(commands[s + 16..s + 32])
+                // Only it has code, and only the other one what a compiler says about it.
+                if segment == "__TEXT" && name == "__text" { o.code.push(count) }
+                if segment == "__DWARF" && name.starts_with("__") { o.sections.insert(section_name(name[2..]), Section { at: number_at(commands, s + 48, 4)?, size: number_at(commands, s + 40, 8)? }.checked(file.size)?) }
+            }
+        }
+        // LC_SYMTAB
+        if kind == 2 {
+            o.symbols = Section { at: number_at(commands, at + 8, 4)?, size: number_at(commands, at + 12, 4)? * 16 }.checked(file.size)?
+            o.names = Section { at: number_at(commands, at + 16, 4)?, size: number_at(commands, at + 20, 4)? }.checked(file.size)?
+        }
+        at += size
+    }
+    o
+}
+
+fn fixed_text(b: [u8]) -> str { std.text.from_utf8_lossy(b[0..std.bytes.find_byte(b, 0, b.len(), 0)]) }
+
+/// Mach-O has 16 letters for a name, of which two are underscores.
+fn section_name(name: str) -> str { name[..std.num.min(name.floor_char_boundary(14), name.len())].clone() }
+
+@overflow(wrap)
+fn open_elf(mut file: Pieces, head: [u8]) -> ObjectFile needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+    let o = ObjectFile { base: 0, sections: Map.new(), symbols: NO_SECTION, symbol: 24, names: NO_SECTION, code: [], elf: true }
+    let segments = file.bytes(number_at(head, 32, 8)?, number_at(head, 56, 2)? * 56)?
+    for i in 0..segments.len() / 56 {
+        // The first PT_LOAD.
+        if number_at(segments, i * 56, 4)? == 1 {
+            o.base = number_at(segments, i * 56 + 16, 8)? - number_at(segments, i * 56 + 8, 8)?
+            break
+        }
+    }
+    let count = number_at(head, 60, 2)?
+    let list = file.bytes(number_at(head, 40, 8)?, count * 64)?
+    let names = number_at(head, 62, 2)?
+    if names >= count { fail Cut {} }
+    let texts = file.bytes(number_at(list, names * 64 + 24, 8)?, number_at(list, names * 64 + 32, 8)?)?
+    let found: u64 = 0
+    for i in 0..count {
+        let s = i * 64
+        let kind = number_at(list, s + 4, 4)?
+        // SHT_NOBITS: this one was left out of the file.
+        if kind == 8 { continue }
+        let flags = number_at(list, s + 8, 8)?
+        let section = Section { at: number_at(list, s + 24, 8)?, size: number_at(list, s + 32, 8)? }
+        let name = text_from(texts, number_at(list, s, 4)?)
+        if name.starts_with(".debug_") {
+            if flags & 0x800 != 0 { fail BadUpload { why: "Its debug information is compressed. Upload it before that, or link with --compress-debug-sections=none" } }
+            o.sections.insert(section_name(name[1..]), section.checked(file.size)?)
+        }
+        if name.starts_with(".zdebug_") { fail BadUpload { why: "Its debug information is compressed. Upload it before that" } }
+        // The table of all symbols, or else that of those which others can use.
+        if (kind == 2 || (kind == 11 && found == 0)) && number_at(list, s + 40, 4)? < count {
+            found = kind
+            let text = number_at(list, s + 40, 4)? * 64
+            o.symbols = section.checked(file.size)?
+            o.names = Section { at: number_at(list, text + 24, 8)?, size: number_at(list, text + 32, 8)? }.checked(file.size)?
+        }
+    }
+    o
+}
+
+fn ObjectFile.section(o: ObjectFile, mut file: Pieces, name: str) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
+    let .Some(s) = o.sections.get_cloned(name) else { return [] }
+    file.bytes(s.at, s.size)?
+}
+
+/// Where a function begins that has a name but nothing else.
+@derive(Copy)
+struct Symbol {
+    from: u32
+    /// 0 if the file doesn't say.
+    size: u32
+    /// Where its name is in the text of the names.
+    name: u32
+}
+
+/// In the order of their addresses.
+@overflow(wrap)
+fn ObjectFile.functions(o: ObjectFile, mut file: Pieces) -> Vec<Symbol> needs { sql.Db } fails { sql.Error, BadUpload } {
+    let all: Vec<Symbol> = []
+    let at = o.symbols.at
+    let end = o.symbols.at + o.symbols.size / o.symbol * o.symbol
+    while at < end {
+        let part = file.bytes(at, std.num.min(end - at, CHUNK / 48 * 48))?
+        at += part.len()
+        for i in 0..part.len() / o.symbol {
+            let s = i * o.symbol
+            let kind = part[s + 4]
+            // For Mach-O a function is what is in the section with the code, and no note for a debugger.
+            let is_function = if o.elf { kind & 15 == 2 && std.bytes.load_u16_le(part, s + 6) != 0 } else { kind & 0xee == 0x0e && o.code.contains(part[s + 5].to_u64()) }
+            let address = std.bytes.load_u64_le(part, s + 8)
+            if !is_function || address <= o.base || address - o.base >= NOWHERE.to_u64() { continue }
+            let size = if o.elf { std.num.min(std.bytes.load_u64_le(part, s + 16), NOWHERE.to_u64() - 1) } else { 0 }
+            all.push(Symbol { from: (address - o.base).to_u32(), size: size.to_u32(), name: std.bytes.load_u32_le(part, s) })
+        }
+    }
+    std.slice.sort_by(mut all) { x, y => std.Ord.cmp(x.from, y.from) }
+    all
+}

@@ -63,17 +63,22 @@ pub fn add_map(project: i64, debug: Vec<u8>, file: str, json: [u8], now: i64) ->
     }
     store_texts(group, mut texts)?
     sql.tx_write { mut tx: sql.Tx =>
-        // The same build again. This time it may have the texts.
-        let old = tx.query_opt<MapRow>(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug")?
-        let before = if old is .Some(row) { delete_map(tx, row.id)? } else { [] }
-        let used = if old is .Some(row) { row.used } else { Option<i64>.None }
-        let id = tx.scalar<i64>(sql"INSERT INTO maps(project, debug, file, added, used) VALUES($project, $debug, ${short(file)}, $now, $used) RETURNING id")?
+        let (id, before) = begin_map(tx, project, debug, file, now)?
         for block in map.blocks { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${block.at.to_i64()}, ${block.body})")? }
         for i in 0..map.sources.len() { let _ = tx.exec(sql"INSERT INTO map_sources(map, source, name, text) VALUES($id, ${i.to_i64()}, ${map.sources[i]}, ${texts[i]})")? }
         // Only now, because the new one has most of them.
         for text in before { remove_unused_text(tx, text.id)? }
     }?
     without
+}
+
+/// The same build again takes the place of the one before, because this time it may have the texts. Returns the texts of that.
+fn begin_map(tx: sql.Tx, project: i64, debug: Vec<u8>, file: str, now: i64) -> (i64, Vec<Id>) needs { sql.Db } fails { sql.Error } {
+    let old = tx.query_opt<MapRow>(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug")?
+    let before: Vec<Id> = if old is .Some(row) { delete_map(tx, row.id)? } else { [] }
+    let used = if old is .Some(row) { row.used } else { Option<i64>.None }
+    let id = tx.scalar<i64>(sql"INSERT INTO maps(project, debug, file, added, used) VALUES($project, $debug, ${short(file)}, $now, $used) RETURNING id")?
+    (id, before)
 }
 
 /// A text as it goes into the database.
@@ -196,9 +201,23 @@ pub struct Readable {
     maps: Vec<i64>
 }
 
-/// One file of minified code that the SDK says was loaded, and its map once it was looked for.
+@derive(Copy, Eq)
+enum ImageKind {
+    /// Minified JavaScript.
+    Script
+    /// A program or a library.
+    Native
+    /// The classes of an Android app.
+    Classes
+}
+
+/// Something that the SDK says was loaded, and its map once it was looked for.
 struct Image {
+    kind: ImageKind
     file: str
+    /// Where native code is in the memory. A size of 0 is not known.
+    from: u64
+    size: u64
     debug: Vec<u8>
     map: Option<Option<MapRow>>
 }
@@ -215,10 +234,15 @@ pub enum MapUse {
     Display
 }
 
-@derive(Copy, Eq)
-struct Spot {
-    map: i64
-    at: u64
+/// A place in what was built.
+@derive(Eq)
+enum Spot {
+    /// Both count from 0.
+    Script { map: i64, line: u64, column: u64 }
+    /// From the start of the file.
+    Native { map: i64, at: u64 }
+    Method { map: i64, class: str, name: str, line: u64 }
+    Class { map: i64, name: str }
 }
 
 /// Nothing if no frame has a map.
@@ -235,10 +259,17 @@ pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64, pur
     if list(root, "exception") is .Some(found) {
         let all = found
         while next_place(mut all) is .Some((exception, before)) {
+            for (key, better) in real_class(mut places, project, exception, mut images, now, purpose, mut shown)? {
+                let .Some((from, to)) = field_place(exception, key) else { continue }
+                pieces.push(Piece { from: before + from, to: before + to, frame: better.clone() })
+            }
             let frames = frames(exception) ?? continue
+            let count = length(frames)
+            let i: u64 = 0
             while left > 0 && grown < MAX_FRAMES && next_place(mut frames) is .Some((frame, at)) {
                 left -= 1
-                let .Some(better) = original_frame(mut places, project, frame, mut images, now, purpose, mut shown)? else { continue }
+                i += 1
+                let .Some(better) = original_frame(mut places, project, frame, mut images, now, purpose, mut shown, i == count)? else { continue }
                 grown += better.len()
                 let from = before + at
                 pieces.push(Piece { from, to: from + (frame.raw() ?? continue).len(), frame: better })
@@ -246,6 +277,8 @@ pub fn make_readable(mut places: Places, project: i64, body: [u8], now: i64, pur
         }
     }
     if pieces.is_empty() { return .None }
+    // The name of a class can come before or after its frames.
+    std.slice.sort_by(mut pieces) { x, y => std.Ord.cmp(x.from, y.from) }
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     for piece in pieces {
@@ -264,45 +297,111 @@ fn images_of(root: std.json.Cursor) -> Vec<Image> {
     let meta = part(root, "debug_meta") ?? return images
     let all = list(meta, "images") ?? return images
     while images.len() < MOST_IMAGES && next(mut all) is .Some(image) {
-        let .Some(debug) = uuid_of(text(image, "debug_id")) else { continue }
+        let kind = match text(image, "type") { "sourcemap" => ImageKind.Script, "macho" | "elf" => ImageKind.Native, "proguard" => ImageKind.Classes, _ => continue }
+        let .Some(debug) = uuid_of(or(text(image, "debug_id"), text(image, "uuid"))) else { continue }
         let file = text(image, "code_file")
-        if text(image, "type") == "sourcemap" && !file.is_empty() { images.push(Image { file, debug, map: .None }) }
+        if kind is .Script && file.is_empty() { continue }
+        images.push(Image { kind, file, from: address_in(text(image, "image_addr")), size: whole_number(image, "image_size"), debug, map: .None })
     }
     images
 }
 
+/// "0x1045a4000", or the number itself. 0 if it is neither.
+fn address_in(s: str) -> u64 {
+    if s.starts_with("0x") { std.num.parse_u64_radix(s[2..], 16) ?? 0 } else { std.num.parse_u64(s) ?? 0 }
+}
+
 fn whole_number(c: std.json.Cursor, key: str) -> u64 { c.u64_or(key, 0) ?? 0 }
 
-fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Vec<Spot>) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
+/// Where the value of a field is, counted from the start of the object.
+fn field_place(object: std.json.Cursor, key: str) -> Option<(u64, u64)> {
+    let all = object
+    let start = all.offset()
+    while (all.next_field() ?? .None) is .Some(field) { if (field.key_str() ?? "") == key { return .Some((all.offset() - start - (field.value.raw() ?? return .None).len(), all.offset() - start)) } }
+    .None
+}
+
+/// Asks for the map of an image once.
+fn Image.map_id(mut image: Image, project: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if image.map.is_none() {
+        let debug = image.debug.clone()
+        image.map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug".query_opt<MapRow>()?)
+    }
+    if image.map is .Some(.Some(row)) { .Some(row.id) } else { .None }
+}
+
+/// The type of an exception and where that is from, if they have short names: the fields to change, and what to.
+fn real_class(mut places: Places, project: i64, exception: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Vec<Spot>) -> Vec<(str, std.bytes.Bytes)> needs { sql.Db } fails { sql.Error, Damaged } {
+    let kind = text(exception, "type")
+    let module = text(exception, "module")
+    if kind.is_empty() || module.is_empty() { return [] }
+    for i in 0..images.len() {
+        if images[i].kind != .Classes { continue }
+        let .Some(map) = images[i].map_id(project)? else { continue }
+        let found = places.look(project, .Class { map, name: "$module.$kind" }, now, purpose, mut shown)?
+        if found.is_empty() || found[0].module.is_empty() { continue }
+        let name = found[0].module.clone()
+        let dot = name.rfind(".") ?? continue
+        return [("type", json_text(name[dot + 1..].clone())), ("module", json_text(name[..dot].clone()))]
+    }
+    []
+}
+
+fn json_text(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.json.encode(s))
+    out
+}
+
+/// One frame can become several, if the compiler copied functions into others. `last` is the one that crashed.
+fn original_frame(mut places: Places, project: i64, frame: std.json.Cursor, mut images: Vec<Image>, now: i64, purpose: MapUse, mut shown: Vec<Spot>, last: bool) -> Option<std.bytes.Bytes> needs { sql.Db } fails { sql.Error, Damaged } {
+    let .Some(spot) = spot_of(frame, project, mut images, last)? else { return .None }
+    let written = places.look(project, spot, now, purpose, mut shown)?
+    if written.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..written.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(write_frame(frame, written[i]))
+    }
+    .Some(out)
+}
+
+fn spot_of(frame: std.json.Cursor, project: i64, mut images: Vec<Image>, last: bool) -> Option<Spot> needs { sql.Db } fails { sql.Error } {
+    let address = address_in(text(frame, "instruction_addr"))
+    if address > 0 {
+        for i in 0..images.len() {
+            let from = images[i].from
+            if images[i].kind != .Native || from == 0 || address < from || (images[i].size > 0 && address - from >= images[i].size) { continue }
+            let .Some(map) = images[i].map_id(project)? else { return .None }
+            let at = address - from
+            // Every other frame has the place that it returns to, which is after the call and can be another line.
+            return .Some(.Native { map, at: if last || at == 0 { at } else { at - 1 } })
+        }
+        return .None
+    }
     // Both count from 1.
     let line = whole_number(frame, "lineno")
+    let module = text(frame, "module")
+    let function = text(frame, "function")
     let column = std.num.max(whole_number(frame, "colno"), 1)
-    if line == 0 || line > 0x7fff_ffff || column > 0x7fff_ffff { return .None }
+    if line > 0x7fff_ffff || column > 0x7fff_ffff { return .None }
     let path = text(frame, "abs_path")
     let name = text(frame, "filename")
     for i in 0..images.len() {
-        if images[i].file != path && images[i].file != name { continue }
-        if images[i].map.is_none() {
-            let debug = images[i].debug.clone()
-            images[i].map = .Some(sql"SELECT id, used FROM maps WHERE project = $project AND debug = $debug".query_opt<MapRow>()?)
+        match images[i].kind {
+            .Native => continue,
+            .Classes => if module.is_empty() || function.is_empty() { continue },
+            .Script => if line == 0 || (images[i].file != path && images[i].file != name) { continue },
         }
-        let .Some(.Some(row)) = images[i].map else { return .None }
-        // A read has its own allowance, even for places the worker already knows.
-        if purpose is .Display {
-            let spot = Spot { map: row.id, at: position(line - 1, column - 1) }
-            if !shown.contains(spot) {
-                if shown.len() >= MOST_LOOKUPS { return .None }
-                shown.push(spot)
-            }
-        }
-        let .Some(written) = places.find(project, row.id, line - 1, column - 1, now, purpose)? else { return .None }
-        return .Some(write_frame(frame, written))
+        let .Some(map) = images[i].map_id(project)? else { return .None }
+        return .Some(if images[i].kind == .Classes { Spot.Method { map, class: module, name: function, line } } else { Spot.Script { map, line: line - 1, column: column - 1 } })
     }
     .None
 }
 
-/// A place in minified code, in words.
+/// A place in what was built, in words. Lines and columns count from 1, and 0 is unknown.
 struct Written {
+    /// "" if nobody knows.
     file: str
     line: u64
     column: u64
@@ -310,6 +409,8 @@ struct Written {
     function: Option<str>
     /// The lines around it, as JSON.
     context: str
+    /// The class, for Java and Kotlin.
+    module: str = ""
 }
 
 /// What was looked up lately. An app that crashes in a loop asks for the same few places thousands of times. An
@@ -322,12 +423,12 @@ pub struct Places {
     /// In this second, by project.
     lookups: Map<i64, u64>
     /// Reads can use the worker's warm places but must neither fill nor evict them.
-    display: Vec<(Spot, Option<Written>)> = []
+    display: Vec<(str, Vec<Written>)> = []
     display_size: u64 = 0
 }
 
 struct Shelf {
-    known: Map<str, Option<Written>>
+    known: Map<str, Vec<Written>>
     size: u64
 }
 
@@ -353,15 +454,21 @@ fn Places.make_room(mut p: Places) {
     p.size -= size
 }
 
-fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, now: i64, purpose: MapUse = .Group) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
-    let key = "$map $line $column"
+/// Nothing if nobody knows, or if too many asked in this second.
+fn Places.look(mut p: Places, project: i64, spot: Spot, now: i64, purpose: MapUse, mut shown: Vec<Spot>) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    // A read has its own allowance, even for places the worker already knows.
+    if purpose is .Display && !shown.contains(spot) {
+        if shown.len() >= MOST_LOOKUPS { return [] }
+        shown.push(spot.clone())
+    }
+    let key = spot.key()
     if p.shelves.get_view(project) is .Some(shelf) && shelf.known.get_cloned(key) is .Some(known) { return known }
-    let spot = Spot { map, at: position(line, column) }
     if purpose is .Display {
-        for (place, known) in p.display { if place == spot { return known.clone() } }
-    } else if !p.may_look_up(project, now) { return .None }
-    let written = look_up(map, line, column)?
-    let size = PLACE + (if written is .Some(w) { w.file.len() + w.context.len() + (w.function ?? "").len() } else { 0 })
+        for (place, known) in p.display { if place == key { return known.clone() } }
+    } else if !p.may_look_up(project, now) { return [] }
+    let written = look_up(spot)?
+    let size = PLACE
+    for w in written { size += w.file.len() + w.context.len() + w.module.len() + (w.function ?? "").len() }
     if purpose is .Display {
         // A map id is never reused, even after deleting a project.
         if p.display_size + size > DISPLAY_BYTES || p.display.len() >= MOST_LOOKUPS {
@@ -369,7 +476,7 @@ fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, no
             p.display_size = 0
         }
         if size <= DISPLAY_BYTES {
-            p.display.push((spot, written.clone()))
+            p.display.push((key, written.clone()))
             p.display_size += size
         }
         return written
@@ -381,6 +488,16 @@ fn Places.find(mut p: Places, project: i64, map: i64, line: u64, column: u64, no
     p.size += size
     if p.size > MAX_PLACES { p.make_room() }
     written
+}
+
+/// The names in it come from the error, and can't be mistaken for another place: a line break is in none that counts.
+fn Spot.key(s: Spot) -> str {
+    match s {
+        .Script { map, line, column } => "$map $line $column",
+        .Native { map, at } => "$map $at",
+        .Method { map, class, name, line } => "$map $line $class\n$name",
+        .Class { map, name } => "$map $name",
+    }
 }
 
 fn Places.may_look_up(mut p: Places, project: i64, now: i64) -> bool {
@@ -400,20 +517,29 @@ struct SourceRow {
     text: Option<i64>
 }
 
-fn look_up(map: i64, line: u64, column: u64) -> Option<Written> needs { sql.Db } fails { sql.Error, Damaged } {
-    let at = position(line, column).to_i64()
+fn look_up(spot: Spot) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
     // One transaction, or the map could go between two reads.
     sql.tx_with(.ReadOnly) { mut tx: sql.Tx =>
-        let .Some(block) = tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at <= $at ORDER BY at DESC LIMIT 1")? else { return .None }
-        let .Some(o) = find_original(block.body, line, column)? else { return .None }
-        let .Some(source) = tx.query_opt<SourceRow>(sql"SELECT name, text FROM map_sources WHERE map = $map AND source = ${o.source.to_i64()}")? else { return .None }
-        let written = Written { file: source.name.clone(), line: o.line, column: o.column, function: .None, context: "" }
-        if source.text is .Some(text) {
-            written.function = .Some(function_of(tx, text, position(o.line, o.column))?)
-            written.context = context_of(tx, text, o.line)?
+        match spot {
+            .Script { map, line, column } => find_script(tx, map, line, column)?,
+            .Native { map, at } => find_symbols(tx, map, at)?,
+            .Method { map, class, name, line } => find_methods(tx, map, class, name, line)?,
+            .Class { map, name } => [Written { file: "", line: 0, column: 0, function: .None, context: "", module: find_class(tx, map, name)? }],
         }
-        .Some(written)
     }?
+}
+
+fn find_script(tx: sql.Tx, map: i64, line: u64, column: u64) -> Vec<Written> needs { sql.Db } fails { sql.Error, Damaged } {
+    let at = position(line, column).to_i64()
+    let .Some(block) = tx.query_opt<Body>(sql"SELECT body FROM map_blocks WHERE map = $map AND at <= $at ORDER BY at DESC LIMIT 1")? else { return [] }
+    let .Some(o) = find_original(block.body, line, column)? else { return [] }
+    let .Some(source) = tx.query_opt<SourceRow>(sql"SELECT name, text FROM map_sources WHERE map = $map AND source = ${o.source.to_i64()}")? else { return [] }
+    let written = Written { file: source.name.clone(), line: o.line + 1, column: o.column + 1, function: .None, context: "" }
+    if source.text is .Some(text) {
+        written.function = .Some(function_of(tx, text, position(o.line, o.column))?)
+        written.context = context_of(tx, text, o.line)?
+    }
+    [written]
 }
 
 fn function_of(tx: sql.Tx, text: i64, at: u64) -> str needs { sql.Db } fails { sql.Error, Damaged } {
@@ -425,17 +551,27 @@ fn function_of(tx: sql.Tx, text: i64, at: u64) -> str needs { sql.Db } fails { s
 fn write_frame(frame: std.json.Cursor, written: Written) -> std.bytes.Bytes {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("filename", written.file)
-    w.field_u64("lineno", written.line + 1)
-    w.field_u64("colno", written.column + 1)
-    w.field_bool("in_app", (frame.bool_or("in_app", true) ?? true) && !written.file.contains("node_modules/"))
+    let file = or(written.file, text(frame, "filename"))
+    if !file.is_empty() { w.field_str("filename", file) }
+    // The line of the minified code says nothing about the file.
+    if written.line > 0 { w.field_u64("lineno", written.line) }
+    if written.column > 0 { w.field_u64("colno", written.column) }
+    w.field_bool("in_app", (frame.bool_or("in_app", true) ?? true) && !is_foreign(written.file))
     // Without the text there is no better name than the one of the minified code.
     let function = if written.function is .Some(name) { name.clone() } else { text(frame, "function") }
     if !function.is_empty() { w.field_str("function", function) }
+    let module = or(written.module, if address_in(text(frame, "instruction_addr")) > 0 { text(frame, "module") } else { "" })
+    if !module.is_empty() { w.field_str("module", module) }
     if !written.context.is_empty() { copy_fields(mut w, std.json.Cursor.new(std.bytes.of_str(written.context)), "") }
     copy_fields(mut w, frame, REPLACED)
     w.end_object()
     w.finish_bytes()
+}
+
+/// Code of others that was built into the app.
+fn is_foreign(file: str) -> bool {
+    for mark in ["node_modules/", "/Pods/", "/usr/include/", "/Applications/Xcode", "/rustc/", "/.cargo/", "/SourcePackages/checkouts/"] { if file.contains(mark) { return true } }
+    file.starts_with("Pods/")
 }
 
 @derive(sql.Row)

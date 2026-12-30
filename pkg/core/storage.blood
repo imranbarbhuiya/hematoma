@@ -1,7 +1,7 @@
 namespace hematoma.core
 
 /// The format of the database, in `user_version`.
-pub const FORMAT: i64 = 6
+pub const FORMAT: i64 = 7
 /// Loose errors of one issue are packed together once there are this many.
 pub const PACK: u64 = 32
 pub const MAX_ERROR: u64 = 1_048_576
@@ -115,6 +115,12 @@ const SINCE_5: str = """
     CREATE TABLE chores(issue INTEGER PRIMARY KEY, open INTEGER NOT NULL, tries INTEGER NOT NULL, next INTEGER NOT NULL);
     """
 
+/// What 0.5 added. An upload that is one file with debug information has the id of it.
+const SINCE_6: str = """
+    ALTER TABLE uploads ADD COLUMN debug BLOB;
+    ALTER TABLE uploads ADD COLUMN name TEXT NOT NULL DEFAULT '';
+    """
+
 @derive(Copy)
 pub struct WrongFormat { found: i64 }
 
@@ -130,10 +136,11 @@ pub fn initialize() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, Wrong
     let found = sql.sqlite.Sqlite.pragma_i64("user_version")?
     if found == FORMAT { return }
     let steps = match found {
-        0 => "$SCHEMA;$SINCE_3;$SINCE_4;$SINCE_5",
-        3 => "$SINCE_3;$SINCE_4;$SINCE_5",
-        4 => "$SINCE_4;$SINCE_5",
-        5 => SINCE_5.clone(),
+        0 => "$SCHEMA;$SINCE_3;$SINCE_4;$SINCE_5;$SINCE_6",
+        3 => "$SINCE_3;$SINCE_4;$SINCE_5;$SINCE_6",
+        4 => "$SINCE_4;$SINCE_5;$SINCE_6",
+        5 => "$SINCE_5;$SINCE_6",
+        6 => SINCE_6.clone(),
         _ => fail WrongFormat { found },
     }
     sql.exec_script("BEGIN;$steps;PRAGMA user_version = $FORMAT;COMMIT")?
