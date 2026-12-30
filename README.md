@@ -1,6 +1,6 @@
 # Hematoma
 
-An error tracker that keeps every error. It is one program of 8 to 9 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood). [hematoma.parbez.me](https://hematoma.parbez.me) has a dashboard to try, the guides and the API.
+An error tracker that keeps every error. It is one program of 5.9 to 6.9 MB with one SQLite file, written in [Blood](https://github.com/anomalyco/blood). [hematoma.parbez.me](https://hematoma.parbez.me) has a dashboard to try, the guides and the API.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
@@ -277,11 +277,15 @@ done
 
 ## Build it
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.25:
+With Node 24, Clang, and [Blood](https://github.com/anomalyco/blood) 0.0.25:
 
 ```sh
-blood build apps/hematoma --release -o hematoma
+blood pkg fetch
+node build.mjs -o hematoma
+wc -c hematoma
 ```
+
+The Linux releases link musl statically. On Ubuntu 24.04 install `musl-dev clang-20 lld-20`, set `BLOOD_CC=/usr/bin/clang-20` and add `--target x86_64-unknown-linux-musl` or `--target aarch64-unknown-linux-musl` to the Node command.
 
 ## Security
 

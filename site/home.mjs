@@ -19,7 +19,7 @@ export function home({ SITE, BASE, PROMPT, draw, code, tabs, icon, sheet, target
   <p class="after">No agent? ${link('/docs/install/', 'Do it by hand')}, or <a href="#try">try the dashboard</a> first.</p></div>
   <div class="stage">${draw.hero()}<button type="button" class="button" id="throw" hidden>${icon('bell')}<span>Throw an error</span></button></div>
   <ol class="parts" aria-label="What is in the drawing">
-    ${part(1, 'The program', '8 to 9 MB. It needs nothing else.', ['macOS', 'Linux', 'Docker'])}
+    ${part(1, 'The program', '5.9 to 6.9 MB. It needs nothing else.', ['macOS', 'Linux', 'Docker'])}
     ${part(2, 'The file', 'SQLite. All your errors are in it.', ['SQLite'])}
     ${part(3, 'Your agent', 'Any that can read a page and run a command.', targets.map((target) => target.name))}
     ${part(4, 'Your app', 'With a Sentry SDK, or anything that sends JSON.', ['Node', 'Python', 'React', 'Ruby', 'PHP', 'Go'])}

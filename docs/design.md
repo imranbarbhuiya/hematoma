@@ -11,6 +11,16 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 
 ## The release build
 
+Run `node build.mjs -o hematoma` and measure the unpacked program with `wc -c hematoma`. The build uses the generic CPU for the target. Clang can see the whole program at link time, including the copies of a function that Blood makes for different types. The linker can then remove unused code and share common instructions. Outlining short sequences of instructions can put extra calls inside the query loop, so the linker shares them only when the saving is large.
+
+Blood can put the inner loop of a query in the same compilation unit as code that runs once at startup. The release build optimises the functions seen most often while storing and reading errors for speed. Their small helpers get the same settings. It optimises the rest for size.
+
+To update that list, build with `blood build apps/hematoma --release --symbols -o hematoma`. Run `bench/run.mjs` for each SDK as in [the benchmark guide](../bench/README.md). Run `sample PID 3 1` on macOS for each of the two successive server processes and save the reports as `write-node.txt`, `read-node.txt` and likewise for Python. Run `node build/profile.mjs write-*.txt --read read-*.txt > build/hot.txt` to keep the functions found at the top of a stack and the common callers in the writer. The reports stay out of the repository.
+
+At link time the build checks that each name in `build/hot.txt` matched a definition, including those in cached objects. Names with the `darwin:` prefix apply only to macOS. The Clang version, the profile and the scripts that transform or link the code determine the compiler cache key.
+
+The release build checks the Blood version.
+
 The dashboard, the guide and the list of tools are Brotli streams inside the program. The server unpacks them once before it starts the workers, using the decoder it already needs for incoming envelopes. All workers share the same text. A command that only talks to a server never unpacks it.
 
 ## Taking an error in
