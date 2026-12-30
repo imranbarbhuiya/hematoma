@@ -32,7 +32,7 @@ test('the command line page has every command and option', () => {
 })
 
 test('the MCP page has every tool', () => {
-  const [, tools] = read('../apps/hematoma/mcp.blood').match(/const TOOLS: str = r##"([\s\S]*?)"##/)
+  const tools = read('../apps/hematoma/tools.json')
   same([...read('pages/agents/mcp.md').matchAll(/^\| `([a-z_]+)` \|/gm)].map((found) => found[1]), JSON.parse(tools).map((tool) => tool.name))
 })
 

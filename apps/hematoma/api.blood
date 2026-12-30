@@ -198,9 +198,9 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
         ENVELOPE | STORE | REPORT => take_errors(mut places, mut last, wires, route, req)?,
         PREFLIGHT => .Reply(http.Response.no_content()),
         ORGANIZATION | RELEASE | UPLOAD_OPTIONS | CHUNK | ASSEMBLE => upload_maps(route, req)?,
-        PAGE => .Reply(asset(INDEX_HTML, "text/html; charset=utf-8")),
-        SCRIPT => .Reply(asset(APP_JS, "text/javascript; charset=utf-8")),
-        STYLE => .Reply(asset(APP_CSS, "text/css; charset=utf-8")),
+        PAGE => .Reply(asset(wires.assets.page, "text/html; charset=utf-8")),
+        SCRIPT => .Reply(asset(wires.assets.script, "text/javascript; charset=utf-8")),
+        STYLE => .Reply(asset(wires.assets.style, "text/css; charset=utf-8")),
         HEALTH => {
             let _ = sql"SELECT 1".scalar<i64>()?
             .Reply(if wires.pulse.stuck.load(.Acquire) == 0 { http.Response.text(200, "ok") } else { http.Response.text(503, "Nothing can be written to the database") })
@@ -209,13 +209,13 @@ fn answer(access: Access, door: std.sync.Mutex<Door>, mut places: hematoma.core.
         INVITED => .Reply(who_is_invited(access, req)?),
         JOIN => join(access, req)?,
         LOGOUT => .Reply(if !from_own_page(access, req) { refused(403, "Another site sent this") } else { http.Response.no_content().with_header("Set-Cookie", "hematoma=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") }),
-        GUIDE => .Reply(http.Response.text(200, guide(own_address(req), !access.password.is_empty())).with_content_type("text/markdown; charset=utf-8")),
+        GUIDE => .Reply(http.Response.text(200, guide(wires.assets.guide, own_address(req), !access.password.is_empty())).with_content_type("text/markdown; charset=utf-8")),
         ONLY_POST => .Reply(refused(405, "MCP needs POST").with_header("Allow", "POST")),
         CONNECT => connect(access, req),
         _ => match visitor(access, door, req, now_ms())? {
             .Known { caller, home } => {
                 let base = if home.is_empty() { own_address(req) } else { home }
-                if route == MCP { return mcp(req, base, caller, mut places)? }
+                if route == MCP { return mcp(req, base, caller, mut places, wires.assets.tools)? }
                 match manage(access, door, mut places, wires, setup, route, req, base, caller)? {
                     .Change(change) => .Act { call: "", by: caller, change },
                     next => next,

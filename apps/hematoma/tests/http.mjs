@@ -107,8 +107,11 @@ test('the dashboard needs the password', async () => {
     assert.equal(out.headers.has('set-cookie'), status === 204)
     assert.equal(out.headers.get('cache-control'), 'no-store')
   }
-  const page = await fetch(server.url)
-  assert.match(page.headers.get('content-security-policy'), /script-src 'self'/)
+  for (const [path, file] of [['/', 'index.html'], ['/app.js', 'app.js'], ['/app.css', 'app.css']]) {
+    const page = await fetch(server.url + path)
+    assert.match(page.headers.get('content-security-policy'), /script-src 'self'/)
+    assert.deepEqual(Buffer.from(await page.arrayBuffer()), readFileSync(new URL('../web/' + file, import.meta.url)), path)
+  }
   await server.stop()
 })
 

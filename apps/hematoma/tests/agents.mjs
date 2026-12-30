@@ -1,6 +1,7 @@
 // node agents.mjs BINARY. Tests what coding agents use: codes and tokens, events, and MCP.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -208,6 +209,7 @@ test('MCP: tools do what the dashboard does, except deleting errors', async () =
   const token = await connect(server)
   const call = (name, args) => tool(server, token, name, args)
   const { tools } = await result(server, token, 'tools/list')
+  assert.deepEqual(tools, JSON.parse(readFileSync(new URL('../tools.json', import.meta.url), 'utf8')))
   for (const { name, inputSchema } of tools) assert.ok(name && inputSchema.type === 'object')
   assert.deepEqual(tools.filter(({ name }) => name.includes('delete')).map(({ name }) => name), ['delete_alert'])
   const project = JSON.parse((await call('create_project', { name: 'shop', repo: 'me/shop' })).text)

@@ -2,7 +2,7 @@ namespace hematoma.app
 
 test "no two routes are the same" {
     let b = http.RouterBuilder.new()
-    let wires = Wires.new(0)
+    let wires = Wires.new(0)?
     defer { wires.release() }
     provide { Routes(wires) } { http.Exchange.routes(mut b)? }
     let _ = b.compile()?

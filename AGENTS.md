@@ -12,7 +12,7 @@
 - A change of the tables, or of what `people` finds in an error, needs a new `FORMAT`.
 - To release: set the version in `main.blood` and both `package.blood`, write `CHANGELOG.md`, and push the tag. The release stays a draft until you publish it.
 
-`pkg/core` reads, groups, stores and deletes errors. `apps/hematoma` is the server. After a change in `apps/hematoma/web`, run `node apps/hematoma/embed.mjs`.
+`pkg/core` reads, groups, stores and deletes errors. `apps/hematoma` is the server. After a change in `apps/hematoma/web` or `apps/hematoma/tools.json`, run `node apps/hematoma/embed.mjs`.
 
 `site` is the website. `npm ci --prefix site`, then `node site/build.mjs URL` makes `site/dist`, and `node site/serve.mjs` shows it. `npm run deploy --prefix site` builds it for https://hematoma.parbez.me, checks it and puts it there. The home page has its text twice: `home.mjs` for people and `pages/index.md` for agents. After a change of the API, a command, a tool or the text of errors, `site/check.mjs` says what the website has wrong.
 

@@ -1,8 +1,8 @@
 namespace hematoma.app
 
 /// What an agent has to do to set everything up, for this server.
-fn guide(base: str, locked: bool) -> str {
-    let text = without(AGENTS_MD, if locked { "open" } else { "password" })
+fn guide(template: str, base: str, locked: bool) -> str {
+    let text = without(template, if locked { "open" } else { "password" })
     for mark in ["{{password}}\n", "{{/password}}\n", "{{open}}\n", "{{/open}}\n", "{{password}}", "{{/password}}"] { text = text.replace(mark, "") }
     text = text.replace("MCP_AUTH", if locked { " --header \"Authorization: Bearer TOKEN\"" } else { "" })
     text.replace(" AUTH", if locked { " -H @\"$$HOME/.config/hematoma/header\"" } else { "" }).replace("ADDRESS", base)

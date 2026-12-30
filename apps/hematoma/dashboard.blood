@@ -1,0 +1,25 @@
+namespace hematoma.app
+
+/// All workers read the same copy. Only the server unpacks it, before the workers start.
+struct Assets {
+    page: str
+    script: str
+    style: str
+    guide: str
+    tools: str
+}
+
+fn Assets.load() -> Assets fails { Stop } {
+    Assets {
+        page: embedded(INDEX_HTML)?,
+        script: embedded(APP_JS)?,
+        style: embedded(APP_CSS)?,
+        guide: embedded(AGENTS_MD)?,
+        tools: embedded(TOOLS)?,
+    }
+}
+
+fn embedded(bytes: [u8]) -> str fails { Stop } {
+    let body = brotli.decompress(bytes, brotli.DEFAULT_MAX_OUT) ?? fail Stop { why: "The files in Hematoma are damaged" }
+    std.text.from_utf8(body) ?? fail Stop { why: "The files in Hematoma are damaged" }
+}
