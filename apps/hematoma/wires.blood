@@ -3,6 +3,7 @@ namespace hematoma.app
 // How the tasks of the server reach each other. Each waits at its own channel, and nobody waits for a full one.
 
 struct Wires {
+    assets: Assets
     writes: std.sync.Channel<Write>
     blocks: std.sync.Channel<hematoma.core.UnpackedErrors>
     packed: std.sync.Channel<Option<hematoma.core.PackedErrors>>
@@ -25,8 +26,10 @@ struct Wires {
     pulse: Pulse
 }
 
-fn Wires.new(now: i64) -> Wires {
+fn Wires.new(now: i64) -> Wires fails { Stop } {
+    let assets = Assets.load()?
     Wires {
+        assets,
         writes: std.sync.Channel.new<Write>(WAITING),
         blocks: std.sync.Channel.new<hematoma.core.UnpackedErrors>(1),
         packed: std.sync.Channel.new<Option<hematoma.core.PackedErrors>>(1),

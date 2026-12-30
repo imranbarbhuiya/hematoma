@@ -9,6 +9,10 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 - Its own way in is one JSON object, with every part optional, so that anything that can send HTTP can report an error.
 - Not planned: tracing, session replay and crashes of native mobile apps.
 
+## The release build
+
+The dashboard, the guide and the list of tools are Brotli streams inside the program. The server unpacks them once before it starts the workers, using the decoder it already needs for incoming envelopes. All workers share the same text. A command that only talks to a server never unpacks it.
+
 ## Taking an error in
 
 A worker unpacks the request, finds the project by its key, and reads what the lists need. Each worker remembers the last key it found and what to hide. A deletion or a change of hiding rules invalidates every worker’s copy before the writer replies. As it checks the JSON it remembers the first value of each field it needs, even if that value is null or the name is escaped. A part with an odd shape is left out, and the error is still kept. Only what is not one JSON object, is nested deeper than 127 levels, or is over 1 MiB, is refused.

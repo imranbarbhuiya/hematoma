@@ -172,11 +172,11 @@ fn start(options: Options, password: str) needs { std.sys.Host, std.tasks.Tasks,
     }
 }
 
-fn serve(access: Access, address: u32, keep: i64, limit: i64, setup: Setup) needs { sql.Db, http.SseHub, std.sys.Host, std.tasks.Tasks, Disk } fails { std.sys.IoError } {
+fn serve(access: Access, address: u32, keep: i64, limit: i64, setup: Setup) needs { sql.Db, http.SseHub, std.sys.Host, std.tasks.Tasks, Disk } fails { std.sys.IoError, Stop } {
     // Before any thread starts, so that all of them leave the signals to this one.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
-    let wires = Wires.new(now_ms())
+    let wires = Wires.new(now_ms())?
     defer { wires.release() }
     let door = std.sync.Mutex.new(Door.new()?)
     defer { let _ = door.into_inner() }
