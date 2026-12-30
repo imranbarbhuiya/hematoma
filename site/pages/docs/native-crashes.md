@@ -12,7 +12,7 @@ A crash of a compiled app comes in as addresses, or with the short names that R8
 | Android, Kotlin and Java | `mapping.txt` of R8 or ProGuard |
 | Android and Linux, C, C++ and Rust | The program or `.so` with its debug information |
 
-Swift, Objective-C, C, C++ and Rust are read. Only 64-bit builds are, and no Windows programs or minidumps.
+Swift, Objective-C, C, C++ and Rust are read. Only 64-bit code is, and no Windows programs or minidumps. The 32-bit parts of an Android app are left out, and so is the source code that `--include-sources` sends along.
 
 ## Give your build a key
 

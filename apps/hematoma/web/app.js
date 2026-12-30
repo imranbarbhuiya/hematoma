@@ -678,7 +678,7 @@ function issuePrompt(issue, text) {
 const line = (text) => h('pre', { class: 'raw' }, text)
 
 function uploadRow({ added, state, maps, note }) {
-  const files = `${number.format(maps)} ${maps === 1 ? 'map' : 'maps'}`
+  const files = maps ? `${number.format(maps)} ${maps === 1 ? 'file' : 'files'}` : 'Nothing to keep'
   const what = { reading: 'It is being read', failed: 'It failed', done: files }[state]
   return h('li', {}, h('p', {}, h('strong', {}, ago(added)), ` ${what}`), note ? h('p', { class: state === 'failed' ? 'wrong small' : 'soft small' }, `${note}.`) : null)
 }
