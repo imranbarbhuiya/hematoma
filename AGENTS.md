@@ -19,6 +19,7 @@
 ```sh
 blood check && blood lint && blood test pkg/ apps/
 node build.mjs -o hematoma
+node build/check.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/http.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/agents.mjs ./hematoma
 node --test-force-exit apps/hematoma/tests/cli.mjs ./hematoma

@@ -13,7 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-15 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -26,8 +29,12 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test pkg/ apps/
-      - run: blood build apps/hematoma --release -o hematoma
-      - run: ls -l hematoma
+      - if: matrix.target
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -yqq musl-dev clang-20 lld-20
+          echo 'BLOOD_CC=/usr/bin/clang-20' >> "$GITHUB_ENV"
+      - run: node build.mjs ${{ matrix.target && format('--target {0}', matrix.target) }} -o hematoma
+      - run: node build/check.mjs ./hematoma ${{ matrix.target && format('--target {0}', matrix.target) }}
       - run: node --test-force-exit apps/hematoma/tests/http.mjs ./hematoma
       - run: node --test-force-exit apps/hematoma/tests/agents.mjs ./hematoma
       - run: node --test-force-exit apps/hematoma/tests/cli.mjs ./hematoma
