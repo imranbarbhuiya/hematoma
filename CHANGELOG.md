@@ -2,6 +2,7 @@
 
 ## 0.4.1
 
+- **Smaller.** The unpacked program is 5.9 to 6.9 MB, including the dashboard. [Build it](README.md#build-it) to measure it.
 - **Faster.** It stores about twice as many errors a second, still with each one on the disk before it answers. In a file with a million errors on an M2 Mac mini, the list of issues is 14 times faster, and an issue or the errors of a person open in under a millisecond. [bench/README.md](bench/README.md) says how to measure it.
 - **A token for GitHub is checked before it is saved.** If it is wrong, over, for another repository, or may not write issues, the dashboard says which.
 - **Remove** is beside each release in the dashboard, no longer below it.

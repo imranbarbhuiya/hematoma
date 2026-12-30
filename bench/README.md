@@ -4,7 +4,12 @@ Use an idle machine, Node 24, Python 3 and a C compiler. Build each revision wit
 
 ```sh
 # Run this in each checkout, naming the outputs before and after.
-blood build apps/hematoma --release -o hematoma
+blood pkg fetch
+if test -f build.mjs; then
+  node build.mjs -o hematoma
+else
+  BLOOD_CPU=generic MACOSX_DEPLOYMENT_TARGET=15.0 blood build apps/hematoma --release -o hematoma
+fi
 wc -c ./before ./after
 
 bench/errors/make.sh 30000

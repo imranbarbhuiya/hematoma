@@ -22,18 +22,20 @@ jobs:
       BLOOD_CPU: generic
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
       - uses: ./.github/actions/setup-blood
       - if: matrix.target
-        run: sudo apt-get update -qq && sudo apt-get install -yqq musl-dev
-      - run: mkdir -p dist/${{ matrix.name }} && blood build apps/hematoma --release ${{ matrix.target && format('--target {0}', matrix.target) }} -o dist/${{ matrix.name }}/hematoma
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -yqq musl-dev clang-20 lld-20
+          echo 'BLOOD_CC=/usr/bin/clang-20' >> "$GITHUB_ENV"
+      - run: mkdir -p dist/${{ matrix.name }} && node build.mjs ${{ matrix.target && format('--target {0}', matrix.target) }} -o dist/${{ matrix.name }}/hematoma
       - if: runner.os == 'macOS'
         run: vtool -show-build dist/${{ matrix.name }}/hematoma | grep 'minos 15.0'
       - run: file dist/*/hematoma && ls -l dist/*/hematoma && dist/${{ matrix.name }}/hematoma --version
       - if: github.ref_type == 'tag'
         run: test "$(dist/${{ matrix.name }}/hematoma --version)" = "hematoma ${GITHUB_REF_NAME#v}"
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
       - run: node --test-force-exit apps/hematoma/tests/http.mjs dist/${{ matrix.name }}/hematoma
       - run: node --test-force-exit apps/hematoma/tests/agents.mjs dist/${{ matrix.name }}/hematoma
       - run: node --test-force-exit apps/hematoma/tests/cli.mjs dist/${{ matrix.name }}/hematoma
