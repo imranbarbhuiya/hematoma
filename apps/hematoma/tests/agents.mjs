@@ -330,18 +330,19 @@ test('an agent that was removed hears nothing more, however busy it is', async (
   await server.stop()
 })
 
-test('one agent leaves room for others, and whoever goes away does too', async () => {
+test('one agent leaves room for others, and whoever goes away does too once the wait is over', async () => {
   const server = await start(binary, join(newFolder(), 'a.db'))
   const token = await connect(server)
   const stop = new AbortController()
-  const wait = (options) => fetch(`${server.url}/v1/events?wait=20`, { headers: as(token), ...options }).then((r) => r.status, () => 'gone')
+  const wait = (options) => fetch(`${server.url}/v1/events?wait=4`, { headers: as(token), ...options }).then((r) => r.status, () => 'gone')
   const held = Array.from({ length: 20 }, () => wait({ signal: stop.signal }))
   await pause(700)
   assert.equal(await wait(), 429)
   assert.equal((await server.api('/v1/events?wait=1')).status, 200)
   stop.abort()
   assert.deepEqual(new Set(await Promise.all(held)), new Set(['gone']))
-  await pause(700)
+  // A client that only ended its half of the connection looks the same, and still wants its answer.
+  await pause(5_000)
   assert.equal((await fetch(`${server.url}/v1/events?wait=1`, { headers: as(token) })).status, 200)
   await server.stop()
 })

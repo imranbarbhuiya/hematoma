@@ -277,7 +277,7 @@ done
 
 ## Build it
 
-With Node 24, Clang, and [Blood](https://github.com/anomalyco/blood) 0.0.25:
+With Node 24, Clang, and [Blood](https://github.com/anomalyco/blood) 0.0.26:
 
 ```sh
 blood pkg fetch

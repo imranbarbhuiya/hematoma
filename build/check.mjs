@@ -26,7 +26,7 @@ try {
   writeFileSync(profile, 'std.os.args\n')
   const app = join(directory, 'apps/hematoma')
   mkdirSync(app, { recursive: true })
-  writeFileSync(join(directory, 'workspace.blood'), 'Workspace {\n    members: ["apps/*"]\n    toolchain: "0.0.25"\n}\n')
+  writeFileSync(join(directory, 'workspace.blood'), 'Workspace {\n    members: ["apps/*"]\n    toolchain: "0.0.26"\n}\n')
   writeFileSync(join(app, 'package.blood'), 'Package {\n    name: "hematoma.app"\n    entry: "hematoma.app.main"\n}\n')
   const source = `namespace hematoma.app
 

@@ -31,7 +31,7 @@ function driver(clang) {
 
 function release(args) {
   const version = execFileSync('blood', ['--version'], { encoding: 'utf8' })
-  if (!version.startsWith('blood 0.0.25 ')) throw new Error('The release build needs Blood 0.0.25')
+  if (!version.startsWith('blood 0.0.26 ')) throw new Error('The release build needs Blood 0.0.26')
   const clang = process.env.BLOOD_CC || 'clang'
   execFileSync('blood', ['--frozen', 'build', 'apps/hematoma', '--release', '--lto', 'full', ...args], {
     stdio: 'inherit',

@@ -124,7 +124,7 @@ Make [a copy](/docs/backups#one-more-now) first. A new version may change the fi
 
 ## Build it yourself
 
-With Node 24, Clang, and [Blood](https://github.com/anomalyco/blood) 0.0.25, in a copy of [the repository](https://github.com/imranbarbhuiya/hematoma):
+With Node 24, Clang, and [Blood](https://github.com/anomalyco/blood) 0.0.26, in a copy of [the repository](https://github.com/imranbarbhuiya/hematoma):
 
 ```sh
 blood pkg fetch

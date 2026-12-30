@@ -1,6 +1,6 @@
 # Measuring Hematoma
 
-Use an idle machine, Node 24, Python 3 and a C compiler. Build each revision with Blood 0.0.25 and keep the two executables. Run the scripts from the root of the newer checkout. Generate the errors once so that both programs see the same bytes.
+Use an idle machine, Node 24, Python 3 and a C compiler. Build each revision with Blood 0.0.26 and keep the two executables. Run the scripts from the root of the newer checkout. Generate the errors once so that both programs see the same bytes.
 
 ```sh
 # Run this in each checkout, naming the outputs before and after.

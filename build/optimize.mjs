@@ -33,7 +33,7 @@ function speedFunctions(ir, matched) {
   return speed
 }
 
-// Apply Blood 0.0.25's --opt z policy to the remaining functions. A single
+// Apply Blood 0.0.26's --opt z policy to the remaining functions. A single
 // shard can contain hundreds of unrelated bodies, so do this per definition.
 export function optimize(ir) {
   const matched = new Set()

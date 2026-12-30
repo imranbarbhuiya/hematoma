@@ -35,5 +35,6 @@ for (const [name, hits] of callers) if (hits >= 10) hot.add(name)
 for (const [name, hits] of frames) {
   if (hits >= 30 && /^(std\.compress\.|std\.json\.|hematoma\.core_)/.test(name)) hot.add(name)
 }
-// The full-sync helper is specific to macOS. Linux goes straight to fsync.
-for (const name of [...hot].sort()) console.log(name === 'std.fcntl_or_fsync' ? 'darwin:' + name : name)
+// Linux goes straight to fsync and waits in its own way.
+const darwin = new Set(['std.fcntl_or_fsync', 'std.sys.darwin_wait'])
+for (const name of [...hot].sort()) console.log(darwin.has(name) ? 'darwin:' + name : name)
