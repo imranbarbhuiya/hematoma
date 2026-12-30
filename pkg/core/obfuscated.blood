@@ -13,17 +13,21 @@ const MAX_CLASS: u64 = 4_194_304
 /// Java can't have more lines in a file.
 const LAST_LINE: u64 = 65_535
 
+/// Where the lines about a class are in the file, and its short name. There can be very many.
 @derive(Copy)
 struct ClassPart {
-    from: u64
-    to: u64
+    from: u32
+    to: u32
+    name: u32
+    name_end: u32
 }
 
-fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i64) needs { sql.Db } fails { sql.Error, BadUpload } {
+/// Returns what is not as good as it could be, or "".
+fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i64) -> str needs { sql.Db } fails { sql.Error, BadUpload } {
     let file = open_pieces(project, hashes)?
     if file.size > MAX_MAP { fail BadUpload { why: "It is bigger than ${MAX_MAP / 1_048_576} MiB" } }
     let all = file.bytes(0, file.size)?
-    let classes: Vec<(str, ClassPart)> = []
+    let classes: Vec<ClassPart> = []
     // The files of classes whose names don't tell them, by the real names.
     let files: Map<str, str> = Map.new()
     let current = ""
@@ -33,10 +37,12 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
         if all[at] != ' ' && all[at] != '#' {
             if classes.len() > 0 {
                 let last = classes.len() - 1
-                classes[last].1.to = at
+                classes[last].to = at.to_u32()
             }
             if class_names(std.text.from_utf8_lossy(all[at..end])) is .Some((real, given)) {
-                classes.push((given, ClassPart { from: at, to: all.len() }))
+                // It is the end of the line, before a colon.
+                let row_end = at + std.text.from_utf8_lossy(all[at..end]).trim_end().len() - 1
+                classes.push(ClassPart { from: at.to_u32(), to: all.len().to_u32(), name: (row_end - given.len()).to_u32(), name_end: row_end.to_u32() })
                 current = real
             }
         } else if all[at] == '#' && !current.is_empty() && file_in(all[at..end]) is .Some(file) {
@@ -45,21 +51,23 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
         at = end + 1
     }
     if classes.is_empty() { fail BadUpload { why: "It names no classes" } }
-    std.slice.sort_by(mut classes) { x, y => std.Ord.cmp(x.0, y.0) }
+    std.slice.sort_by(mut classes) { x, y => std.bytes.cmp(all[x.name.to_u64()..x.name_end.to_u64()], all[y.name.to_u64()..y.name_end.to_u64()]) }
     let blocks: Vec<Vec<u8>> = []
     let first: Vec<str> = []
     let out = std.bytes.Bytes.new()
-    for (given, part) in classes {
+    let cut = ""
+    for part in classes {
+        let to = part.to.to_u64()
         if out.len() >= CLASSES {
             blocks.push(std.compress.zstd.compress(out))
             out.truncate(0)
         }
-        if out.is_empty() { first.push(given.clone()) }
-        let i = part.from
+        if out.is_empty() { first.push(std.text.from_utf8_lossy(all[part.name.to_u64()..part.name_end.to_u64()])) }
+        let i = part.from.to_u64()
         let begin = out.len()
         let others: Map<str, bool> = Map.new()
-        while i < part.to && out.len() - begin < MAX_CLASS {
-            let end = std.bytes.find_byte(all, i, part.to, '\n')
+        while i < to && out.len() - begin < MAX_CLASS {
+            let end = std.bytes.find_byte(all, i, to, '\n')
             let line = all[i..if end > i && all[end - 1] == '\r' { end - 1 } else { end }]
             i = end + 1
             if line.len() == 0 { continue }
@@ -81,15 +89,17 @@ fn add_mapping(project: i64, debug: Vec<u8>, name: str, hashes: Vec<u8>, now: i6
                 }
             }
         }
+        if i < to && cut.is_empty() { cut = "The class ${short(std.text.from_utf8_lossy(all[part.name.to_u64()..part.name_end.to_u64()]))} is bigger than ${MAX_CLASS / 1_048_576} MiB, so its last methods keep their short names" }
     }
     blocks.push(std.compress.zstd.compress(out))
     sql.tx_write { mut tx: sql.Tx =>
-        let (id, before) = begin_map(tx, project, debug, name, now)?
+        let (id, before) = begin_map(tx, project, debug, .Classes, name, now)?
         let list = std.compress.zstd.compress(std.bytes.of_str(std.text.join(first, "\n")))
         let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, $DIRECTORY, $list)")?
         for i in 0..blocks.len() { let _ = tx.exec(sql"INSERT INTO map_blocks(map, at, body) VALUES($id, ${i.to_i64() + 1}, ${blocks[i]})")? }
         for text in before { remove_unused_text(tx, text.id)? }
     }?
+    cut
 }
 
 /// The name of the file from `# {"id":"sourceFile","fileName":"Cart.kt"}`.

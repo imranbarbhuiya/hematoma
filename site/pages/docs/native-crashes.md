@@ -56,7 +56,7 @@ Mappings need `sentry-cli` from version 3. Version 2 works with `SENTRY_EXPERIME
 
 Files are matched by the id that the compiler or the plugin gave the build, not by its version. So upload those of the very build that you release: another build of the same code has another id.
 
-One file can be up to 1 GB, and a mapping up to 128 MB. Reading one takes about twice its size in memory. What Hematoma keeps of it is far smaller.
+One file can be up to 1 GB, and a mapping up to 128 MB. Reading one takes about twice its size in memory, and a mapping about three times. What Hematoma keeps of it is far smaller.
 
 ## Check that it worked
 

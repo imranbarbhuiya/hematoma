@@ -213,7 +213,7 @@ fn read_dwarf(o: ObjectFile, mut info: Pieces, mut lines: Pieces, stops: () -> b
             break
         }
         let unit = info.bytes(units.at + at, size + 4)?
-        try { d.read_unit(unit, at, mut lines, programs)? } catch {
+        try { d.read_unit(unit, at, mut lines, programs, stops)? } catch {
             Cut {} => { d.damaged += 1 },
             _ => ?
         }
@@ -235,7 +235,7 @@ fn Dwarf.fits(d: Dwarf) fails { BadUpload } { if d.rows.len() * 12 + d.copies.le
 const TOO_MUCH: BadUpload = BadUpload { why: "It has far more code than its size allows" }
 
 @overflow(wrap)
-fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: Section) needs { sql.Db } fails { sql.Error, BadUpload, Cut } {
+fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: Section, stops: () -> bool) needs { sql.Db } fails { sql.Error, BadUpload, Cut, Stopped } {
     let i: u64 = 4
     let unit = Unit { at, version: number(b, mut i, 2)?, wide: 8, str_base: 8, addr_base: 8, rnglists_base: 12, low: 0, program: NOWHERE }
     let shapes: u64 = 0
@@ -258,7 +258,12 @@ fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: 
     shapes_read?
     let levels: Vec<Nesting> = []
     let first = true
+    let asked = d.work
     while i < b.len() {
+        if d.work - asked > 4_000_000 {
+            if stops() { fail Stopped {} }
+            asked = d.work
+        }
         let place = i
         let n = long_number(b, mut i)?
         if n == 0 {
@@ -270,6 +275,8 @@ fn Dwarf.read_unit(mut d: Dwarf, b: [u8], at: u64, mut lines: Pieces, programs: 
             continue
         }
         let shape = d.shapes.find(n)?
+        // Many kinds of fields take no bytes.
+        d.works((shape.to - shape.from).to_u64() * 8 + 1)?
         let fields = d.fields(b, mut i, shape, unit)?
         let level = if levels.is_empty() { Nesting { scope: NOWHERE, code: 0, parts: 0, inside: false, depth: 0 } } else { levels[levels.len() - 1] }
         level.parts = 0
@@ -619,7 +626,7 @@ fn Dwarf.read_lines(mut d: Dwarf, mut lines: Pieces, programs: Section, at: u64,
                     if length == 0 || !inside(i, length, b.len()) { fail Cut {} }
                     match b[i] {
                         1 => {
-                            if kept { d.add_row(address, NOWHERE, 0, mut last) }
+                            if kept { d.add_row(address, NOWHERE, 0, mut last)? }
                             address = 0
                             file = 1
                             line = 1
@@ -643,8 +650,7 @@ fn Dwarf.read_lines(mut d: Dwarf, mut lines: Pieces, programs: Section, at: u64,
                 _ => for _ in 0..number_at(b, lengths + op - 1, 1)? { let _ = long_number(b, mut i)? },
             }
         }
-        if adds && kept { d.add_row(address, files.get_view(file) ?? NOWHERE, std.num.clamp(line, 0, 0x7fff_ffff).to_u32(), mut last) }
-        if i % 1_024 == 0 { d.fits()? }
+        if adds && kept { d.add_row(address, files.get_view(file) ?? NOWHERE, std.num.clamp(line, 0, 0x7fff_ffff).to_u32(), mut last)? }
     }
     d.fits()?
     files
@@ -654,12 +660,13 @@ fn long_byte(n: u64) -> i64 { if n < 128 { n.to_i64() } else { n.to_i64() - 256 
 
 /// Most rows differ only in their column, and don't count.
 @overflow(wrap)
-fn Dwarf.add_row(mut d: Dwarf, address: u64, file: u32, line: u32, mut last: Row) {
+fn Dwarf.add_row(mut d: Dwarf, address: u64, file: u32, line: u32, mut last: Row) fails { BadUpload } {
     if address < d.base || address - d.base >= NOWHERE.to_u64() { return }
     let row = Row { at: (address - d.base).to_u32(), file, line }
     if row.file == last.file && row.line == last.line && row.at >= last.at { return }
     d.rows.push(row)
     last = row
+    if d.rows.len() % 4_096 == 0 { d.fits()? }
 }
 
 fn Dwarf.file_number(mut d: Dwarf, path: str) -> u32 fails { BadUpload } {
