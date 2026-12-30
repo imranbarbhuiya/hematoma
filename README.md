@@ -159,7 +159,7 @@ What must never leave your app has to be taken out there, with `beforeSend` of t
 
 ## Source maps
 
-Errors of minified JavaScript show the code you wrote once your build uploads its source maps. Open the project, choose **Source maps** and make an upload key. Then give your build what it shows:
+Errors of minified JavaScript show the code you wrote once your build uploads its source maps. Open the project, choose **Source maps and debug files** and make an upload key. Then give your build what it shows:
 
 ```sh
 export SENTRY_URL=https://errors.example.com
@@ -175,6 +175,17 @@ npx @sentry/cli sourcemaps upload dist
 ```
 
 Upload before you deploy: an error that comes before its map can be read later, but stays in an issue of its own. Maps are matched by the debug id that `inject` or the plugin adds, not by release. One map can be up to 128 MB, and reading it takes about two and a half times that in memory.
+
+## Native crashes
+
+Crashes of iOS, macOS, Android and Linux apps show functions, files and lines once your build uploads what its compiler wrote about it. Use the same key as for source maps:
+
+```sh
+npx @sentry/cli debug-files upload PATH                    # dSYMs, and .so files and programs with debug information
+npx @sentry/cli upload-proguard --uuid UUID mapping.txt    # what R8 renamed in an Android app
+```
+
+The Gradle plugin of the Sentry SDK and the build step of the one for React Native do this by themselves. Files are matched by the id of the build, so upload those of the very build that you release, and before you release it. Reading one takes about twice its size in memory. [More about it](https://hematoma.parbez.me/docs/native-crashes/)
 
 ## Agents
 
@@ -237,7 +248,7 @@ The file doesn't get smaller by itself, but new errors use the space again, and 
 ## What you get
 
 - **Every error, as it was sent,** without its passwords and keys. An error that was answered with 200 is on the disk. Only when over 10,000 of one issue or 256 MiB of one project come in an hour, the rest are just counted. `--limit 0` lifts the first of these.
-- **Your code, not the minified one.** With source maps, every frame shows the file, the function and the lines around it.
+- **Your code, not the minified one.** With source maps, every frame shows the file, the function and the lines around it. Crashes of native code show the function, the file and the line.
 - **Issues that stay together.** Another line number, another customer or another depth of recursion does not make a new issue.
 - **Search by person.** Type the id or email address of the customer who wrote to you, and get their errors.
 - **Agents that help.** They set it up, read the errors, and wake up when a new one comes.

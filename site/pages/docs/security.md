@@ -23,7 +23,7 @@ Somebody who isn't an owner sees the projects that an owner gave them, and so do
 | What | Begins with | What it can do | Secret |
 |---|---|---|---|
 | Key of a project, in its DSN | | Send errors | No |
-| Upload key | | Upload source maps | Yes |
+| Upload key | | Upload source maps and debug files | Yes |
 | Link of an invitation | `hmi_` | Set the password of one person, once, for a week | Yes |
 | Code for an agent | `hmc_` | Be traded for a token, once, for an hour | Yes |
 | Token of an agent | `hma_` | [What its person can do](/agents#what-an-agent-can-do), but not delete errors | Yes |

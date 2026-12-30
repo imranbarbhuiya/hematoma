@@ -28,7 +28,7 @@ The agent then
 2. adds the project,
 3. adds the SDK to your app,
 4. sends a test error through the app and looks whether it arrived,
-5. sets up source maps, if your code is minified,
+5. sets up source maps or debug files, if your code is minified or compiled,
 6. adds an alert, if you want one,
 7. connects itself, so that it can read issues later,
 8. and tells you what it changed.
@@ -57,7 +57,7 @@ hematoma listen --project shop
 | Resolve, reopen, assign, comment and link issues | Merge issues, or make them on GitHub |
 | Ignore an issue for up to 7 days or 10,000 errors | Ignore it for good |
 | Add projects, add and delete alerts | See, add or remove agents or people |
-| Get the key for source maps | Replace that key |
+| Get the key for source maps and debug files | Replace that key |
 | Say which repository a project has | Change it once it is set |
 | Tell a release | See the log, or change what is hidden |
 

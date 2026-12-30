@@ -56,16 +56,20 @@ export function bundle(maps) {
 const sha1 = (bytes) => createHash('sha1').update(bytes).digest('hex')
 
 /** Returns the last answer, when the server is done with it. */
-export async function upload(server, key, bytes, { skip = () => false } = {}) {
+export async function upload(server, key, bytes, { skip = () => false, debugFile } = {}) {
   const headers = { authorization: `Bearer ${key}` }
-  const base = `${server.url}/api/0/organizations/any`
-  const options = await (await fetch(`${base}/chunk-upload/`, { headers })).json()
+  const options = await (await fetch(`${server.url}/api/0/organizations/any/chunk-upload/`, { headers })).json()
   const chunks = []
   for (let at = 0; at < bytes.length; at += options.chunkSize) chunks.push(bytes.subarray(at, at + options.chunkSize))
+  const checksum = sha1(bytes)
+  const [path, about] = debugFile
+    ? ['projects/any/any/files/difs/assemble/', { [checksum]: { ...debugFile, chunks: chunks.map(sha1) } }]
+    : ['organizations/any/artifactbundle/assemble/', { checksum, chunks: chunks.map(sha1), projects: ['any'] }]
   const ask = async () => {
-    const response = await fetch(`${base}/artifactbundle/assemble/`, { method: 'POST', headers, body: JSON.stringify({ checksum: sha1(bytes), chunks: chunks.map(sha1), projects: ['any'] }) })
+    const response = await fetch(`${server.url}/api/0/${path}`, { method: 'POST', headers, body: JSON.stringify(about) })
     if (!response.ok) throw new Error(`${response.status} ${await response.text()}`)
-    return response.json()
+    const answer = await response.json()
+    return debugFile ? answer[checksum] : answer
   }
   let answer = await ask()
   const missing = new Set(answer.missingChunks)

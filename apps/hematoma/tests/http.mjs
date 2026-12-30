@@ -489,7 +489,9 @@ test('small requests stay small in memory and on disk', async () => {
   assert.equal((await send(server, project, envelope(copies))).status, 200)
   assert.equal((await send(server, project, ...gzip(`{}\n${'{"type":"event"}\n{}\n'.repeat(400_000)}`))).status, 400)
   // A megabyte each, from about one kilobyte.
-  const statuses = await Promise.all(Array.from({ length: 300 }, () => send(server, project, ...gzip(envelope(event({ note: 'x'.repeat(1_000_000) })))).then((response) => response.status)))
+  // On a busy Mac the system turns some of so many connections away before the server sees them.
+  const turnedAway = (error) => { if (error.cause?.code === 'ECONNRESET' && error.cause.syscall === 'connect') return { status: 503 }; throw error }
+  const statuses = await Promise.all(Array.from({ length: 300 }, () => send(server, project, ...gzip(envelope(event({ note: 'x'.repeat(1_000_000) })))).catch(turnedAway).then((response) => response.status)))
   clearInterval(watch)
   assert.ok(statuses.every((status) => status === 200 || status === 503), [...new Set(statuses)].join())
   assert.ok(most < 400, `used ${most} MB`)
@@ -595,6 +597,44 @@ test('a big upload comes in pieces, and what is wrong with it is said', async ()
   await server.stop()
 })
 
+test('crashes of native code become readable', async () => {
+  const data = join(newFolder(), 'a.db')
+  let server = await start(binary, data)
+  const project = await addProject(server, 'shop')
+  const key = await uploadKey(server, project)
+  // The tests of the reader have a small program with its debug information.
+  const inTests = readFileSync(join(import.meta.dirname, '../../../pkg/core/symbols_tests.blood'), 'utf8')
+  const dSYM = zlib.gunzipSync(Buffer.from(inTests.match(/const APPLE: str = "([^"]+)"/)[1], 'base64'))
+  const native = '0896c854-4adf-311a-8473-94802f31e798'
+  assert.equal((await upload(server, key, dSYM, { debugFile: { name: 'Shop', debug_id: native } })).state, 'ok')
+  const mapping = Buffer.from('com.shop.Cart -> a.b:\n    1:3:int total(int):20:22 -> a\n')
+  assert.equal((await upload(server, key, mapping, { debugFile: { name: `/proguard/${ID}.txt` } })).state, 'ok')
+  assert.deepEqual((await uploads(server, project)).map(({ state, maps, note }) => ({ state, maps, note })), [{ state: 'done', maps: 1, note: '' }, { state: 'done', maps: 1, note: '' }])
+  assert.deepEqual(await upload(server, key, Buffer.from('no program'), { debugFile: { name: 'x', debug_id: native } }), { state: 'error', missingChunks: [], detail: (await uploads(server, project))[0].note })
+  assert.match((await upload(server, key, dSYM, { debugFile: { name: 'x' } })).detail, /no debug id/)
+  const ios = {
+    event_id: hex(16),
+    platform: 'cocoa',
+    exception: { values: [{ type: 'EXC_BAD_ACCESS', value: 'no', stacktrace: { frames: [{ instruction_addr: '0x104a0033c', package: '/app/Shop', in_app: true }, { instruction_addr: '0x104a00314', package: '/app/Shop', in_app: true }] } }] },
+    debug_meta: { images: [{ type: 'macho', debug_id: native, image_addr: '0x104a00000', image_size: 16384, image_vmaddr: '0x0', code_file: '/app/Shop' }] },
+  }
+  const android = {
+    event_id: hex(16),
+    platform: 'java',
+    exception: { values: [{ type: 'IllegalStateException', module: 'java.lang', value: 'no', stacktrace: { frames: [{ module: 'a.b', function: 'a', filename: 'SourceFile', lineno: 2, in_app: true }] } }] },
+    debug_meta: { images: [{ type: 'proguard', uuid: ID }] },
+  }
+  await send(server, project, envelope(ios))
+  await send(server, project, envelope(android))
+  assert.deepEqual((await issues(server)).map((issue) => issue.place), ['total in Cart.java', 'shop::price in src/cart.cpp'])
+  assert.equal(await server.stop(), 0)
+  server = await start(binary, data)
+  const { error, readable } = await (await server.api('/v1/errors/1')).json()
+  assert.deepEqual(error, ios)
+  assert.deepEqual(readable.exception.values[0].stacktrace.frames.map((frame) => `${frame.function} ${frame.filename}:${frame.lineno}`), ['start src/cart.cpp:16', 'shop::Cart::total src/cart.cpp:11', 'shop::price src/cart.cpp:7'])
+  await server.stop()
+})
+
 test('only the upload key uploads, and it does nothing else', async () => {
   const server = await start(binary, join(newFolder(), 'a.db'))
   const project = await addProject(server, 'shop')
@@ -607,7 +647,7 @@ test('only the upload key uploads, and it does nothing else', async () => {
   const told = await options(key)
   assert.equal(told.status, 200)
   // Version 2 of `sentry-cli` uploads nothing without the first of these.
-  assert.deepEqual((await told.json()).accept, ['release_files', 'artifact_bundles', 'artifact_bundles_v2'])
+  assert.deepEqual((await told.json()).accept, ['release_files', 'artifact_bundles', 'artifact_bundles_v2', 'debug_files', 'proguard'])
   assert.equal((await fetch(`${server.url}/v1/issues`, { headers: { authorization: `Bearer ${key}` } })).status, 401)
   assert.equal((await fetch(`${server.url}/v1/projects/${project.id}/upload-key`, { method: 'POST' })).status, 401)
   assert.equal((await fetch(`${server.url}/v1/errors`, { method: 'POST', body: '{}', headers: { authorization: `Bearer ${key}` } })).status, 401)

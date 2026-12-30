@@ -7,7 +7,7 @@ Hematoma is an error tracker that keeps every error. It is one program and one S
 - It keeps every error, as it was sent but for [secrets](#secrets), unless [far too many](#too-many-errors) come at once. Trackers often keep only some of the errors once there are many of one kind, because each one is about 10 KB. The one you need, from the customer who wrote to you, may be among the dropped ones.
 - The Sentry SDKs are a way in, not the design. Hematoma reads the errors in their envelopes and leaves out everything else in them. If that format ever stands in the way of something better, the better thing wins.
 - Its own way in is one JSON object, with every part optional, so that anything that can send HTTP can report an error.
-- Not planned: tracing, session replay and crashes of native mobile apps.
+- Not planned: tracing and session replay.
 
 ## The release build
 
@@ -104,7 +104,7 @@ Two more tables cost space on purpose. `people` finds the errors of a person by 
 
 A map is matched by its debug id, which the build puts into the minified file and the map, and the SDK into the error. A name of a release is no match, because two builds can have the same one. So a map without a debug id is of no use, and the upload says so.
 
-**The way in** is the part of Sentry's API that `sentry-cli` and the plugins of bundlers use, because builds have these already. It is a zip file in pieces of 1 MiB, at most 256 of them. They wait in the database. When all are there, one task reads the maps out of it one by one, and errors get in meanwhile. Of one project at most 512 pieces wait. Each project has a key for this, made when it is first asked for. Unlike the project's key it is a secret, and it can do nothing else.
+**The way in** is the part of Sentry's API that `sentry-cli` and the plugins of bundlers use, because builds have these already. It is a zip file in pieces of 1 MiB, at most 1,024 of them. They wait in the database. When all are there, one task reads the maps out of it one by one, and errors get in meanwhile. Of one project at most 2,048 pieces wait. Each project has a key for this, made when it is first asked for. Unlike the project's key it is a secret, and it can do nothing else.
 
 **What is kept** is not the map but what is looked up in it. Its places are stored in compressed blocks of 4,096, so one block is unpacked and not megabytes of JSON. Each source text is stored once, however many releases have it, in parts of 32 KB.
 
@@ -115,6 +115,22 @@ A map is matched by its debug id, which the build puts into the minified file an
 The key of a project is public, so anyone can send errors with made-up places. Each worker looks up at most 500 places a second of one project, besides those it remembers, and an error gets at most 2 MiB of code. Frames beyond that are grouped as they were sent. The dashboard gets its own allowance of 500 distinct places per error, so a flood hides nothing there. A read can reuse a known place, but keeps new ones in a separate cache of at most 256 KiB per worker. Looking at an error cannot change the grouping of the next one.
 
 A map goes 90 days after its upload if no error ever needed it. One that was needed stays. With `--keep` it goes 90 days after the last error that needed it, or after twice the time of `--keep` if that is longer. A project takes its maps along.
+
+## Crashes of native code
+
+Such a crash has addresses instead of names. What they mean is in the debug information that the compiler wrote: DWARF, in the dSYM of an app for Apple's systems or in an ELF file for Linux and Android. The file and the crash have the same id. It comes in the way that source maps do, and the same rules say how many places are looked up and how long it stays.
+
+**Reading it.** A file is never unpacked or joined. It is read out of its pieces where they are in the database, one part of the program after the other. The file is not trusted: each number in it is checked against the size of what it points into, and there are limits for how many rows, names and levels it can have. What can't be read is left out, and the upload says how much that was.
+
+**What is kept** is for each function its range of addresses, its name, the lines of its instructions, and the functions that the compiler copied into it, with the place they were called from. 64 functions are one compressed block, found by the first address in it. A crash reads one block for each frame. Of a debug file of 138 MB, 4.3 MB are kept.
+
+**One frame can become several,** because the function that broke may have been copied into the one that has the address. An address that a function will return to is after the call, so all but the innermost are looked up one byte before.
+
+**Without debug information** a file still has a table of names. These fill the places where no line is known. A file that has only names doesn't take the place of one that has lines, because an upload of a whole folder brings both.
+
+**Android** apps in Kotlin and Java have no addresses, but names that R8 made short. Its mapping is kept as compressed blocks of text, sorted by the short names of classes. It gives back classes, methods, files and lines, and the type of the exception.
+
+Not read: 32-bit files, Windows programs, compressed debug information, and minidumps, which are pictures of memory and not errors.
 
 An app that crashes in a loop asks for the same places again and again, so each worker remembers up to 2 MiB of them for incoming errors. When that is full, it forgets those of the project that has the most. It checks the project and the current map before using a remembered place, so a replacement map takes effect at once.
 
@@ -206,3 +222,4 @@ Once a minute the server looks at its disk, at errors it had to turn away, at al
 2. **0.2.** JavaScript source maps. Limits for an app that crashes in a loop.
 3. **0.3.** Agents: an MCP server with events, a CLI, setup from one prompt, and "Open in".
 4. **0.4.** Accounts and a history, fixes that know their release, ignoring and merging, hidden secrets, backups, warnings, GitHub issues.
+5. **0.5.** Readable crashes of native code.

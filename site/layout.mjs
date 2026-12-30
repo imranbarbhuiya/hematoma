@@ -4,7 +4,7 @@ import { icon, logoOf, targets } from './icons.mjs'
 
 export const NAV = [
   { title: 'Agents', urls: ['/agents', '/agents/install', '/agents/mcp', '/agents/events', '/agents/cli'] },
-  { title: 'Docs', urls: ['/docs/install', '/docs/people', '/docs/sdks', '/docs/source-maps', '/docs/issues', '/docs/alerts', '/docs/hidden-data', '/docs/backups', '/docs/monitoring', '/docs/security'] },
+  { title: 'Docs', urls: ['/docs/install', '/docs/people', '/docs/sdks', '/docs/source-maps', '/docs/native-crashes', '/docs/issues', '/docs/alerts', '/docs/hidden-data', '/docs/backups', '/docs/monitoring', '/docs/security'] },
   { title: 'Reference', urls: ['/api', '/changelog'] },
 ]
 const SHORT = { '/agents': 'Set up and connect', '/agents/install': 'How an agent installs it' }

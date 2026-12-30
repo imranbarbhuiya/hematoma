@@ -16,7 +16,7 @@ export const schemas = {
   Error: object({ error: text('One sentence that says what is wrong'), accounts: yes('Only with 401: people can log in with a name') }, ['accounts']),
   Project: object({
     id: id(), name: text(), key: text('Sends errors, and is no secret'), created: time('When it was added'),
-    upload: maybe(text('The key for source maps, or null. It is a secret')), repo: text('Its repository on GitHub as owner/name, or empty'), dsn: text('What a Sentry SDK needs'),
+    upload: maybe(text('The key for source maps and debug files, or null. It is a secret')), repo: text('Its repository on GitHub as owner/name, or empty'), dsn: text('What a Sentry SDK needs'),
     hide: list(text('The name of a field that this project hides, besides the usual ones')), hide_usual: yes('The usual secrets are hidden'), github: yes('It has a token for GitHub'), github_sync: yes('Resolving closes the linked issue on GitHub too'),
   }),
   Issue: object({
@@ -80,7 +80,7 @@ export const groups = [
       },
       {
         title: 'Read an error', name: 'getError', method: 'get', path: '/v1/errors/{id}', who: 'agent',
-        about: '`error` is the error exactly as it was sent. `readable` is there only if source maps were found, and has the frames of the code you wrote.',
+        about: '`error` is the error exactly as it was sent. `readable` is there only if a source map or debug file was found, and has the frames of the code you wrote.',
         answers: { 200: { about: 'The error', schema: object({ info: object({ id: id(), issue: id(), project: id(), at: time('When it arrived'), newer: maybe(id('The next error of this issue, or null')), older: maybe(id('The one before, or null')) }), error: { type: 'object', additionalProperties: true }, readable: { type: 'object', additionalProperties: true } }, ['readable']), example: { info: { id: 41, issue: 3, project: 1, at: 1798479695000, newer: null, older: 38 }, error: { exception: { values: ['…'] }, release: 'shop@2.8.1' } } } },
         problems: { 404: problems[404] },
       },
@@ -163,12 +163,12 @@ export const groups = [
       },
       { title: 'Set its repository', name: 'setRepo', method: 'post', path: '/v1/projects/{id}/repo', who: 'agent', about: 'An empty text takes it away. An agent can only set it where there is none.', body: object({ repo: text() }), send: { repo: 'example/shop' }, answers: { 204: { about: 'It is set' } }, problems: { 400: problems[400], 404: problems[404], 409: 'An agent asked, and it has another repository. Or it has a token for GitHub, and only an owner can change it' } },
       {
-        title: 'Get the key for source maps', name: 'uploadKey', method: 'post', path: '/v1/projects/{id}/upload-key', who: 'agent',
-        about: 'For a person this makes a new key, and the old one stops working. With `keep`, and always for an agent, you get the key there is. [Source maps](/docs/source-maps) says what to do with it.',
+        title: 'Get the key for source maps and debug files', name: 'uploadKey', method: 'post', path: '/v1/projects/{id}/upload-key', who: 'agent',
+        about: 'For a person this makes a new key, and the old one stops working. With `keep`, and always for an agent, you get the key there is. [Source maps](/docs/source-maps) and [Native crashes](/docs/native-crashes) say what to do with it.',
         body: object({ keep: { type: 'boolean' } }, ['keep']), send: { keep: true },
         answers: { 201: { about: 'A new key', schema: object({ key: text(), env: text('What the build needs, as NAME=VALUE with spaces between') }) }, 200: { about: 'The key there is', schema: object({ key: text(), env: text('What the build needs, as NAME=VALUE with spaces between') }) } }, problems: { 404: problems[404] },
       },
-      { title: 'List uploads', name: 'listUploads', method: 'get', path: '/v1/projects/{id}/uploads', who: 'agent', about: 'The latest uploads of source maps.', answers: { 200: { about: 'The uploads', schema: list(object({ added: time('When it came'), state: { type: 'string', enum: ['reading', 'done', 'failed'] }, maps: id('How many maps it had'), note: text('What went wrong, or empty') })), example: [{ added: 1798462800000, state: 'done', maps: 4, note: '' }] } } },
+      { title: 'List uploads', name: 'listUploads', method: 'get', path: '/v1/projects/{id}/uploads', who: 'agent', about: 'The latest uploads of source maps and debug files.', answers: { 200: { about: 'The uploads', schema: list(object({ added: time('When it came'), state: { type: 'string', enum: ['reading', 'done', 'failed'] }, maps: id('How many maps or debug files it had'), note: text('What went wrong, or empty') })), example: [{ added: 1798462800000, state: 'done', maps: 4, note: '' }] } } },
       {
         title: 'List releases and environments', name: 'listLabels', method: 'get', path: '/v1/labels', who: 'agent', about: 'What you can filter by, the newest first.', query: [query('project', text(), 'Only this project, by its name or its id')], ask: '?project=shop',
         answers: { 200: { about: 'The names', schema: object({ releases: list(object({ name: text(), first_seen: time('The first error from there, or when it was told'), last_seen: time('The latest') })), environments: list(object({ name: text(), first_seen: time('The first error from there'), last_seen: time('The latest') })) }), example: { releases: [SEEN], environments: [{ ...SEEN, name: 'production' }] } } }, problems: { 404: problems[404] },
@@ -196,7 +196,7 @@ export const groups = [
       { title: 'Make a code', name: 'makeCode', method: 'post', path: '/v1/agents', who: 'person', about: 'It works once, for an hour. The agent sees what you see, and works for you.', answers: { 201: { about: 'The code', schema: object({ code: text(), ends: time('When it stops working') }), example: { code: 'hmc_…', ends: 1798479695000 } } } },
       { title: 'List agents', name: 'listAgents', method: 'get', path: '/v1/agents', who: 'person', about: 'Yours, or all of them if you are an owner.', answers: { 200: { about: 'The agents', schema: list(ref('Agent')), example: [{ id: 1, name: 'Claude Code on the laptop', end: '9f3c', created: 1798462800000, used: 1798479695000, member: 2, who: 'Kim' }] } } },
       { title: 'Remove an agent', name: 'removeAgent', method: 'delete', path: '/v1/agents/{id}', who: 'person', about: 'Its token stops working at once. The projects and alerts that it added stay.', answers: { 204: { about: 'It is gone' } }, problems: { 404: problems[404] } },
-      { title: 'Who am I', name: 'me', method: 'get', path: '/v1/me', who: 'agent', about: '`owner` is true only for an owner in person. `password` says whether the server has one.', answers: { 200: { about: 'You and the server', schema: object({ owner: { type: 'boolean' }, password: { type: 'boolean' }, version: text(), id: id('Yours, or that of the person an agent works for. 0 for the password of the server'), name: text('The name to it, or empty'), agent: yes('You are an agent'), all: yes('You see all projects') }), example: { owner: false, password: true, version: '0.4.2', id: 2, name: 'Kim', agent: true, all: true } } } },
+      { title: 'Who am I', name: 'me', method: 'get', path: '/v1/me', who: 'agent', about: '`owner` is true only for an owner in person. `password` says whether the server has one.', answers: { 200: { about: 'You and the server', schema: object({ owner: { type: 'boolean' }, password: { type: 'boolean' }, version: text(), id: id('Yours, or that of the person an agent works for. 0 for the password of the server'), name: text('The name to it, or empty'), agent: yes('You are an agent'), all: yes('You see all projects') }), example: { owner: false, password: true, version: '0.5.0', id: 2, name: 'Kim', agent: true, all: true } } } },
     ],
   },
   {
@@ -218,7 +218,7 @@ export const groups = [
     operations: [
       {
         title: 'See how it is', name: 'getStatus', method: 'get', path: '/v1/status', who: 'all', about: 'What is wrong now, the size of the file, and the backups. [Watch the server](/docs/monitoring) says what the warnings mean. The errors are counted since the start.',
-        answers: { 200: { about: 'The state of the server', schema: ref('Status'), example: { version: '0.4.2', started: 1798462800000, database: { size: 48234496, free: 91268055040 }, errors: { saved: 5120, counted: 0, refused: 0 }, warnings: [], backups: { on: true, to: ['folder'], keep: 7, running: false, last: [{ at: 1798470000000, name: 'hematoma-2026-12-28-150000.db', size: 48234496, place: 'folder', error: null }] } } } },
+        answers: { 200: { about: 'The state of the server', schema: ref('Status'), example: { version: '0.5.0', started: 1798462800000, database: { size: 48234496, free: 91268055040 }, errors: { saved: 5120, counted: 0, refused: 0 }, warnings: [], backups: { on: true, to: ['folder'], keep: 7, running: false, last: [{ at: 1798470000000, name: 'hematoma-2026-12-28-150000.db', size: 48234496, place: 'folder', error: null }] } } } },
       },
       { title: 'Numbers for Prometheus', name: 'getMetrics', method: 'get', path: '/metrics', who: 'all', about: 'The same as numbers, in the text format of Prometheus. [Watch the server](/docs/monitoring#prometheus) has the names.', answers: { 200: { about: 'The numbers', plain: true } } },
       { title: 'Back up now', name: 'backUp', method: 'post', path: '/v1/backup', who: 'owner', about: '[The status](#see-how-it-is) says when it is done.', answers: { 202: { about: 'It has started' } }, problems: { 409: 'Backups are off, or one is running' } },
@@ -234,6 +234,7 @@ export const groups = [
 export const others = {
   '/v1/login': 'the dashboard', '/v1/logout': 'the dashboard', '/mcp': 'a page of its own', '/agents.md': 'the page about agents', '/llms.txt': 'the same as /agents.md',
   '/health': 'the page about installing', '/': 'the dashboard', '/app.js': 'the dashboard', '/app.css': 'the dashboard', '/api/': 'the Sentry SDKs and sentry-cli',
+  '/api/0/projects/{organization}/{project}/files/difs/assemble/': 'sentry-cli',
 }
 
 const PERSON = 'A person who is logged in, or the password of the server'

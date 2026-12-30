@@ -6,7 +6,7 @@ With source maps, every frame shows the file, the function and the lines around 
 
 ## Give your build a key
 
-Open the project in the dashboard, choose **Source maps** and make an upload key. Or run:
+Open the project in the dashboard, choose **Source maps and debug files** and make an upload key. Or run:
 
 ```sh
 hematoma upload-key shop
@@ -20,7 +20,7 @@ export SENTRY_AUTH_TOKEN=KEY
 export SENTRY_ORG=hematoma SENTRY_PROJECT=1
 ```
 
-This key is a secret, but all it can do is upload source maps.
+This key is a secret, but all it can do is upload source maps and the files of [native crashes](/docs/native-crashes).
 
 ## With a plugin
 

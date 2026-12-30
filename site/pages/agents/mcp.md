@@ -36,7 +36,7 @@ For everything else: the transport is streamable HTTP, and the header is `Author
 |---|---|
 | `list_projects` | The apps, with their DSN, key and repository |
 | `create_project` | Adds an app and returns its DSN. Returns the one there is, if the name exists |
-| `source_map_key` | What a build needs to upload source maps |
+| `source_map_key` | What a build needs to upload source maps and debug files |
 | `list_issues` | The issues with the latest errors first, 50 at a time. By project, words, state, environment, release or assignee |
 | `get_issue` | An issue, what was done about it, and its newest error: the stack with source lines, the release, the request, and what happened just before |
 | `get_error` | One error. With `raw`, all of it, exactly as it was sent |

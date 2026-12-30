@@ -20,7 +20,7 @@ You can also [do it by hand](/docs/install). It is one program to start, and one
 
 - It takes errors from the Sentry SDKs, or as plain JSON from anything else, and keeps every one of them.
 - It groups them into issues that survive moved code. [Resolve](/docs/issues#resolve) knows your releases, so old copies of your app don't open an issue again.
-- It shows the code you wrote, also for minified JavaScript, with [source maps](/docs/source-maps).
+- It shows the code you wrote, also for minified JavaScript with [source maps](/docs/source-maps), and functions and lines for [native crashes](/docs/native-crashes) of iOS, Android and Linux apps.
 - It finds the errors of a person by their id or email address.
 - It tells you in Slack, Discord or anything that takes JSON when an issue is new, came back, or has far more errors than usual. [Alerts](/docs/alerts)
 - It wakes your agent for the same reasons, with a command, MCP events or plain HTTP. [Events](/agents/events)
@@ -36,7 +36,7 @@ Linux (amd64, arm64), macOS (arm64) and Docker. It is one program of 5.8 to 6.6 
 
 ## What it doesn't have
 
-No tracing and no session replay, and it takes no crashes of native mobile apps. It sends no mail, so you hand out invitations yourself. The file is not encrypted: protect it like the data of your customers.
+No tracing and no session replay. It sends no mail, so you hand out invitations yourself. The file is not encrypted: protect it like the data of your customers.
 
 ## Space in the file
 
