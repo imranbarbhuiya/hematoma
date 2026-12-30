@@ -612,6 +612,11 @@ test('crashes of native code become readable', async () => {
   assert.deepEqual((await uploads(server, project)).map(({ state, maps, note }) => ({ state, maps, note })), [{ state: 'done', maps: 1, note: '' }, { state: 'done', maps: 1, note: '' }])
   assert.deepEqual(await upload(server, key, Buffer.from('no program'), { debugFile: { name: 'x', debug_id: native } }), { state: 'error', missingChunks: [], detail: (await uploads(server, project))[0].note })
   assert.match((await upload(server, key, dSYM, { debugFile: { name: 'x' } })).detail, /no debug id/)
+  // Plugins send these too, and one that fails would stop the build.
+  for (const more of [zip([['files/cart.cpp', 'int x;']]), Buffer.concat([Buffer.from('\x7fELF\x01\x01\x01', 'latin1'), Buffer.alloc(100)])]) {
+    assert.equal((await upload(server, key, more, { debugFile: { name: 'more', debug_id: native } })).state, 'ok')
+    assert.match((await uploads(server, project))[0].note, /^It was left out/)
+  }
   const ios = {
     event_id: hex(16),
     platform: 'cocoa',

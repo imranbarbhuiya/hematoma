@@ -153,11 +153,28 @@ struct Stopped {}
 
 /// One file with debug information, or the names that R8 gave.
 fn read_file(upload: Upload, debug: Vec<u8>, now: i64, stops: () -> bool) -> (i64, i64, str) needs { sql.Db } fails { sql.Error, BadUpload, Stopped } {
+    if !is_mapping(upload.name) {
+        let file = open_pieces(upload.project, upload.chunks)?
+        if left_out(mut file)? is .Some(why) { return (DONE, 0, why) }
+    }
     let note = if is_mapping(upload.name) {
         add_mapping(upload.project, debug, "mapping.txt", upload.chunks, now)?
         ""
     } else { add_symbols(upload.project, debug, upload.name, upload.chunks, now, stops)? }
     (DONE, 1, note)
+}
+
+/// What build plugins send along with the files that are needed. A failure would stop the whole build.
+fn left_out(mut file: Pieces) -> Option<str> needs { sql.Db } fails { sql.Error, BadUpload } {
+    let head = file.bytes(0, std.num.min(file.size, 5))?
+    if head.len() < 5 { return .None }
+    match std.bytes.load_u32_le(head, 0) {
+        // "SYSB", with which `--include-sources` begins its zip file.
+        0x4253_5953 => .Some("It was left out: source code is not kept for native code"),
+        0xfeed_face => .Some("It was left out: only 64-bit code can be read"),
+        0x464c_457f => if head[4] == 1 { .Some("It was left out: only 64-bit code can be read") } else { .None },
+        _ => .None,
+    }
 }
 
 /// `sentry-cli` sends these as "/proguard/UUID.txt".
