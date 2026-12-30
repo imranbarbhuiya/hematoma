@@ -9,8 +9,8 @@ pub const MOST_CHUNKS: u64 = 256
 const MOST_WAITING: i64 = 512
 /// Unpacked, all files of one upload.
 const MOST_UNPACKED: u64 = 2_147_483_648
-/// Unpacked. While it is read, a map takes about four times its size in memory.
-const MAX_MAP: u64 = 67_108_864
+/// Unpacked. While it is read, a map takes about two and a half times its size in memory.
+const MAX_MAP: u64 = 134_217_728
 /// The list of what is in the zip file.
 const MAX_LIST: u64 = 33_554_432
 /// The same build can be uploaded twice in a row. After this time its maps may be deleted, so it is read again.
@@ -242,12 +242,15 @@ fn Zip.read(mut zip: Zip, name: str) -> Vec<u8> needs { sql.Db } fails { sql.Err
     let from = zip.base + entry.at + 30 + std.bytes.load_u16_le(head, 26).to_u64() + std.bytes.load_u16_le(head, 28).to_u64()
     let body = zip.bytes(from, entry.size)?
     if !entry.packed { return body }
-    std.compress.deflate.inflate_raw(body, entry.unpacked) ?? fail BadUpload { why: "It can't be unpacked" }
+    // In one piece from the start. Growing to its size would take twice the memory.
+    let out: Vec<u8> = Vec.with_capacity(entry.unpacked)
+    let _ = std.compress.deflate.inflate_into(body, .{ max_out: entry.unpacked, max_blocks: std.u64.MAX }, mut out) ?? fail BadUpload { why: "It can't be unpacked" }
+    out
 }
 
 fn Zip.bytes(zip: Zip, from: u64, count: u64) -> Vec<u8> needs { sql.Db } fails { sql.Error, BadUpload } {
     if from + count > zip.size { fail BadUpload { why: "It is cut off" } }
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity(count)
     let at = from
     while at < from + count {
         let i = at / CHUNK

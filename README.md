@@ -174,7 +174,7 @@ npx @sentry/cli sourcemaps inject dist
 npx @sentry/cli sourcemaps upload dist
 ```
 
-Upload before you deploy: an error that comes before its map can be read later, but stays in an issue of its own. Maps are matched by the debug id that `inject` or the plugin adds, not by release. One map can be up to 64 MB, and reading it takes about four times that in memory.
+Upload before you deploy: an error that comes before its map can be read later, but stays in an issue of its own. Maps are matched by the debug id that `inject` or the plugin adds, not by release. One map can be up to 128 MB, and reading it takes about two and a half times that in memory.
 
 ## Agents
 

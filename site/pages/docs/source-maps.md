@@ -43,7 +43,7 @@ It works with `sentry-cli` from version 2.
 
 > **Don't** upload them after. An error that comes before its map can be read later, but stays in an issue of its own.
 
-Maps are matched by the debug id that `inject` or the plugin adds, not by the name of the release. If the upload names a release, Hematoma [knows of it](/docs/issues#releases) from then on. One map can be up to 64 MB, and reading it takes about four times that in memory.
+Maps are matched by the debug id that `inject` or the plugin adds, not by the name of the release. If the upload names a release, Hematoma [knows of it](/docs/issues#releases) from then on. One map can be up to 128 MB, and reading it takes about two and a half times that in memory.
 
 ## Check that it worked
 
