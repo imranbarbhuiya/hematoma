@@ -346,16 +346,21 @@ fn card_at(text: [u8], at: u64) -> Option<(u64, u64)> {
     // A number after a point or a dash is a part of something longer.
     if at > 0 && (text[at - 1] == '.' || text[at - 1] == '-' || text[at - 1] == '_') { return .None }
     let digits: Vec<u64> = []
+    // How many digits came before each space or dash, two decimals for each.
+    let gaps: u64 = 0
     let i = at
     let end = at
     while i < text.len() && digits.len() <= 19 {
         if std.text.is_ascii_digit(text[i]) {
+            if i > end { gaps = gaps * 100 + digits.len() }
             digits.push((text[i] - '0').to_u64())
             end = i + 1
         } else if (text[i] != ' ' && text[i] != '-') || end != i { break }
         i += 1
     }
     if end < text.len() && (std.text.is_ascii_alnum(text[end]) || text[end] == '_' || (text[end] == '.' && end + 1 < text.len() && std.text.is_ascii_digit(text[end + 1]))) { return .None }
+    // Cards are written in groups of their own. The digits of a UUID are not.
+    if gaps != 0 && gaps != if digits.len() == 16 { 4_08_12 } else { 4_10 } { return .None }
     if !is_card(digits) { return .None }
     .Some((at, end))
 }
